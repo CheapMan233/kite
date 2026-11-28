@@ -6,7 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/gin-gonic/gin"
@@ -122,6 +124,15 @@ func runUninstall(task *uninstallTask, cluster *model.Cluster) {
 		return
 	}
 
+	// 深度清理：删除各节点的中间件本地数据 + K8s/containerd 残留
+	nodes := parseProvisionNodes(b)
+	for _, n := range nodes {
+		fmt.Fprintf(logFile, "[clusterone] 清理节点 %s 的本地数据\n", n.Address)
+		if err := cleanupNode(n); err != nil {
+			fmt.Fprintf(logFile, "[clusterone] 节点 %s 清理失败: %v\n", n.Address, err)
+		}
+	}
+
 	if err := model.DeleteCluster(cluster); err != nil {
 		fmt.Fprintf(logFile, "[clusterone] 集群已卸载但删除记录失败: %v\n", err)
 	} else {
@@ -136,3 +147,35 @@ func markUninstallStatus(task *uninstallTask, status string) {
 	task.Status = status
 	uninstallTasksMu.Unlock()
 }
+
+// parseProvisionNodes 从 KubeKey YAML 解析节点与 SSH 凭据（用于卸载后的节点深度清理）。
+func parseProvisionNodes(b []byte) []provisionNode {
+	re := regexp.MustCompile(`address:\s*([^,]+),\s*internalAddress:\s*[^,]+,\s*user:\s*([^,]+),\s*password:\s*"([^"]+)"`)
+	var nodes []provisionNode
+	for _, m := range re.FindAllSubmatch(b, -1) {
+		if len(m) == 4 {
+			nodes = append(nodes, provisionNode{
+				Address:  strings.TrimSpace(string(m[1])),
+				User:     strings.TrimSpace(string(m[2])),
+				Password: string(m[3]),
+			})
+		}
+	}
+	return nodes
+}
+
+// cleanupNode 在节点上停并清理 kubelet/containerd/docker 及中间件本地数据（/data/*）。
+func cleanupNode(n provisionNode) error {
+	out, err := runNodeCommand(n, nodeCleanupScript)
+	if err != nil {
+		return fmt.Errorf("%w\n%s", err, out)
+	}
+	return nil
+}
+
+const nodeCleanupScript = `systemctl stop kubelet containerd docker 2>/dev/null || true
+systemctl disable kubelet containerd docker 2>/dev/null || true
+rm -rf /etc/kubernetes /var/lib/kubelet /var/lib/etcd /etc/cni /opt/cni /etc/containerd /var/lib/containerd /etc/docker /var/lib/docker 2>/dev/null || true
+rm -f /etc/systemd/system/kubelet* /etc/systemd/system/containerd* /etc/systemd/system/etcd* /usr/local/bin/kube* /usr/local/bin/containerd* /usr/local/bin/ctr /usr/local/bin/crictl /usr/local/bin/etcd 2>/dev/null || true
+rm -rf /data/* 2>/dev/null || true
+echo NODE_CLEANED`

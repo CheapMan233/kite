@@ -82,7 +82,7 @@ func registerUserRoutes(r *gin.RouterGroup, authHandler *auth.AuthHandler) {
 
 func registerAdminRoutes(r *gin.RouterGroup, authHandler *auth.AuthHandler, cm *cluster.ClusterManager, helmChartsHandler *helm.HelmChartHandler) {
 	adminAPI := r.Group("/api/v1/admin")
-	adminAPI.Use(authHandler.RequireAuth(), authHandler.RequireAdmin())
+	adminAPI.Use(authHandler.RequireAuth(), authHandler.RequireAdmin(), audit.Middleware())
 
 	adminAPI.GET("/audit-logs", audit.ListAuditLogs)
 
