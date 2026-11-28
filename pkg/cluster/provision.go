@@ -184,6 +184,11 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes [
 		_ = os.WriteFile(filepath.Join(stableDir, task.Name+".yaml"), b, 0o600)
 	}
 
+	// 纯内网环境补丁：flannel --iface + coredns forward 循环
+	if len(nodes) > 0 {
+		patchClusterNetworking(logFile, nodes[0])
+	}
+
 	// 自动纳管：SSH 到首个节点取 kubeconfig，注册进集群列表
 	if len(nodes) > 0 {
 		if err := registerClusterFromNode(task.Name, nodes[0]); err != nil {
@@ -195,6 +200,28 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes [
 
 	fmt.Fprintf(logFile, "\n[clusterone] 集群底座下发成功\n")
 	markProvisionStatus(task, "success")
+}
+
+// patchClusterNetworking 修复纯内网环境两个常见问题（无默认路由 → flannel 显式 --iface；
+// 节点 resolv.conf 指回自己 → coredns forward 循环）。失败不阻塞集群底座，只记日志。
+func patchClusterNetworking(logFile *os.File, n provisionNode) {
+	iface, _ := runNodeCommand(n, `ip -4 addr show 2>/dev/null | awk -v ip="`+n.Address+`" '/inet / && index($2, ip)==1 {print $NF; exit}' | tr -d '\r\n\t '`)
+	iface = strings.TrimSpace(iface)
+	if iface != "" && iface != "lo" {
+		cmd := fmt.Sprintf(`kubectl --kubeconfig /etc/kubernetes/admin.conf get ds kube-flannel-ds -n kube-flannel -o jsonpath='{.spec.template.spec.containers[0].args}' 2>/dev/null | grep -q -- '--iface' || kubectl --kubeconfig /etc/kubernetes/admin.conf patch ds kube-flannel-ds -n kube-flannel -p '{"spec":{"template":{"spec":{"containers":[{"name":"kube-flannel","args":["--ip-masq","--kube-subnet-mgr","--iface=%s"]}]}}}}'`, iface)
+		if out, err := runNodeCommand(n, cmd); err != nil {
+			fmt.Fprintf(logFile, "[clusterone] flannel --iface 补丁失败: %v\n%s\n", err, out)
+		} else {
+			fmt.Fprintf(logFile, "[clusterone] flannel --iface=%s 已配置\n", iface)
+		}
+	}
+
+	corednsCmd := `kubectl --kubeconfig /etc/kubernetes/admin.conf get cm coredns -n kube-system -o json | python3 -c 'import sys,json,re; d=json.load(sys.stdin); cf=d["data"]["Corefile"]; cf=re.sub(r"    forward \. /etc/resolv\.conf \{[^}]*\}\n","",cf,flags=re.S); d["data"]["Corefile"]=cf; print(json.dumps(d))' > /tmp/cm-coredns.json && kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f /tmp/cm-coredns.json`
+	if out, err := runNodeCommand(n, corednsCmd); err != nil {
+		fmt.Fprintf(logFile, "[clusterone] coredns 补丁失败: %v\n%s\n", err, out)
+	} else {
+		fmt.Fprintf(logFile, "[clusterone] coredns forward 已移除\n")
+	}
 }
 
 // registerClusterFromNode 下发成功后自动纳管：SSH 取 kubeconfig 并注册进 kite。
