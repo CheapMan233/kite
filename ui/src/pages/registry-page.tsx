@@ -1,9 +1,22 @@
-import { useEffect, useState } from 'react'
-import { Box, RefreshCw } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { ArrowDown, ArrowUp, ArrowUpDown, Box, RefreshCw, Search, Trash2, Upload } from 'lucide-react'
+import { toast } from 'sonner'
 
+import { DeleteConfirmationDialog } from '@/components/delete-confirmation-dialog'
 import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { usePageTitle } from '@/hooks/use-page-title'
 import { apiClient } from '@/lib/api-client'
+import { deleteRegistryRepository, importRegistryImage } from '@/lib/api'
 import { formatDate } from '@/lib/utils'
 
 type RepoInfo = {
@@ -38,53 +51,23 @@ function formatBytes(n: number) {
   return `${v.toFixed(1)} ${units[i]}`
 }
 
-function ImageCard({ repo }: { repo: RepoInfo }) {
-  return (
-    <div className="rounded-lg border bg-card p-4 shadow-sm">
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <div className="truncate font-mono text-sm font-medium">
-            {repo.fullName}
-          </div>
-          <div className="mt-0.5 text-xs text-muted-foreground">
-            {repo.project}
-          </div>
-        </div>
-        <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300">
-          镜像
-        </span>
-      </div>
-      <div className="mt-3 flex flex-wrap gap-1">
-        {(repo.tags || []).length === 0 ? (
-          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
-            无 tag
-          </span>
-        ) : (
-          repo.tags.map((tag) => (
-            <span
-              key={tag}
-              className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs"
-            >
-              {tag}
-            </span>
-          ))
-        )}
-      </div>
-      <div className="mt-3 flex items-center justify-between text-xs text-muted-foreground">
-        <span>
-          拉取 {repo.pullCount || 0} 次 · {formatBytes(repo.size)}
-        </span>
-        <span>{repo.pushTime ? formatDate(repo.pushTime) : '—'}</span>
-      </div>
-    </div>
-  )
-}
+type SortKey = 'fullName' | 'project' | 'pullCount' | 'size' | 'pushTime'
+type SortDir = 'asc' | 'desc'
 
 export function RegistryPage() {
   usePageTitle('镜像仓库')
   const [repos, setRepos] = useState<RepoInfo[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [search, setSearch] = useState('')
+  const [sortKey, setSortKey] = useState<SortKey>('fullName')
+  const [sortDir, setSortDir] = useState<SortDir>('asc')
+  const [repoToDelete, setRepoToDelete] = useState<RepoInfo | null>(null)
+  const [deleting, setDeleting] = useState(false)
+  const [uploadOpen, setUploadOpen] = useState(false)
+  const [uploadProject, setUploadProject] = useState('')
+  const [uploading, setUploading] = useState(false)
+  const fileRef = useRef<HTMLInputElement>(null)
 
   const load = async () => {
     setLoading(true)
@@ -103,10 +86,125 @@ export function RegistryPage() {
     void load()
   }, [])
 
-  const images = repos.filter((r) => r.type === 'image')
+  const images = useMemo(() => repos.filter((r) => r.type === 'image'), [repos])
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    if (!q) {
+      return images
+    }
+    return images.filter((r) =>
+      [r.fullName, r.project, ...(r.tags || [])].some((v) =>
+        v?.toLowerCase().includes(q)
+      )
+    )
+  }, [images, search])
+
+  const sorted = useMemo(() => {
+    const list = [...filtered]
+    list.sort((a, b) => {
+      let cmp = 0
+      switch (sortKey) {
+        case 'fullName':
+          cmp = a.fullName.localeCompare(b.fullName)
+          break
+        case 'project':
+          cmp = a.project.localeCompare(b.project)
+          break
+        case 'pullCount':
+          cmp = (a.pullCount || 0) - (b.pullCount || 0)
+          break
+        case 'size':
+          cmp = (a.size || 0) - (b.size || 0)
+          break
+        case 'pushTime':
+          cmp = (a.pushTime || '').localeCompare(b.pushTime || '')
+          break
+      }
+      return sortDir === 'asc' ? cmp : -cmp
+    })
+    return list
+  }, [filtered, sortKey, sortDir])
+
+  const toggleSort = (key: SortKey) => {
+    if (sortKey === key) {
+      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
+    } else {
+      setSortKey(key)
+      setSortDir('asc')
+    }
+  }
+
+  const handleDelete = async () => {
+    if (!repoToDelete) {
+      return
+    }
+    setDeleting(true)
+    try {
+      await deleteRegistryRepository(repoToDelete.project, repoToDelete.name)
+      toast.success('已删除')
+      setRepoToDelete(null)
+      await load()
+    } catch (e) {
+      toast.error((e as Error)?.message || '删除失败')
+    } finally {
+      setDeleting(false)
+    }
+  }
+
+  const handleUpload = async () => {
+    const file = fileRef.current?.files?.[0]
+    if (!uploadProject.trim() || !file) {
+      toast.error('请填写 project 并选择 .tar 文件')
+      return
+    }
+    setUploading(true)
+    try {
+      const r = await importRegistryImage(uploadProject.trim(), file)
+      toast.success(`已导入 ${r.image}`)
+      setUploadOpen(false)
+      setUploadProject('')
+      await load()
+    } catch (e) {
+      toast.error((e as Error)?.message || '导入失败')
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  const SortIcon = ({ column }: { column: SortKey }) => {
+    if (sortKey !== column) {
+      return <ArrowUpDown className="size-3.5 text-muted-foreground/60" />
+    }
+    return sortDir === 'asc' ? (
+      <ArrowUp className="size-3.5" />
+    ) : (
+      <ArrowDown className="size-3.5" />
+    )
+  }
+
+  const Th = ({
+    column,
+    children,
+    className = '',
+  }: {
+    column: SortKey
+    children: React.ReactNode
+    className?: string
+  }) => (
+    <th
+      className={`cursor-pointer select-none px-3 py-2 text-left text-xs font-medium text-muted-foreground ${className}`}
+      onClick={() => toggleSort(column)}
+    >
+      <span className="inline-flex items-center gap-1">
+        {children}
+        <SortIcon column={column} />
+      </span>
+    </th>
+  )
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-4">
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-lg font-semibold">镜像仓库</h2>
@@ -114,22 +212,38 @@ export function RegistryPage() {
             共 {images.length} 个镜像（Harbor）
           </p>
         </div>
-        <Button
-          variant="outline"
-          size="icon"
-          aria-label="刷新"
-          disabled={loading}
-          onClick={() => void load()}
-        >
-          <RefreshCw className="size-4" />
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button onClick={() => setUploadOpen(true)}>
+            <Upload className="size-4" />
+            上传镜像
+          </Button>
+          <Button
+            variant="outline"
+            size="icon"
+            aria-label="刷新"
+            disabled={loading}
+            onClick={() => void load()}
+          >
+            <RefreshCw className="size-4" />
+          </Button>
+        </div>
+      </div>
+
+      <div className="relative w-full sm:w-[320px]">
+        <Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+        <Input
+          placeholder="搜索镜像名 / project / tag"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          className="w-full pl-9"
+        />
       </div>
 
       {loading ? (
         <div className="py-10 text-center text-muted-foreground">加载中…</div>
       ) : error ? (
         <div className="py-10 text-center text-destructive">{error}</div>
-      ) : images.length === 0 ? (
+      ) : sorted.length === 0 ? (
         <div className="flex h-48 flex-col items-center justify-center text-center">
           <div className="mb-3 rounded-full bg-muted/40 p-5">
             <Box className="size-10 text-muted-foreground" />
@@ -137,12 +251,131 @@ export function RegistryPage() {
           <p className="text-sm text-muted-foreground">镜像仓库暂无镜像</p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {images.map((repo) => (
-            <ImageCard key={repo.fullName} repo={repo} />
-          ))}
+        <div className="overflow-x-auto rounded-lg border">
+          <table className="w-full border-collapse text-sm">
+            <thead className="bg-muted/50">
+              <tr>
+                <Th column="fullName">镜像</Th>
+                <Th column="project">项目</Th>
+                <th className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                  Tag
+                </th>
+                <Th column="pullCount" className="text-right">
+                  拉取次数
+                </Th>
+                <Th column="size" className="text-right">
+                  大小
+                </Th>
+                <Th column="pushTime">推送时间</Th>
+                <th className="w-10 px-2 py-2" />
+              </tr>
+            </thead>
+            <tbody>
+              {sorted.map((repo) => (
+                <tr key={repo.fullName} className="border-t hover:bg-muted/30">
+                  <td className="px-3 py-2 font-mono text-sm">{repo.fullName}</td>
+                  <td className="px-3 py-2 text-muted-foreground">
+                    {repo.project}
+                  </td>
+                  <td className="px-3 py-2">
+                    <div className="flex flex-wrap gap-1">
+                      {(repo.tags || []).length === 0 ? (
+                        <span className="text-xs text-muted-foreground">
+                          无 tag
+                        </span>
+                      ) : (
+                        repo.tags.map((tag) => (
+                          <span
+                            key={tag}
+                            className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs"
+                          >
+                            {tag}
+                          </span>
+                        ))
+                      )}
+                    </div>
+                  </td>
+                  <td className="px-3 py-2 text-right tabular-nums">
+                    {repo.pullCount || 0}
+                  </td>
+                  <td className="px-3 py-2 text-right tabular-nums">
+                    {formatBytes(repo.size)}
+                  </td>
+                  <td className="px-3 py-2 text-muted-foreground">
+                    {repo.pushTime ? formatDate(repo.pushTime) : '—'}
+                  </td>
+                  <td className="px-2 py-2">
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      aria-label="删除镜像"
+                      onClick={() => setRepoToDelete(repo)}
+                    >
+                      <Trash2 className="size-4 text-muted-foreground" />
+                    </Button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       )}
+
+      <DeleteConfirmationDialog
+        open={Boolean(repoToDelete)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setRepoToDelete(null)
+          }
+        }}
+        resourceName={repoToDelete?.fullName || ''}
+        resourceType="镜像"
+        onConfirm={() => void handleDelete()}
+        isDeleting={deleting}
+        additionalNote="删除后将从 Harbor 移除该镜像仓库及所有 tag。"
+      />
+
+      <Dialog open={uploadOpen} onOpenChange={setUploadOpen}>
+        <DialogContent className="sm:max-w-[460px]">
+          <DialogHeader>
+            <DialogTitle>上传镜像</DialogTitle>
+            <DialogDescription>
+              上传 docker save 的 .tar 文件，推送到 Harbor 的指定项目。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div className="space-y-2">
+              <Label htmlFor="upload-project">Project（项目）*</Label>
+              <Input
+                id="upload-project"
+                value={uploadProject}
+                onChange={(e) => setUploadProject(e.target.value)}
+                placeholder="如 library / middleware"
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="upload-file">镜像包（.tar）*</Label>
+              <Input
+                id="upload-file"
+                ref={fileRef}
+                type="file"
+                accept=".tar,application/x-tar"
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setUploadOpen(false)}>
+              取消
+            </Button>
+            <Button
+              onClick={() => void handleUpload()}
+              disabled={uploading || !uploadProject.trim()}
+            >
+              {uploading ? '导入中…' : '导入'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

@@ -229,49 +229,75 @@ func (r *Registry) fetchRepositories(ctx context.Context) ([]RepoInfo, error) {
 	if err := r.get(ctx, "/api/v2.0/projects", &projects); err != nil {
 		return nil, err
 	}
-	var out []RepoInfo
+
+	type repoRef struct {
+		project string
+		repo    harborRepo
+	}
+	var refs []repoRef
 	for _, p := range projects {
 		var repos []harborRepo
 		if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(p.Name)+"/repositories?page_size=100", &repos); err != nil {
 			return nil, err
 		}
 		for _, repo := range repos {
-			info := RepoInfo{
-				Project:   p.Name,
-				FullName:  repo.Name,
-				Name:      strings.TrimPrefix(repo.Name, p.Name+"/"),
-				PullCount: repo.PullCount,
-				Type:      "unknown",
-			}
-			var arts []harborArtifact
-			if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(p.Name)+"/repositories/"+url.PathEscape(info.Name)+"/artifacts?page_size=100", &arts); err == nil && len(arts) > 0 {
-				a := arts[0]
-				switch a.Type {
-				case "IMAGE":
-					info.Type = "image"
-				case "CHART":
-					info.Type = "chart"
-				default:
-					info.Type = strings.ToLower(a.Type)
-				}
-				info.PushTime = a.PushTime
-				info.Size = a.Size
-				info.Description = a.ExtraAttrs.Description
-				info.Version = a.ExtraAttrs.Version
-				info.AppVersion = a.ExtraAttrs.AppVersion
-				if info.Type == "chart" && info.Version != "" {
-					info.OciRef = "oci://" + r.host() + "/" + info.Project + "/" + info.Name + ":" + info.Version
-				}
-				for _, t := range a.Tags {
-					info.Tags = append(info.Tags, t.Name)
-				}
-				sort.Strings(info.Tags)
-			}
-			out = append(out, info)
+			refs = append(refs, repoRef{project: p.Name, repo: repo})
 		}
 	}
+
+	// 并发抓取每个仓库的 artifact（原来串行 N+1 请求很慢）。
+	out := make([]RepoInfo, len(refs))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for i, ref := range refs {
+		wg.Add(1)
+		go func(i int, ref repoRef) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			out[i] = r.buildRepoInfo(ctx, ref.project, ref.repo)
+		}(i, ref)
+	}
+	wg.Wait()
+
 	sort.Slice(out, func(i, j int) bool { return out[i].FullName < out[j].FullName })
 	return out, nil
+}
+
+// buildRepoInfo 拉取单个仓库的 artifact 并构造 RepoInfo。
+func (r *Registry) buildRepoInfo(ctx context.Context, project string, repo harborRepo) RepoInfo {
+	info := RepoInfo{
+		Project:   project,
+		FullName:  repo.Name,
+		Name:      strings.TrimPrefix(repo.Name, project+"/"),
+		PullCount: repo.PullCount,
+		Type:      "unknown",
+	}
+	var arts []harborArtifact
+	if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(project)+"/repositories/"+url.PathEscape(info.Name)+"/artifacts?page_size=100", &arts); err == nil && len(arts) > 0 {
+		a := arts[0]
+		switch a.Type {
+		case "IMAGE":
+			info.Type = "image"
+		case "CHART":
+			info.Type = "chart"
+		default:
+			info.Type = strings.ToLower(a.Type)
+		}
+		info.PushTime = a.PushTime
+		info.Size = a.Size
+		info.Description = a.ExtraAttrs.Description
+		info.Version = a.ExtraAttrs.Version
+		info.AppVersion = a.ExtraAttrs.AppVersion
+		if info.Type == "chart" && info.Version != "" {
+			info.OciRef = "oci://" + r.host() + "/" + info.Project + "/" + info.Name + ":" + info.Version
+		}
+		for _, t := range a.Tags {
+			info.Tags = append(info.Tags, t.Name)
+		}
+		sort.Strings(info.Tags)
+	}
+	return info
 }
 
 func (r *Registry) latestVersion(ctx context.Context, project, name string) (string, error) {

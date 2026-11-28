@@ -286,6 +286,16 @@ export const deleteRegistryRepository = (
   )
 }
 
+export const importRegistryImage = (
+  project: string,
+  file: File
+): Promise<{ image: string }> => {
+  const formData = new FormData()
+  formData.append('project', project)
+  formData.append('file', file)
+  return apiClient.post<{ image: string }>('/registry/images/import', formData)
+}
+
 export const fetchHelmCharts = (options?: {
   repository?: string
   query?: string
