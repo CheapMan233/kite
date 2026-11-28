@@ -3,7 +3,7 @@ import { IconEdit, IconServer } from '@tabler/icons-react'
 import { useTranslation } from 'react-i18next'
 
 import { Cluster } from '@/types/api'
-import { ClusterCreateRequest } from '@/lib/api'
+import { ClusterCreateRequest, ClusterSSHCreateRequest } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -24,11 +24,15 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 
+export type ClusterSubmitData =
+  | { mode: 'kubeconfig'; data: ClusterCreateRequest }
+  | { mode: 'ssh'; data: ClusterSSHCreateRequest }
+
 interface ClusterDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   cluster?: Cluster | null
-  onSubmit: (clusterData: ClusterCreateRequest) => void
+  onSubmit: (submit: ClusterSubmitData) => void
 }
 
 function createClusterFormData(cluster?: Cluster | null) {
@@ -72,10 +76,30 @@ function ClusterDialogContent({
   const isEditMode = !!cluster
 
   const [formData, setFormData] = useState(() => createClusterFormData(cluster))
+  const [mode, setMode] = useState<'kubeconfig' | 'ssh'>('kubeconfig')
+  const [ssh, setSsh] = useState({
+    host: '',
+    username: 'root',
+    password: '',
+    port: '22',
+  })
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
-    onSubmit(formData)
+    if (!isEditMode && mode === 'ssh') {
+      onSubmit({
+        mode: 'ssh',
+        data: {
+          name: formData.name,
+          host: ssh.host,
+          username: ssh.username,
+          password: ssh.password,
+          port: ssh.port ? Number(ssh.port) : 22,
+        },
+      })
+      return
+    }
+    onSubmit({ mode: 'kubeconfig', data: formData })
   }
 
   const handleChange = (field: string, value: string | boolean) => {
@@ -161,7 +185,74 @@ function ClusterDialogContent({
           />
         </div>
 
-        {!formData.inCluster && (
+        {!formData.inCluster && !isEditMode && (
+          <div className="space-y-2">
+            <Label>纳管方式</Label>
+            <Select
+              value={mode}
+              onValueChange={(v) => setMode(v as 'kubeconfig' | 'ssh')}
+            >
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="ssh">SSH 纳管（IP + 账号密码）</SelectItem>
+                <SelectItem value="kubeconfig">粘贴 kubeconfig</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+        )}
+
+        {!formData.inCluster && mode === 'ssh' && !isEditMode && (
+          <div className="space-y-3">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="space-y-2">
+                <Label htmlFor="ssh-host">节点 IP *</Label>
+                <Input
+                  id="ssh-host"
+                  value={ssh.host}
+                  onChange={(e) => setSsh((p) => ({ ...p, host: e.target.value }))}
+                  placeholder="如 192.168.173.2"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="ssh-port">SSH 端口</Label>
+                <Input
+                  id="ssh-port"
+                  value={ssh.port}
+                  onChange={(e) => setSsh((p) => ({ ...p, port: e.target.value }))}
+                  placeholder="22"
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="space-y-2">
+                <Label htmlFor="ssh-username">用户名 *</Label>
+                <Input
+                  id="ssh-username"
+                  value={ssh.username}
+                  onChange={(e) => setSsh((p) => ({ ...p, username: e.target.value }))}
+                  placeholder="root"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="ssh-password">密码 *</Label>
+                <Input
+                  id="ssh-password"
+                  type="password"
+                  value={ssh.password}
+                  onChange={(e) => setSsh((p) => ({ ...p, password: e.target.value }))}
+                  placeholder="root 密码"
+                />
+              </div>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              将自动 SSH 到节点读取 /etc/kubernetes/admin.conf，并把 server 地址改为节点 IP。
+            </p>
+          </div>
+        )}
+
+        {!formData.inCluster && (mode === 'kubeconfig' || isEditMode) && (
           <div className="space-y-2">
             <Label htmlFor="cluster-config">
               {t('clusterManagement.dialog.config', 'Kubeconfig')}
@@ -261,7 +352,14 @@ function ClusterDialogContent({
             type="submit"
             disabled={
               !formData.name ||
-              (!isEditMode && !formData.inCluster && !formData.config)
+              (!isEditMode &&
+                !formData.inCluster &&
+                mode === 'kubeconfig' &&
+                !formData.config) ||
+              (!isEditMode &&
+                !formData.inCluster &&
+                mode === 'ssh' &&
+                (!ssh.host || !ssh.username || !ssh.password))
             }
           >
             {isEditMode

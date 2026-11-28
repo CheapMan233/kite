@@ -256,6 +256,19 @@ export const createHelmRepository = (
   return apiClient.post<HelmRepository>('/admin/charts/repositories', body)
 }
 
+export const importHelmChart = (
+  project: string,
+  file: File
+): Promise<{ name: string; version: string; ref: string }> => {
+  const formData = new FormData()
+  formData.append('project', project)
+  formData.append('file', file)
+  return apiClient.post<{ name: string; version: string; ref: string }>(
+    '/admin/charts/import',
+    formData
+  )
+}
+
 export const deleteHelmRepository = (
   id: number
 ): Promise<{ message: string }> => {
@@ -304,11 +317,15 @@ export const fetchArtifactHubCharts = (options?: {
   )
 }
 
+export const fetchRegistryCharts = (): Promise<HelmChartList> => {
+  return fetchAPI<HelmChartList>('/charts/registry')
+}
+
 export const fetchHelmChart = (
   repository: string,
   name: string,
   version?: string,
-  source?: 'repository' | 'artifacthub'
+  source?: 'repository' | 'artifacthub' | 'registry'
 ): Promise<HelmChartDetail> => {
   const params = new URLSearchParams()
   if (version) {
@@ -318,7 +335,9 @@ export const fetchHelmChart = (
   const endpoint =
     source === 'artifacthub'
       ? `/charts/artifacthub/${encodeURIComponent(repository)}/${encodeURIComponent(name)}`
-      : `/charts/${encodeURIComponent(repository)}/${encodeURIComponent(name)}`
+      : source === 'registry'
+        ? `/charts/registry/${encodeURIComponent(repository)}/${encodeURIComponent(name)}`
+        : `/charts/${encodeURIComponent(repository)}/${encodeURIComponent(name)}`
 
   return fetchAPI<HelmChartDetail>(`${endpoint}${query ? `?${query}` : ''}`)
 }
@@ -328,7 +347,7 @@ export const fetchHelmChartContent = (
   name: string,
   content: HelmChartContentType,
   version?: string,
-  source?: 'repository' | 'artifacthub'
+  source?: 'repository' | 'artifacthub' | 'registry'
 ): Promise<HelmChartContent> => {
   const params = new URLSearchParams()
   if (version) {
@@ -338,7 +357,9 @@ export const fetchHelmChartContent = (
   const endpoint =
     source === 'artifacthub'
       ? `/charts/artifacthub/${encodeURIComponent(repository)}/${encodeURIComponent(name)}/content/${content}`
-      : `/charts/${encodeURIComponent(repository)}/${encodeURIComponent(name)}/content/${content}`
+      : source === 'registry'
+        ? `/charts/registry/${encodeURIComponent(repository)}/${encodeURIComponent(name)}/content/${content}`
+        : `/charts/${encodeURIComponent(repository)}/${encodeURIComponent(name)}/content/${content}`
 
   return fetchAPI<HelmChartContent>(`${endpoint}${query ? `?${query}` : ''}`)
 }
@@ -363,6 +384,14 @@ export const useHelmCharts = (options?: {
       options?.query || '',
     ],
     queryFn: () => fetchHelmCharts(options),
+    enabled: options?.enabled ?? true,
+  })
+}
+
+export const useRegistryCharts = (options?: { enabled?: boolean }) => {
+  return useQuery({
+    queryKey: ['helmcharts', 'registry'],
+    queryFn: fetchRegistryCharts,
     enabled: options?.enabled ?? true,
   })
 }
@@ -392,7 +421,7 @@ export const useHelmChart = (
   repository: string | undefined,
   name: string | undefined,
   version?: string,
-  source?: 'repository' | 'artifacthub',
+  source?: 'repository' | 'artifacthub' | 'registry',
   enabled = true
 ) => {
   return useQuery({
@@ -415,7 +444,7 @@ export const useHelmChartContent = (
   name: string | undefined,
   content: HelmChartContentType,
   version?: string,
-  source?: 'repository' | 'artifacthub',
+  source?: 'repository' | 'artifacthub' | 'registry',
   enabled = true
 ) => {
   return useQuery({

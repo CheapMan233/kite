@@ -284,7 +284,7 @@ function LazyChartTextTab({
   repository?: string
   name?: string
   version?: string
-  source?: 'repository' | 'artifacthub'
+  source?: 'repository' | 'artifacthub' | 'registry'
   content: HelmChartContentType
   enabled: boolean
   emptyMessage: string

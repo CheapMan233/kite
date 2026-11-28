@@ -18,6 +18,7 @@ import {
   Search,
   Settings2,
   Trash2,
+  Upload,
   XCircle,
 } from 'lucide-react'
 import { Trans, useTranslation } from 'react-i18next'
@@ -31,6 +32,7 @@ import {
   useArtifactHubCharts,
   useHelmCharts,
   useHelmRepositories,
+  useRegistryCharts,
 } from '@/lib/api'
 import { formatDate, translateError } from '@/lib/utils'
 import { usePageTitle } from '@/hooks/use-page-title'
@@ -66,12 +68,17 @@ import { DeleteConfirmationDialog } from '@/components/delete-confirmation-dialo
 import { ErrorMessage } from '@/components/error-message'
 import { HelmChartIcon } from '@/components/helm-chart-icon'
 import { ResourceTableView } from '@/components/resource-table-view'
+import { HelmChartImportDialog } from './helm-chart-import-dialog'
 
 const allRepositories = 'all'
 const artifactHubSource = 'artifacthub'
 const repositoriesSource = 'repositories'
+const registrySource = 'registry'
 const columnHelper = createColumnHelper<HelmChart>()
-type ChartSource = typeof artifactHubSource | typeof repositoriesSource
+type ChartSource =
+  | typeof artifactHubSource
+  | typeof repositoriesSource
+  | typeof registrySource
 type HelmChartListSessionState = {
   chartSource?: ChartSource
   verifiedPublisherOnly?: boolean
@@ -98,10 +105,7 @@ function readHelmChartListSessionState(): HelmChartListSessionState {
 
     return {
       chartSource:
-        state.chartSource === artifactHubSource ||
-        state.chartSource === repositoriesSource
-          ? state.chartSource
-          : undefined,
+        state.chartSource === registrySource ? state.chartSource : undefined,
       verifiedPublisherOnly:
         typeof state.verifiedPublisherOnly === 'boolean'
           ? state.verifiedPublisherOnly
@@ -128,10 +132,13 @@ function readHelmChartListSessionState(): HelmChartListSessionState {
 
 function chartDetailPath(chart: HelmChart) {
   const path = `/charts/${encodeURIComponent(chart.repositoryName)}/${encodeURIComponent(chart.name)}`
-  if (chart.source !== artifactHubSource) {
-    return path
+  if (chart.source === artifactHubSource) {
+    return `${path}?source=${artifactHubSource}`
   }
-  return `${path}?source=${artifactHubSource}`
+  if (chart.source === registrySource) {
+    return `${path}?source=${registrySource}`
+  }
+  return path
 }
 
 function ChartNameLink({ chart }: { chart: HelmChart }) {
@@ -281,7 +288,7 @@ export function HelmChartListPage() {
   const { user } = useAuth()
   const [initialSessionState] = useState(readHelmChartListSessionState)
   const [chartSource, setChartSource] = useState<ChartSource>(
-    initialSessionState.chartSource ?? artifactHubSource
+    initialSessionState.chartSource ?? registrySource
   )
   const [verifiedPublisherOnly, setVerifiedPublisherOnly] = useState(
     initialSessionState.verifiedPublisherOnly ?? false
@@ -293,6 +300,7 @@ export function HelmChartListPage() {
     initialSessionState.repositoryFilter ?? allRepositories
   )
   const [dialogOpen, setDialogOpen] = useState(false)
+  const [importOpen, setImportOpen] = useState(false)
   const [repositoryToDelete, setRepositoryToDelete] =
     useState<HelmRepository | null>(null)
   const [isDeletingRepository, setIsDeletingRepository] = useState(false)
@@ -304,6 +312,7 @@ export function HelmChartListPage() {
   const selectedRepository =
     repositoryFilter === allRepositories ? undefined : repositoryFilter
   const isArtifactHubSource = chartSource === artifactHubSource
+  const isRegistrySource = chartSource === registrySource
   const canManageRepositories = user?.isAdmin() ?? false
 
   usePageTitle(t('nav.helmCharts'))
@@ -334,7 +343,7 @@ export function HelmChartListPage() {
   )
   const localChartsQuery = useHelmCharts({
     repository: selectedRepository,
-    enabled: !isArtifactHubSource,
+    enabled: !isArtifactHubSource && !isRegistrySource,
   })
   const artifactHubChartsQuery = useArtifactHubCharts({
     query: searchQuery,
@@ -343,9 +352,14 @@ export function HelmChartListPage() {
     offset: pagination.pageIndex * pagination.pageSize,
     enabled: isArtifactHubSource,
   })
+  const registryChartsQuery = useRegistryCharts({
+    enabled: isRegistrySource,
+  })
   const activeChartsQuery = isArtifactHubSource
     ? artifactHubChartsQuery
-    : localChartsQuery
+    : isRegistrySource
+      ? registryChartsQuery
+      : localChartsQuery
   const {
     data,
     isLoading,
@@ -520,7 +534,7 @@ export function HelmChartListPage() {
           <h3 className="mb-1 text-lg font-medium">
             {t('helmCharts.messages.noCharts')}
           </h3>
-          {!isArtifactHubSource && canManageRepositories ? (
+          {!isArtifactHubSource && !isRegistrySource && canManageRepositories ? (
             <Button
               variant="outline"
               className="mt-4"
@@ -549,14 +563,11 @@ export function HelmChartListPage() {
               onValueChange={updateChartSource}
               aria-label={t('common.fields.source')}
             >
-              <ToggleGroupItem value={artifactHubSource} className="px-3">
-                {t('helmCharts.filters.artifactHub')}
-              </ToggleGroupItem>
-              <ToggleGroupItem value={repositoriesSource} className="px-3">
-                {t('helmCharts.filters.repositories')}
+              <ToggleGroupItem value={registrySource} className="px-3">
+                Harbor
               </ToggleGroupItem>
             </ToggleGroup>
-            {!isArtifactHubSource ? (
+            {!isArtifactHubSource && !isRegistrySource ? (
               <div className="flex w-full items-center gap-2 sm:w-auto">
                 <Select
                   value={repositoryFilter}
@@ -614,6 +625,14 @@ export function HelmChartListPage() {
             >
               <RefreshCw className="size-4" />
             </Button>
+            <Button
+              variant="outline"
+              size="icon"
+              aria-label="导入 Helm 包"
+              onClick={() => setImportOpen(true)}
+            >
+              <Upload className="size-4" />
+            </Button>
           </div>
 
           <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center sm:justify-end">
@@ -641,7 +660,7 @@ export function HelmChartListPage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2 sm:justify-end">
-              {!isArtifactHubSource && canManageRepositories ? (
+              {!isArtifactHubSource && !isRegistrySource && canManageRepositories ? (
                 <Button onClick={() => setDialogOpen(true)}>
                   <Plus className="size-4" />
                   {t('helmCharts.actions.addRepository')}
@@ -741,6 +760,11 @@ export function HelmChartListPage() {
         onConfirm={() => void handleDeleteRepository()}
         isDeleting={isDeletingRepository}
         additionalNote={t('helmCharts.messages.deleteRepositoryDescription')}
+      />
+      <HelmChartImportDialog
+        open={importOpen}
+        onOpenChange={setImportOpen}
+        onDone={() => void refetchCharts()}
       />
     </>
   )

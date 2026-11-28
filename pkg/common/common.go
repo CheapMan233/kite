@@ -75,6 +75,12 @@ var (
 	// Keys: "clusters", "oauth", "ldap", "rbac", "superUser"
 	ManagedSections = map[string]bool{}
 	managedMu       sync.RWMutex
+
+	// Registry（Harbor）配置，用于镜像仓浏览与 OCI chart 下发。
+	RegistryURL         = "http://127.0.0.1"
+	RegistryUsername    = "admin"
+	RegistryPassword    = "Harbor@2026cnit"
+	RegistryPlainHTTP   = true
 )
 
 const ManagedSectionError = "This section is managed by configuration file and cannot be modified through the UI"
@@ -188,5 +194,18 @@ func LoadEnvs() {
 			}
 		}
 	}
+	if v := os.Getenv("REGISTRY_URL"); v != "" {
+		RegistryURL = strings.TrimRight(v, "/")
+	}
+	if v := os.Getenv("REGISTRY_USERNAME"); v != "" {
+		RegistryUsername = v
+	}
+	if v := os.Getenv("REGISTRY_PASSWORD"); v != "" {
+		RegistryPassword = v
+	}
+	if v := os.Getenv("REGISTRY_PLAIN_HTTP"); v != "" {
+		RegistryPlainHTTP = strings.EqualFold(v, "true")
+	}
+
 	klog.Infof("Trusted proxies configured: %v", TrustedProxies)
 }

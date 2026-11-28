@@ -1,0 +1,319 @@
+package registry
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/zxh326/kite/pkg/common"
+	chart "helm.sh/helm/v4/pkg/chart/v2"
+	"helm.sh/helm/v4/pkg/chart/v2/loader"
+	helmregistry "helm.sh/helm/v4/pkg/registry"
+	"sigs.k8s.io/yaml"
+)
+
+// Registry 通过 Harbor HTTP API 浏览镜像仓与 OCI chart，并用 helm registry 客户端读取 chart 内容。
+type Registry struct {
+	baseURL  string
+	username string
+	password string
+	client   *http.Client
+
+	mu         sync.Mutex
+	reposCache []RepoInfo
+	reposAt    time.Time
+}
+
+const cacheTTL = 60 * time.Second
+
+var (
+	sharedRegistry *Registry
+	registryOnce   sync.Once
+)
+
+// NewRegistry 返回共享的 Harbor 客户端（带缓存），配置来自 common（REGISTRY_URL/USERNAME/PASSWORD）。
+func NewRegistry() *Registry {
+	registryOnce.Do(func() {
+		sharedRegistry = &Registry{
+			baseURL:  strings.TrimRight(common.RegistryURL, "/"),
+			username: common.RegistryUsername,
+			password: common.RegistryPassword,
+			client:   &http.Client{Timeout: 15 * time.Second},
+		}
+	})
+	return sharedRegistry
+}
+
+// RepoInfo 是镜像仓里的一个仓库（镜像或 chart）。
+type RepoInfo struct {
+	Project     string   `json:"project"`
+	Name        string   `json:"name"`
+	FullName    string   `json:"fullName"`
+	Type        string   `json:"type"` // image | chart | unknown
+	Tags        []string `json:"tags"`
+	PullCount   int      `json:"pullCount"`
+	PushTime    string   `json:"pushTime"`
+	Size        int64    `json:"size"`
+	Description string   `json:"description"`
+	Version     string   `json:"version"`
+	AppVersion  string   `json:"appVersion"`
+	OciRef      string   `json:"ociRef,omitempty"`
+}
+
+// ChartFile 是 chart 内的一个模板文件。
+type ChartFile struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+// ChartDetail 是 chart 的完整内容。
+type ChartDetail struct {
+	Name        string      `json:"name"`
+	Version     string      `json:"version"`
+	AppVersion  string      `json:"appVersion"`
+	Description string      `json:"description"`
+	ChartYAML   string      `json:"chartYaml"`
+	Values      string      `json:"values"`
+	Templates   []ChartFile `json:"templates"`
+}
+
+// ListRepositoriesHandler 返回全部仓库（含类型与 tag），带短 TTL 缓存。
+func (r *Registry) ListRepositoriesHandler(c *gin.Context) {
+	repos, err := r.ListRepositories(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, repos)
+}
+
+// GetChartDetailHandler 返回某个 OCI chart 的 Chart.yaml / values.yaml / templates。
+func (r *Registry) GetChartDetailHandler(c *gin.Context) {
+	d, err := r.ChartDetail(c.Request.Context(), c.Param("project"), c.Param("name"), c.Query("version"))
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, d)
+}
+
+// ListRepositories 返回全部仓库。
+func (r *Registry) ListRepositories(ctx context.Context) ([]RepoInfo, error) {
+	r.mu.Lock()
+	if r.reposCache != nil && time.Since(r.reposAt) < cacheTTL {
+		out := r.reposCache
+		r.mu.Unlock()
+		return out, nil
+	}
+	r.mu.Unlock()
+
+	repos, err := r.fetchRepositories(ctx)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	r.reposCache = repos
+	r.reposAt = time.Now()
+	r.mu.Unlock()
+	return repos, nil
+}
+
+// ChartDetail 读取 chart 的 Chart.yaml / values.yaml / templates。
+func (r *Registry) ChartDetail(ctx context.Context, project, name, version string) (*ChartDetail, error) {
+	if version == "" {
+		v, err := r.latestVersion(ctx, project, name)
+		if err != nil {
+			return nil, err
+		}
+		version = v
+	}
+	ref := r.host() + "/" + project + "/" + name + ":" + version
+	client, err := helmregistry.NewClient(
+		helmregistry.ClientOptPlainHTTP(),
+		helmregistry.ClientOptBasicAuth(r.username, r.password),
+	)
+	if err != nil {
+		return nil, err
+	}
+	result, err := client.Pull(ref)
+	if err != nil {
+		return nil, fmt.Errorf("拉取 chart %s 失败: %w", ref, err)
+	}
+	if result == nil || result.Chart == nil || len(result.Chart.Data) == 0 {
+		return nil, fmt.Errorf("chart %s 内容为空", ref)
+	}
+	ch, err := loader.LoadArchive(bytes.NewReader(result.Chart.Data))
+	if err != nil {
+		return nil, fmt.Errorf("解析 chart %s 失败: %w", ref, err)
+	}
+	d := &ChartDetail{Name: name, Version: version}
+	if ch.Metadata != nil {
+		d.Name = ch.Metadata.Name
+		d.Version = ch.Metadata.Version
+		d.AppVersion = ch.Metadata.AppVersion
+		d.Description = ch.Metadata.Description
+	}
+	d.ChartYAML = rawChartFile(ch, "Chart.yaml")
+	d.Values = rawChartFile(ch, "values.yaml")
+	if d.Values == "" && len(ch.Values) > 0 {
+		if b, err := yaml.Marshal(ch.Values); err == nil {
+			d.Values = string(b)
+		}
+	}
+	for _, f := range ch.Templates {
+		if f == nil {
+			continue
+		}
+		d.Templates = append(d.Templates, ChartFile{
+			Path:    strings.TrimPrefix(f.Name, "templates/"),
+			Content: string(f.Data),
+		})
+	}
+	sort.Slice(d.Templates, func(i, j int) bool { return d.Templates[i].Path < d.Templates[j].Path })
+	return d, nil
+}
+
+// ---------- 内部 ----------
+
+type harborProject struct {
+	Name      string `json:"name"`
+	ProjectID int    `json:"project_id"`
+}
+
+type harborRepo struct {
+	Name          string `json:"name"`
+	ArtifactCount int    `json:"artifact_count"`
+	PullCount     int    `json:"pull_count"`
+}
+
+type harborArtifact struct {
+	Type           string           `json:"type"`
+	PushTime       string           `json:"push_time"`
+	Size           int64            `json:"size"`
+	Tags           []harborTag      `json:"tags"`
+	ExtraAttrs     harborExtraAttrs `json:"extra_attrs"`
+	RepositoryName string           `json:"repository_name"`
+}
+
+type harborTag struct {
+	Name string `json:"name"`
+}
+
+type harborExtraAttrs struct {
+	Name        string `json:"name"`
+	Version     string `json:"version"`
+	AppVersion  string `json:"appVersion"`
+	Description string `json:"description"`
+}
+
+func (r *Registry) fetchRepositories(ctx context.Context) ([]RepoInfo, error) {
+	var projects []harborProject
+	if err := r.get(ctx, "/api/v2.0/projects", &projects); err != nil {
+		return nil, err
+	}
+	var out []RepoInfo
+	for _, p := range projects {
+		var repos []harborRepo
+		if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(p.Name)+"/repositories?page_size=100", &repos); err != nil {
+			return nil, err
+		}
+		for _, repo := range repos {
+			info := RepoInfo{
+				Project:   p.Name,
+				FullName:  repo.Name,
+				Name:      strings.TrimPrefix(repo.Name, p.Name+"/"),
+				PullCount: repo.PullCount,
+				Type:      "unknown",
+			}
+			var arts []harborArtifact
+			if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(p.Name)+"/repositories/"+url.PathEscape(info.Name)+"/artifacts?page_size=100", &arts); err == nil && len(arts) > 0 {
+				a := arts[0]
+				switch a.Type {
+				case "IMAGE":
+					info.Type = "image"
+				case "CHART":
+					info.Type = "chart"
+				default:
+					info.Type = strings.ToLower(a.Type)
+				}
+				info.PushTime = a.PushTime
+				info.Size = a.Size
+				info.Description = a.ExtraAttrs.Description
+				info.Version = a.ExtraAttrs.Version
+				info.AppVersion = a.ExtraAttrs.AppVersion
+				if info.Type == "chart" && info.Version != "" {
+					info.OciRef = "oci://" + r.host() + "/" + info.Project + "/" + info.Name + ":" + info.Version
+				}
+				for _, t := range a.Tags {
+					info.Tags = append(info.Tags, t.Name)
+				}
+				sort.Strings(info.Tags)
+			}
+			out = append(out, info)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].FullName < out[j].FullName })
+	return out, nil
+}
+
+func (r *Registry) latestVersion(ctx context.Context, project, name string) (string, error) {
+	var arts []harborArtifact
+	if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(project)+"/repositories/"+url.PathEscape(name)+"/artifacts?page_size=100", &arts); err != nil {
+		return "", err
+	}
+	if len(arts) == 0 || len(arts[0].Tags) == 0 {
+		return "", fmt.Errorf("chart %s/%s 无可用版本", project, name)
+	}
+	tags := make([]string, 0, len(arts[0].Tags))
+	for _, t := range arts[0].Tags {
+		tags = append(tags, t.Name)
+	}
+	sort.Strings(tags)
+	return tags[len(tags)-1], nil
+}
+
+func (r *Registry) get(ctx context.Context, path string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.baseURL+path, nil)
+	if err != nil {
+		return err
+	}
+	req.SetBasicAuth(r.username, r.password)
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("访问镜像仓失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("镜像仓返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+func (r *Registry) host() string {
+	h := r.baseURL
+	h = strings.TrimPrefix(h, "http://")
+	h = strings.TrimPrefix(h, "https://")
+	return h
+}
+
+func rawChartFile(ch *chart.Chart, name string) string {
+	for _, f := range ch.Raw {
+		if f == nil {
+			continue
+		}
+		if strings.EqualFold(strings.TrimPrefix(f.Name, "./"), name) {
+			return string(f.Data)
+		}
+	}
+	return ""
+}

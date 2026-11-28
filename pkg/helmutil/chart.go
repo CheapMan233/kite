@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zxh326/kite/pkg/common"
 	"github.com/zxh326/kite/pkg/model"
 	chart "helm.sh/helm/v4/pkg/chart/v2"
 	"helm.sh/helm/v4/pkg/chart/v2/loader"
@@ -76,8 +77,14 @@ func LoadArchive(chartURL string, repository *model.HelmRepository) (*chart.Char
 
 	if parsedURL.Scheme == "oci" {
 		registryOptions := []registry.ClientOption{}
+		if common.RegistryPlainHTTP {
+			registryOptions = append(registryOptions, registry.ClientOptPlainHTTP())
+		}
 		if useRepositoryCredentials {
 			registryOptions = append(registryOptions, registry.ClientOptBasicAuth(repository.Username, string(repository.Password)))
+		} else if common.RegistryPlainHTTP && common.RegistryUsername != "" {
+			// 内网 Harbor（HTTP）公共凭据
+			registryOptions = append(registryOptions, registry.ClientOptBasicAuth(common.RegistryUsername, common.RegistryPassword))
 		}
 		registryClient, err := registry.NewClient(registryOptions...)
 		if err != nil {

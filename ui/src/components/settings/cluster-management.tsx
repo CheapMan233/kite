@@ -7,9 +7,9 @@ import { toast } from 'sonner'
 
 import { Cluster } from '@/types/api'
 import {
-  ClusterCreateRequest,
   ClusterUpdateRequest,
   createCluster,
+  createClusterViaSSH,
   deleteCluster,
   updateCluster,
   useClusterList,
@@ -25,7 +25,8 @@ import {
 import { DeleteConfirmationDialog } from '@/components/delete-confirmation-dialog'
 
 import { Action, ActionTable } from '../action-table'
-import { ClusterDialog } from './cluster-dialog'
+import { ClusterDialog, type ClusterSubmitData } from './cluster-dialog'
+import { ProvisionClusterDialog } from './provision-cluster-dialog'
 
 export function ClusterManagement() {
   const { t } = useTranslation()
@@ -34,6 +35,7 @@ export function ClusterManagement() {
   const { data: clusters = [], isLoading, error } = useClusterList()
 
   const [showClusterDialog, setShowClusterDialog] = useState(false)
+  const [showProvisionDialog, setShowProvisionDialog] = useState(false)
   const [editingCluster, setEditingCluster] = useState<Cluster | null>(null)
   const [deletingCluster, setDeletingCluster] = useState<Cluster | null>(null)
 
@@ -192,6 +194,18 @@ export function ClusterManagement() {
     },
   })
 
+  const sshCreateMutation = useMutation({
+    mutationFn: createClusterViaSSH,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['cluster-list'] })
+      toast.success('集群纳管成功')
+      setShowClusterDialog(false)
+    },
+    onError: (error: Error) => {
+      toast.error(error.message || 'SSH 纳管失败')
+    },
+  })
+
   // Update cluster mutation
   const updateMutation = useMutation({
     mutationFn: ({ id, data }: { id: number; data: ClusterUpdateRequest }) =>
@@ -236,16 +250,20 @@ export function ClusterManagement() {
     },
   })
 
-  const handleSubmitCluster = (clusterData: ClusterCreateRequest) => {
+  const handleSubmitCluster = (submit: ClusterSubmitData) => {
+    if (submit.mode === 'ssh') {
+      sshCreateMutation.mutate(submit.data)
+      return
+    }
     if (editingCluster) {
       // Update existing cluster - use the form data directly
       updateMutation.mutate({
         id: editingCluster.id,
-        data: clusterData,
+        data: submit.data,
       })
     } else {
       // Create new cluster
-      createMutation.mutate(clusterData)
+      createMutation.mutate(submit.data)
     }
   }
 
@@ -285,16 +303,26 @@ export function ClusterManagement() {
                 {t('clusterManagement.title', 'Cluster Management')}
               </CardTitle>
             </div>
-            <Button
-              onClick={() => {
-                setEditingCluster(null)
-                setShowClusterDialog(true)
-              }}
-              className="gap-2"
-            >
-              <IconPlus className="h-4 w-4" />
-              {t('clusterManagement.actions.add', 'Add Cluster')}
-            </Button>
+            <div className="flex gap-2">
+              <Button
+                variant="outline"
+                onClick={() => setShowProvisionDialog(true)}
+                className="gap-2"
+              >
+                <IconServer className="h-4 w-4" />
+                下发集群
+              </Button>
+              <Button
+                onClick={() => {
+                  setEditingCluster(null)
+                  setShowClusterDialog(true)
+                }}
+                className="gap-2"
+              >
+                <IconPlus className="h-4 w-4" />
+                {t('clusterManagement.actions.add', 'Add Cluster')}
+              </Button>
+            </div>
           </div>
         </CardHeader>
         <CardContent>
@@ -327,6 +355,15 @@ export function ClusterManagement() {
         }}
         cluster={editingCluster}
         onSubmit={handleSubmitCluster}
+      />
+
+      <ProvisionClusterDialog
+        open={showProvisionDialog}
+        onOpenChange={setShowProvisionDialog}
+        onDone={() => {
+          setShowProvisionDialog(false)
+          queryClient.invalidateQueries({ queryKey: ['cluster-list'] })
+        }}
       />
 
       {/* Delete Confirmation Dialog */}

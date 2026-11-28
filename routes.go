@@ -17,6 +17,7 @@ import (
 	"github.com/zxh326/kite/pkg/middleware"
 	"github.com/zxh326/kite/pkg/proxy"
 	"github.com/zxh326/kite/pkg/rbac"
+	"github.com/zxh326/kite/pkg/registry"
 	"github.com/zxh326/kite/pkg/resources"
 	"github.com/zxh326/kite/pkg/search"
 	"github.com/zxh326/kite/pkg/settings"
@@ -99,9 +100,13 @@ func registerAdminRoutes(r *gin.RouterGroup, authHandler *auth.AuthHandler, cm *
 	clusterAPI := adminAPI.Group("/clusters")
 	clusterAPI.GET("/", cm.GetClusterList)
 	clusterAPI.POST("/", cm.CreateCluster)
+	clusterAPI.POST("/ssh", cm.AddClusterViaSSH)
+	clusterAPI.POST("/provision", cm.ProvisionCluster)
+	clusterAPI.GET("/provision/:id", cm.GetProvisionStatus)
 	clusterAPI.POST("/import", cm.ImportClustersFromKubeconfig)
 	clusterAPI.PUT("/:id", cm.UpdateCluster)
 	clusterAPI.DELETE("/:id", cm.DeleteCluster)
+	clusterAPI.POST("/:id/uninstall", cm.UninstallCluster)
 
 	rbacAPI := adminAPI.Group("/roles")
 	rbacAPI.GET("/", rbac.ListRoles)
@@ -142,6 +147,10 @@ func registerAdminRoutes(r *gin.RouterGroup, authHandler *auth.AuthHandler, cm *
 func registerProtectedRoutes(r *gin.RouterGroup, authHandler *auth.AuthHandler, cm *cluster.ClusterManager, helmChartsHandler *helm.HelmChartHandler) {
 	api := r.Group("/api/v1")
 	api.GET("/clusters", authHandler.RequireAuth(), cm.GetClusters)
+
+	registryClient := registry.NewRegistry()
+	api.GET("/registry/repositories", authHandler.RequireAuth(), registryClient.ListRepositoriesHandler)
+	api.GET("/registry/charts/:project/:name", authHandler.RequireAuth(), registryClient.GetChartDetailHandler)
 	defaultAPI := api.Group("")
 	defaultAPI.Use(authHandler.RequireAuth(), middleware.ClusterMiddleware(cm))
 	registerClusterProtectedRoutes(defaultAPI, helmChartsHandler)

@@ -49,6 +49,50 @@ export const createCluster = async (
   )
 }
 
+export interface ClusterSSHCreateRequest {
+  name: string
+  host: string
+  username: string
+  password: string
+  port?: number
+}
+
+export const createClusterViaSSH = async (
+  data: ClusterSSHCreateRequest
+): Promise<{ id: number; message: string }> => {
+  return await apiClient.post<{ id: number; message: string }>(
+    '/admin/clusters/ssh',
+    data
+  )
+}
+
+export interface ProvisionClusterRequest {
+  name: string
+  nodes: { address: string; user: string; password: string }[]
+  packageDir?: string
+  version?: string
+}
+
+export const provisionCluster = async (
+  data: ProvisionClusterRequest
+): Promise<{ taskId: string; status: string }> => {
+  return await apiClient.post<{ taskId: string; status: string }>(
+    '/admin/clusters/provision',
+    data
+  )
+}
+
+export const getProvisionStatus = async (
+  id: string
+): Promise<{ id: string; name: string; status: string; log: string }> => {
+  return await apiClient.get<{
+    id: string
+    name: string
+    status: string
+    log: string
+  }>(`/admin/clusters/provision/${id}`)
+}
+
 // Update cluster
 export const updateCluster = async (
   id: number,

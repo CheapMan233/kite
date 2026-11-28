@@ -10,6 +10,7 @@ import { HelmChartListPage } from './pages/helm-chart-list-page'
 import { InitializationPage } from './pages/initialization'
 import { LoginPage } from './pages/login'
 import { Overview } from './pages/overview'
+import { RegistryPage } from './pages/registry-page'
 import { ResourceDetail } from './pages/resource-detail'
 import { ResourceList } from './pages/resource-list'
 import { SettingsPage } from './pages/settings'
@@ -69,6 +70,10 @@ export const router = createBrowserRouter(
         {
           path: 'charts',
           element: <HelmChartListPage />,
+        },
+        {
+          path: 'registry',
+          element: <RegistryPage />,
         },
         {
           path: 'charts/:repository/:name',

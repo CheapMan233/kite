@@ -184,7 +184,7 @@ export interface HelmChart {
   repositoryId: number
   repositoryName: string
   repositoryUrl: string
-  source?: 'repository' | 'artifacthub'
+  source?: 'repository' | 'artifacthub' | 'registry'
   name: string
   version: string
   appVersion?: string
@@ -238,7 +238,7 @@ export interface HelmReleaseInstallRequest {
   namespace?: string
   chartUrl: string
   repositoryName?: string
-  source?: 'repository' | 'artifacthub'
+  source?: 'repository' | 'artifacthub' | 'registry'
   values?: Record<string, unknown>
   description?: string
   createNamespace?: boolean
@@ -248,7 +248,7 @@ export interface HelmReleaseInstallRequest {
 export interface HelmReleaseUpgradeRequest {
   chartUrl?: string
   repositoryName?: string
-  source?: 'repository' | 'artifacthub'
+  source?: 'repository' | 'artifacthub' | 'registry'
   values?: Record<string, unknown>
   description?: string
   forceConflicts?: boolean
@@ -266,7 +266,7 @@ export interface HelmReleaseAutoUpgrade {
   scheduleTime: string
   timeoutMinutes: number
   rollbackOnFailure: boolean
-  source?: 'repository' | 'artifacthub'
+  source?: 'repository' | 'artifacthub' | 'registry'
   repositoryName?: string
   chartName?: string
   lastCheckedAt?: string
@@ -281,7 +281,7 @@ export interface HelmReleaseAutoUpgradeRequest {
   scheduleTime: string
   timeoutMinutes: number
   rollbackOnFailure: boolean
-  source?: 'repository' | 'artifacthub'
+  source?: 'repository' | 'artifacthub' | 'registry'
   repositoryName?: string
   chartName?: string
 }
