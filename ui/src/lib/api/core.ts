@@ -277,6 +277,15 @@ export const deleteHelmRepository = (
   )
 }
 
+export const deleteRegistryRepository = (
+  project: string,
+  name: string
+): Promise<{ deleted: boolean }> => {
+  return apiClient.delete<{ deleted: boolean }>(
+    `/registry/repositories/${encodeURIComponent(project)}/${encodeURIComponent(name)}`
+  )
+}
+
 export const fetchHelmCharts = (options?: {
   repository?: string
   query?: string

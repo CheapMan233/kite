@@ -151,6 +151,7 @@ func registerProtectedRoutes(r *gin.RouterGroup, authHandler *auth.AuthHandler, 
 	registryClient := registry.NewRegistry()
 	api.GET("/registry/repositories", authHandler.RequireAuth(), registryClient.ListRepositoriesHandler)
 	api.GET("/registry/charts/:project/:name", authHandler.RequireAuth(), registryClient.GetChartDetailHandler)
+	api.DELETE("/registry/repositories/:project/:name", authHandler.RequireAuth(), authHandler.RequireAdmin(), registryClient.DeleteRepositoryHandler)
 	defaultAPI := api.Group("")
 	defaultAPI.Use(authHandler.RequireAuth(), middleware.ClusterMiddleware(cm))
 	registerClusterProtectedRoutes(defaultAPI, helmChartsHandler)

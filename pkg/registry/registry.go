@@ -106,6 +106,15 @@ func (r *Registry) GetChartDetailHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, d)
 }
 
+// DeleteRepositoryHandler 删除镜像仓里的一个仓库（chart 或镜像）。
+func (r *Registry) DeleteRepositoryHandler(c *gin.Context) {
+	if err := r.DeleteRepository(c.Request.Context(), c.Param("project"), c.Param("name")); err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"deleted": true})
+}
+
 // ListRepositories 返回全部仓库。
 func (r *Registry) ListRepositories(ctx context.Context) ([]RepoInfo, error) {
 	r.mu.Lock()
@@ -297,6 +306,30 @@ func (r *Registry) get(ctx context.Context, path string, out any) error {
 		return fmt.Errorf("镜像仓返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+// DeleteRepository 删除指定 project 下的一个仓库（chart 或镜像），并清空缓存。
+func (r *Registry) DeleteRepository(ctx context.Context, project, name string) error {
+	path := "/api/v2.0/projects/" + url.PathEscape(project) + "/repositories/" + url.PathEscape(name)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, r.baseURL+path, nil)
+	if err != nil {
+		return err
+	}
+	req.SetBasicAuth(r.username, r.password)
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("删除仓库失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("删除仓库 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	r.mu.Lock()
+	r.reposCache = nil
+	r.reposAt = time.Time{}
+	r.mu.Unlock()
+	return nil
 }
 
 func (r *Registry) host() string {

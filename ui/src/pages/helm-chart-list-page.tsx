@@ -29,6 +29,7 @@ import { HelmChart, HelmRepository } from '@/types/api'
 import {
   createHelmRepository,
   deleteHelmRepository,
+  deleteRegistryRepository,
   useArtifactHubCharts,
   useHelmCharts,
   useHelmRepositories,
@@ -304,6 +305,9 @@ export function HelmChartListPage() {
   const [repositoryToDelete, setRepositoryToDelete] =
     useState<HelmRepository | null>(null)
   const [isDeletingRepository, setIsDeletingRepository] = useState(false)
+  const [chartToDelete, setChartToDelete] = useState<HelmChart | null>(null)
+  const [isDeletingChart, setIsDeletingChart] = useState(false)
+  const [projectFilter, setProjectFilter] = useState('all')
   const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([])
   const [columnVisibility, setColumnVisibility] = useState<VisibilityState>({})
   const [pagination, setPagination] = useState<PaginationState>(
@@ -372,6 +376,17 @@ export function HelmChartListPage() {
   const totalRowCount = isArtifactHubSource
     ? (data?.total ?? charts.length)
     : charts.length
+  const projects = useMemo(
+    () =>
+      Array.from(
+        new Set(charts.map((c) => c.repositoryName).filter(Boolean))
+      ).sort(),
+    [charts]
+  )
+  const filteredCharts =
+    isRegistrySource && projectFilter !== 'all'
+      ? charts.filter((c) => c.repositoryName === projectFilter)
+      : charts
 
   const columns = useMemo(
     () => [
@@ -422,12 +437,27 @@ export function HelmChartListPage() {
           </span>
         ),
       }),
+      columnHelper.display({
+        id: 'actions',
+        header: '',
+        cell: ({ row }) =>
+          isRegistrySource ? (
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label="删除 chart"
+              onClick={() => setChartToDelete(row.original)}
+            >
+              <Trash2 className="size-4" />
+            </Button>
+          ) : null,
+      }),
     ],
-    [t]
+    [t, isRegistrySource]
   )
 
   const table = useReactTable({
-    data: charts,
+    data: filteredCharts,
     columns,
     getCoreRowModel: getCoreRowModel(),
     getFilteredRowModel: getFilteredRowModel(),
@@ -472,6 +502,26 @@ export function HelmChartListPage() {
       toast.error(translateError(err, t))
     } finally {
       setIsDeletingRepository(false)
+    }
+  }
+
+  const handleDeleteRegistryChart = async () => {
+    if (!chartToDelete) {
+      return
+    }
+    setIsDeletingChart(true)
+    try {
+      await deleteRegistryRepository(
+        chartToDelete.repositoryName,
+        chartToDelete.name
+      )
+      toast.success(t('helmCharts.messages.repositoryDeleted'))
+      setChartToDelete(null)
+      await refetchCharts()
+    } catch (err) {
+      toast.error(translateError(err, t))
+    } finally {
+      setIsDeletingChart(false)
     }
   }
 
@@ -636,6 +686,21 @@ export function HelmChartListPage() {
           </div>
 
           <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center sm:justify-end">
+            {isRegistrySource && projects.length > 1 ? (
+              <select
+                value={projectFilter}
+                onChange={(e) => setProjectFilter(e.target.value)}
+                className="h-9 rounded-md border border-input bg-background px-3 text-sm"
+                aria-label="按分类筛选"
+              >
+                <option value="all">全部分类</option>
+                {projects.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </select>
+            ) : null}
             <div className="flex w-full items-center gap-2 sm:w-auto">
               <div className="relative min-w-0 flex-1 sm:w-[280px]">
                 <Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -760,6 +825,23 @@ export function HelmChartListPage() {
         onConfirm={() => void handleDeleteRepository()}
         isDeleting={isDeletingRepository}
         additionalNote={t('helmCharts.messages.deleteRepositoryDescription')}
+      />
+      <DeleteConfirmationDialog
+        open={Boolean(chartToDelete)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setChartToDelete(null)
+          }
+        }}
+        resourceName={
+          chartToDelete
+            ? `${chartToDelete.repositoryName}/${chartToDelete.name}`
+            : ''
+        }
+        resourceType={t('helm.fields.chart')}
+        onConfirm={() => void handleDeleteRegistryChart()}
+        isDeleting={isDeletingChart}
+        additionalNote="删除后不可恢复，将从 Harbor 移除该 chart 及所有版本。"
       />
       <HelmChartImportDialog
         open={importOpen}

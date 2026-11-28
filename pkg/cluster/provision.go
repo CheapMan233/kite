@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/crypto/ssh"
 )
 
 // provisionTask 跟踪一次「下发集群」任务。
@@ -44,7 +46,7 @@ type provisionRequest struct {
 	Version    string          `json:"version"`
 }
 
-// ProvisionCluster 纳管一组节点并异步下发 K8s 集群底座（调 deploy 二进制）。
+// ProvisionCluster 纳管一组节点并异步下发 K8s 集群底座（内聚 kk create cluster，不依赖 deploy 二进制）。
 func (cm *ClusterManager) ProvisionCluster(c *gin.Context) {
 	var req provisionRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -85,7 +87,7 @@ func (cm *ClusterManager) ProvisionCluster(c *gin.Context) {
 	provisionTasks[id] = task
 	provisionTasksMu.Unlock()
 
-	go runDeployProvision(task, cfgPath, req.PackageDir)
+	go runDeployProvision(task, cfgPath, req.PackageDir, req.Nodes)
 
 	c.JSON(http.StatusAccepted, gin.H{"taskId": id, "status": "running"})
 }
@@ -111,7 +113,10 @@ func (cm *ClusterManager) GetProvisionStatus(c *gin.Context) {
 	})
 }
 
-func runDeployProvision(task *provisionTask, cfgPath, packageDir string) {
+// runDeployProvision 直接在 ClusterOne 内执行「下发集群」核心链路：
+//   解压离线二进制 → SSH 配置各节点 containerd（指向 Harbor）→ kk create cluster
+// 镜像从中心仓 Harbor 拉取，不再依赖 k8s-deploy 的 deploy 二进制。
+func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes []provisionNode) {
 	logFile, err := os.Create(task.LogPath)
 	if err != nil {
 		markProvisionStatus(task, "failed")
@@ -119,16 +124,205 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string) {
 	}
 	defer logFile.Close()
 
-	cmd := exec.Command("deploy", "deploy", "-f", cfgPath, "--package-dir", packageDir, "--yes")
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	if err := cmd.Run(); err != nil {
-		fmt.Fprintf(logFile, "\n[clusterone] deploy 失败: %v\n", err)
+	kk := locateKK(packageDir)
+	if kk == "" {
+		fmt.Fprintf(logFile, "[clusterone] 未找到 kk 二进制（%s/kubekey/kk）\n", packageDir)
 		markProvisionStatus(task, "failed")
 		return
 	}
+
+	// kk 工作目录（相对 kk 二进制目录的 kubekey/ 子目录）：清证书缓存 + 解压离线二进制。
+	kkWorkdir := filepath.Join(packageDir, "kubekey", "kubekey")
+	_ = os.RemoveAll(kkWorkdir)
+	_ = os.MkdirAll(kkWorkdir, 0o755)
+	if bundle := findOfflineBundle(packageDir); bundle != "" {
+		fmt.Fprintf(logFile, "[clusterone] 解压离线二进制 %s\n", bundle)
+		extract := exec.Command("tar", "xzf", bundle, "-C", kkWorkdir,
+			"cni", "containerd", "cri-dockerd", "crictl", "docker", "etcd", "helm", "kube", "registry", "runc")
+		extract.Stdout = logFile
+		extract.Stderr = logFile
+		_ = extract.Run()
+	} else {
+		fmt.Fprintf(logFile, "[clusterone] 未找到离线二进制包，kk 将尝试联网下载\n")
+	}
+
+	// 配置并启动各节点的 containerd（指向 Harbor，否则 kk 拉镜像时 CRI 未就绪），并先安装 runc。
+	runcBin := findRuncBinary(kkWorkdir)
+	for _, n := range nodes {
+		if runcBin != "" {
+			if err := copyFileToNode(n, runcBin, "/usr/local/sbin/runc", "+x"); err != nil {
+				fmt.Fprintf(logFile, "[clusterone] 节点 %s 安装 runc 失败: %v\n", n.Address, err)
+			} else {
+				fmt.Fprintf(logFile, "[clusterone] 已安装 runc 到节点 %s\n", n.Address)
+			}
+		}
+		fmt.Fprintf(logFile, "[clusterone] 配置节点 %s 的 containerd\n", n.Address)
+		if err := configureNodeContainerd(n, logFile); err != nil {
+			fmt.Fprintf(logFile, "[clusterone] 节点 %s containerd 配置失败: %v\n", n.Address, err)
+			markProvisionStatus(task, "failed")
+			return
+		}
+	}
+
+	// 创建集群：镜像从中心仓 Harbor 拉取。
+	createArgs := []string{"create", "cluster", "-f", cfgPath, "-y"}
+	cmd := exec.Command(kk, createArgs...)
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	fmt.Fprintf(logFile, "[clusterone] $ kk %s\n", strings.Join(createArgs, " "))
+	if err := cmd.Run(); err != nil {
+		fmt.Fprintf(logFile, "\n[clusterone] kk create cluster 失败: %v\n", err)
+		markProvisionStatus(task, "failed")
+		return
+	}
+
 	fmt.Fprintf(logFile, "\n[clusterone] 集群底座下发成功\n")
 	markProvisionStatus(task, "success")
+}
+
+// findOfflineBundle 定位 kk 离线二进制包（images/kubekey/k8s-offline*.tar.gz）。
+func findOfflineBundle(packageDir string) string {
+	if matches, err := filepath.Glob(filepath.Join(packageDir, "images", "kubekey", "k8s-offline*.tar.gz")); err == nil && len(matches) > 0 {
+		return matches[0]
+	}
+	return ""
+}
+
+// runNodeCommand SSH 到节点执行命令（root/密码，端口 22）。
+func runNodeCommand(n provisionNode, cmd string) (string, error) {
+	cfg := &ssh.ClientConfig{
+		User:            n.User,
+		Auth:            []ssh.AuthMethod{ssh.Password(n.Password)},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         10 * time.Second,
+	}
+	client, err := ssh.Dial("tcp", net.JoinHostPort(n.Address, "22"), cfg)
+	if err != nil {
+		return "", fmt.Errorf("SSH 连接 %s 失败: %w", n.Address, err)
+	}
+	defer client.Close()
+	return runSSHCommand(client, cmd)
+}
+
+// findRuncBinary 在 kk 工作目录定位 runc 二进制（runc/*/amd64/runc.amd64）。
+func findRuncBinary(kkWorkdir string) string {
+	if matches, err := filepath.Glob(filepath.Join(kkWorkdir, "runc", "*", "amd64", "runc.amd64")); err == nil && len(matches) > 0 {
+		return matches[0]
+	}
+	return ""
+}
+
+// copyFileToNode 通过 SSH stdin 管道把控制机上的文件写到节点（不依赖 scp/sshpass）。
+func copyFileToNode(n provisionNode, localPath, remotePath, mode string) error {
+	data, err := os.ReadFile(localPath)
+	if err != nil {
+		return err
+	}
+	cfg := &ssh.ClientConfig{
+		User:            n.User,
+		Auth:            []ssh.AuthMethod{ssh.Password(n.Password)},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         10 * time.Second,
+	}
+	client, err := ssh.Dial("tcp", net.JoinHostPort(n.Address, "22"), cfg)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	session, err := client.NewSession()
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		return err
+	}
+	go func() {
+		defer stdin.Close()
+		_, _ = stdin.Write(data)
+	}()
+	return session.Run("cat > " + remotePath + " && chmod " + mode + " " + remotePath)
+}
+
+// configureNodeContainerd 在节点上写 containerd systemd unit + config.toml（指向 Harbor）并启动。
+func configureNodeContainerd(n provisionNode, logFile *os.File) error {
+	out, err := runNodeCommand(n, containerdSetupScript)
+	if err != nil {
+		return fmt.Errorf("%w\n%s", err, out)
+	}
+	fmt.Fprintf(logFile, "  %s\n", strings.TrimSpace(out))
+	return nil
+}
+
+// containerdSetupScript 配置 containerd：systemd unit + CRI config（Harbor 为 insecure registry）+ 启动。
+const containerdSetupScript = `set -e
+cat > /etc/systemd/system/containerd.service <<'UNIT'
+[Unit]
+Description=containerd container runtime
+After=network.target local-fs.target
+[Service]
+ExecStartPre=-/sbin/modprobe overlay
+ExecStart=/usr/bin/containerd
+Delegate=yes
+KillMode=process
+Restart=always
+RestartSec=5
+LimitNPROC=infinity
+LimitCORE=infinity
+TasksMax=infinity
+OOMScoreAdjust=-999
+[Install]
+WantedBy=multi-user.target
+UNIT
+mkdir -p /etc/containerd/certs.d/192.168.173.21
+cat > /etc/containerd/config.toml <<'CONFIG'
+version = 2
+[plugins]
+  [plugins."io.containerd.grpc.v1.cri"]
+    sandbox_image = "192.168.173.21/kubesphereio/pause:3.9"
+    enable_unprivileged_ports = true
+    enable_unprivileged_icmp = true
+    [plugins."io.containerd.grpc.v1.cri".containerd]
+      [plugins."io.containerd.grpc.v1.cri".containerd.runtimes]
+        [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc]
+          runtime_type = "io.containerd.runc.v2"
+          [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+            SystemdCgroup = true
+    [plugins."io.containerd.grpc.v1.cri".registry]
+      [plugins."io.containerd.grpc.v1.cri".registry.mirrors]
+        [plugins."io.containerd.grpc.v1.cri".registry.mirrors."192.168.173.21"]
+          endpoint = ["http://192.168.173.21"]
+      [plugins."io.containerd.grpc.v1.cri".registry.configs]
+        [plugins."io.containerd.grpc.v1.cri".registry.configs."192.168.173.21".tls]
+          insecure_skip_verify = true
+CONFIG
+cat > /etc/containerd/certs.d/192.168.173.21/hosts.toml <<'HOSTS'
+server = "http://192.168.173.21"
+[host."http://192.168.173.21"]
+  capabilities = ["pull", "resolve"]
+  skip_verify = true
+HOSTS
+systemctl daemon-reload
+systemctl enable --now containerd
+sleep 3
+systemctl is-active containerd
+`
+
+// locateKK 定位 kk（KubeKey）二进制：依次找 packageDir/artifacts/bin/kk、packageDir/kubekey/kk，回退 PATH。
+func locateKK(packageDir string) string {
+	for _, cand := range []string{
+		filepath.Join(packageDir, "artifacts", "bin", "kk"),
+		filepath.Join(packageDir, "kubekey", "kk"),
+	} {
+		if _, err := os.Stat(cand); err == nil {
+			return cand
+		}
+	}
+	if p, err := exec.LookPath("kk"); err == nil {
+		return p
+	}
+	return ""
 }
 
 func markProvisionStatus(task *provisionTask, status string) {
@@ -159,7 +353,7 @@ metadata:
   name: %s
 spec:
   vip: ""
-  ntp: "127.0.0.1"
+  ntp: "ntp.aliyun.com"
   hosts:
 %s
   roleGroups:
@@ -192,12 +386,12 @@ spec:
       enabled: false
   registry:
     auths:
-      "registry.cnit.local":
+      "192.168.173.21":
         skipTLSVerify: true
-    privateRegistry: "registry.cnit.local"
+    privateRegistry: "192.168.173.21"
     namespaceOverride: "kubesphereio"
     registryMirrors: []
-    insecureRegistries: []
+    insecureRegistries: ["192.168.173.21"]
   addons: []
 `, name, strings.Join(hostLines, "\n"), listYAML(names), listYAML(names), listYAML(names), first, version)
 }
