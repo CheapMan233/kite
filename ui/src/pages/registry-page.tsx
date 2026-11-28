@@ -53,6 +53,17 @@ function formatBytes(n: number) {
 
 type SortKey = 'fullName' | 'project' | 'pullCount' | 'size' | 'pushTime'
 type SortDir = 'asc' | 'desc'
+type Category = 'all' | 'k8s' | 'longhorn' | 'middleware'
+
+function imageCategory(project: string): Exclude<Category, 'all'> {
+  if (project === 'longhornio') {
+    return 'longhorn'
+  }
+  if (project === 'kubesphereio' || project === 'metrics-server') {
+    return 'k8s'
+  }
+  return 'middleware'
+}
 
 export function RegistryPage() {
   usePageTitle('镜像仓库')
@@ -60,6 +71,7 @@ export function RegistryPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [search, setSearch] = useState('')
+  const [category, setCategory] = useState<Category>('all')
   const [sortKey, setSortKey] = useState<SortKey>('fullName')
   const [sortDir, setSortDir] = useState<SortDir>('asc')
   const [repoToDelete, setRepoToDelete] = useState<RepoInfo | null>(null)
@@ -89,16 +101,20 @@ export function RegistryPage() {
   const images = useMemo(() => repos.filter((r) => r.type === 'image'), [repos])
 
   const filtered = useMemo(() => {
+    const byCat =
+      category === 'all'
+        ? images
+        : images.filter((r) => imageCategory(r.project) === category)
     const q = search.trim().toLowerCase()
     if (!q) {
-      return images
+      return byCat
     }
-    return images.filter((r) =>
+    return byCat.filter((r) =>
       [r.fullName, r.project, ...(r.tags || [])].some((v) =>
         v?.toLowerCase().includes(q)
       )
     )
-  }, [images, search])
+  }, [images, search, category])
 
   const sorted = useMemo(() => {
     const list = [...filtered]
@@ -227,6 +243,26 @@ export function RegistryPage() {
             <RefreshCw className="size-4" />
           </Button>
         </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        {(
+          [
+            { value: 'all', label: '全部' },
+            { value: 'k8s', label: 'K8s' },
+            { value: 'longhorn', label: 'Longhorn' },
+            { value: 'middleware', label: '中间件' },
+          ] as { value: Category; label: string }[]
+        ).map((c) => (
+          <Button
+            key={c.value}
+            variant={category === c.value ? 'default' : 'outline'}
+            size="sm"
+            onClick={() => setCategory(c.value)}
+          >
+            {c.label}
+          </Button>
+        ))}
       </div>
 
       <div className="relative w-full sm:w-[320px]">
