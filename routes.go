@@ -107,6 +107,7 @@ func registerAdminRoutes(r *gin.RouterGroup, authHandler *auth.AuthHandler, cm *
 	clusterAPI.PUT("/:id", cm.UpdateCluster)
 	clusterAPI.DELETE("/:id", cm.DeleteCluster)
 	clusterAPI.POST("/:id/uninstall", cm.UninstallCluster)
+	clusterAPI.GET("/uninstall/:id", cm.GetUninstallStatus)
 
 	rbacAPI := adminAPI.Group("/roles")
 	rbacAPI.GET("/", rbac.ListRoles)

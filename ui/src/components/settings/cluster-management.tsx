@@ -11,7 +11,6 @@ import {
   createCluster,
   createClusterViaSSH,
   deleteCluster,
-  uninstallCluster,
   updateCluster,
   useClusterList,
 } from '@/lib/api'
@@ -28,6 +27,7 @@ import { DeleteConfirmationDialog } from '@/components/delete-confirmation-dialo
 import { Action, ActionTable } from '../action-table'
 import { ClusterDialog, type ClusterSubmitData } from './cluster-dialog'
 import { ProvisionClusterDialog } from './provision-cluster-dialog'
+import { UninstallClusterDialog } from './uninstall-cluster-dialog'
 
 export function ClusterManagement() {
   const { t } = useTranslation()
@@ -288,24 +288,6 @@ export function ClusterManagement() {
     deleteMutation.mutate(deletingCluster.id)
   }
 
-  // Uninstall cluster mutation
-  const uninstallMutation = useMutation({
-    mutationFn: uninstallCluster,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['cluster-list'] })
-      toast.success('集群已卸载')
-      setUninstallingCluster(null)
-    },
-    onError: (error: Error) => {
-      toast.error(error.message || '卸载失败')
-    },
-  })
-
-  const handleUninstallCluster = () => {
-    if (!uninstallingCluster) return
-    uninstallMutation.mutate(uninstallingCluster.id)
-  }
-
   if (isLoading) {
     return (
       <div className="flex items-center justify-center py-8">
@@ -413,15 +395,23 @@ export function ClusterManagement() {
         )}
       />
 
-      {/* Uninstall Confirmation Dialog */}
-      <DeleteConfirmationDialog
+      {/* Uninstall Dialog (with progress/log) */}
+      <UninstallClusterDialog
         open={!!uninstallingCluster}
-        onOpenChange={() => setUninstallingCluster(null)}
-        onConfirm={handleUninstallCluster}
-        resourceName={uninstallingCluster?.name || ''}
-        resourceType="cluster"
-        isDeleting={uninstallMutation.isPending}
-        additionalNote="将销毁该集群的 K8s 资源（kk delete cluster）并从 kite 删除记录，不可恢复。仅对「下发集群」创建的集群有效。"
+        onOpenChange={(open) => {
+          if (!open) {
+            setUninstallingCluster(null)
+          }
+        }}
+        cluster={
+          uninstallingCluster
+            ? { id: uninstallingCluster.id, name: uninstallingCluster.name }
+            : null
+        }
+        onDone={() => {
+          setUninstallingCluster(null)
+          queryClient.invalidateQueries({ queryKey: ['cluster-list'] })
+        }}
       />
     </div>
   )
