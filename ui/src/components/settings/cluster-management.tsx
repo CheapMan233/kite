@@ -11,6 +11,7 @@ import {
   createCluster,
   createClusterViaSSH,
   deleteCluster,
+  uninstallCluster,
   updateCluster,
   useClusterList,
 } from '@/lib/api'
@@ -38,6 +39,9 @@ export function ClusterManagement() {
   const [showProvisionDialog, setShowProvisionDialog] = useState(false)
   const [editingCluster, setEditingCluster] = useState<Cluster | null>(null)
   const [deletingCluster, setDeletingCluster] = useState<Cluster | null>(null)
+  const [uninstallingCluster, setUninstallingCluster] = useState<Cluster | null>(
+    null
+  )
 
   const getClusterTypeBadge = useCallback(
     (cluster: Cluster) => {
@@ -160,6 +164,18 @@ export function ClusterManagement() {
       },
       {
         label: (
+          <div className="inline-flex items-center gap-2 text-orange-600 dark:text-orange-400">
+            <IconTrash className="h-4 w-4" />
+            卸载集群
+          </div>
+        ),
+        shouldDisable: (cluster) => cluster.isDefault,
+        onClick: (cluster) => {
+          setUninstallingCluster(cluster)
+        },
+      },
+      {
+        label: (
           <div className="inline-flex items-center gap-2 text-destructive">
             <IconTrash className="h-4 w-4" />
             {t('common.actions.delete', 'Delete')}
@@ -272,6 +288,24 @@ export function ClusterManagement() {
     deleteMutation.mutate(deletingCluster.id)
   }
 
+  // Uninstall cluster mutation
+  const uninstallMutation = useMutation({
+    mutationFn: uninstallCluster,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['cluster-list'] })
+      toast.success('集群已卸载')
+      setUninstallingCluster(null)
+    },
+    onError: (error: Error) => {
+      toast.error(error.message || '卸载失败')
+    },
+  })
+
+  const handleUninstallCluster = () => {
+    if (!uninstallingCluster) return
+    uninstallMutation.mutate(uninstallingCluster.id)
+  }
+
   if (isLoading) {
     return (
       <div className="flex items-center justify-center py-8">
@@ -377,6 +411,17 @@ export function ClusterManagement() {
           'clusterManagement.deleteConfirmation',
           "This action will only remove the current cluster's configuration in kite and will not delete any cluster resources."
         )}
+      />
+
+      {/* Uninstall Confirmation Dialog */}
+      <DeleteConfirmationDialog
+        open={!!uninstallingCluster}
+        onOpenChange={() => setUninstallingCluster(null)}
+        onConfirm={handleUninstallCluster}
+        resourceName={uninstallingCluster?.name || ''}
+        resourceType="cluster"
+        isDeleting={uninstallMutation.isPending}
+        additionalNote="将销毁该集群的 K8s 资源（kk delete cluster）并从 kite 删除记录，不可恢复。仅对「下发集群」创建的集群有效。"
       />
     </div>
   )

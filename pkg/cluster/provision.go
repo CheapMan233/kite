@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/zxh326/kite/pkg/model"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -176,8 +177,49 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes [
 		return
 	}
 
+	// 保存稳定 YAML 供后续卸载使用
+	stableDir := "/data/clusterone/clusters"
+	_ = os.MkdirAll(stableDir, 0o755)
+	if b, err := os.ReadFile(cfgPath); err == nil {
+		_ = os.WriteFile(filepath.Join(stableDir, task.Name+".yaml"), b, 0o600)
+	}
+
+	// 自动纳管：SSH 到首个节点取 kubeconfig，注册进集群列表
+	if len(nodes) > 0 {
+		if err := registerClusterFromNode(task.Name, nodes[0]); err != nil {
+			fmt.Fprintf(logFile, "[clusterone] 自动纳管失败(可手动纳管): %v\n", err)
+		} else {
+			fmt.Fprintf(logFile, "[clusterone] 已自动纳管集群 %s\n", task.Name)
+		}
+	}
+
 	fmt.Fprintf(logFile, "\n[clusterone] 集群底座下发成功\n")
 	markProvisionStatus(task, "success")
+}
+
+// registerClusterFromNode 下发成功后自动纳管：SSH 取 kubeconfig 并注册进 kite。
+func registerClusterFromNode(name string, n provisionNode) error {
+	if _, err := model.GetClusterByName(name); err == nil {
+		return fmt.Errorf("集群 %s 已存在", name)
+	}
+	kubeconfig, err := fetchKubeconfigViaSSH(n.Address, 22, n.User, n.Password)
+	if err != nil {
+		return err
+	}
+	kubeconfig, err = rewriteKubeconfigServer(kubeconfig, n.Address)
+	if err != nil {
+		return err
+	}
+	cluster := &model.Cluster{
+		Name:   name,
+		Config: model.SecretString(kubeconfig),
+		Enable: true,
+	}
+	if err := model.AddCluster(cluster); err != nil {
+		return err
+	}
+	TriggerClusterSync()
+	return nil
 }
 
 // findOfflineBundle 定位 kk 离线二进制包（images/kubekey/k8s-offline*.tar.gz）。

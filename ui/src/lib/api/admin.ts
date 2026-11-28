@@ -111,6 +111,16 @@ export const deleteCluster = async (
   return await apiClient.delete<{ message: string }>(`/admin/clusters/${id}`)
 }
 
+// Uninstall cluster (destroy actual K8s cluster via kk delete cluster)
+export const uninstallCluster = async (
+  id: number
+): Promise<{ status: string; output?: string }> => {
+  return await apiClient.post<{ status: string; output?: string }>(
+    `/admin/clusters/${id}/uninstall`,
+    {}
+  )
+}
+
 // OAuth Provider Management
 export interface OAuthProviderCreateRequest {
   name: string
