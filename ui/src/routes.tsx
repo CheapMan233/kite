@@ -5,6 +5,7 @@ import { InitCheckRoute } from './components/init-check-route'
 import { ProtectedRoute } from './components/protected-route'
 import { getSubPath } from './lib/subpath'
 import { CRListPage } from './pages/cr-list-page'
+import { EnvironmentPage } from './pages/environment-page'
 import { HelmChartDetailPage } from './pages/helm-chart-detail-page'
 import { HelmChartListPage } from './pages/helm-chart-list-page'
 import { InitializationPage } from './pages/initialization'
@@ -74,6 +75,10 @@ export const router = createBrowserRouter(
         {
           path: 'registry',
           element: <RegistryPage />,
+        },
+        {
+          path: 'environments',
+          element: <EnvironmentPage />,
         },
         {
           path: 'charts/:repository/:name',

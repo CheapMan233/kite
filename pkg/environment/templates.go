@@ -164,6 +164,156 @@ metadata: {name: redis, namespace: __NS__}
 spec:
   selector: {app: redis}
   ports: [{port: 6379, targetPort: 6379}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: redis-sentinel-config, namespace: __NS__}
+data:
+  sentinel.conf: |
+    port 26379
+    sentinel resolve-hostnames yes
+    sentinel announce-hostnames yes
+    sentinel monitor mymaster redis.__NS__.svc.cluster.local 6379 1
+    sentinel auth-pass mymaster cnit
+    sentinel down-after-milliseconds mymaster 5000
+    sentinel failover-timeout mymaster 10000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: redis-sentinel, namespace: __NS__, labels: {app: redis-sentinel}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: redis-sentinel}}
+  template:
+    metadata: {labels: {app: redis-sentinel}}
+    spec:
+      containers:
+      - name: sentinel
+        image: registry.cnit.local:5000/bitnamilegacy/redis-sentinel:7.2.4-debian-12-r7
+        command: ["sh", "-c", "cp /etc/redis/sentinel.conf /tmp/sentinel.conf && exec redis-sentinel /tmp/sentinel.conf"]
+        ports: [{name: sentinel, containerPort: 26379}]
+        resources:
+          requests: {cpu: 100m, memory: 128Mi}
+          limits: {cpu: 200m, memory: 256Mi}
+        volumeMounts: [{name: config, mountPath: /etc/redis}]
+      volumes:
+      - name: config
+        configMap: {name: redis-sentinel-config}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: redis-sentinel, namespace: __NS__}
+spec:
+  selector: {app: redis-sentinel}
+  ports: [{name: sentinel, port: 26379, targetPort: 26379}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: elasticsearch, namespace: __NS__, labels: {app: elasticsearch}}
+spec:
+  clusterIP: None
+  selector: {app: elasticsearch}
+  ports:
+  - {name: http, port: 9200, targetPort: 9200}
+  - {name: transport, port: 9300, targetPort: 9300}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: elasticsearch, namespace: __NS__, labels: {app: elasticsearch}}
+spec:
+  serviceName: elasticsearch
+  replicas: 1
+  selector: {matchLabels: {app: elasticsearch}}
+  template:
+    metadata: {labels: {app: elasticsearch}}
+    spec:
+      securityContext: {fsGroup: 1000}
+      containers:
+      - name: elasticsearch
+        image: registry.cnit.local:5000/middleware/elasticsearch-ik:8.15.0
+        imagePullPolicy: IfNotPresent
+        ports:
+        - {name: http, containerPort: 9200}
+        - {name: transport, containerPort: 9300}
+        env:
+        - {name: cluster.name, value: es-__NS__}
+        - {name: node.name, value: elasticsearch-0}
+        - {name: network.host, value: 0.0.0.0}
+        - {name: discovery.type, value: single-node}
+        - {name: xpack.security.enabled, value: "false"}
+        - {name: xpack.security.enrollment.enabled, value: "false"}
+        - {name: xpack.security.http.ssl.enabled, value: "false"}
+        - {name: xpack.security.transport.ssl.enabled, value: "false"}
+        - {name: ES_JAVA_OPTS, value: "-Xms512m -Xmx512m"}
+        - {name: TZ, value: Asia/Shanghai}
+        resources:
+          requests: {cpu: "1", memory: 512Mi}
+          limits: {cpu: 1500m, memory: 1Gi}
+        readinessProbe: {httpGet: {path: /, port: 9200}, initialDelaySeconds: 20, periodSeconds: 10}
+        volumeMounts:
+        - {name: data, mountPath: /usr/share/elasticsearch/data}
+        - {name: zoneinfo, mountPath: /usr/share/zoneinfo, readOnly: true}
+      volumes:
+      - name: zoneinfo
+        hostPath: {path: /usr/share/zoneinfo}
+  volumeClaimTemplates:
+  - metadata: {name: data}
+    spec:
+      accessModes: [ReadWriteOnce]
+      resources: {requests: {storage: 20Gi}}
+---
+apiVersion: apps.kubeblocks.io/v1
+kind: Cluster
+metadata: {name: mysql, namespace: __NS__}
+spec:
+  clusterDef: mysql
+  topology: semisync
+  terminationPolicy: Delete
+  componentSpecs:
+  - name: mysql
+    componentDef: mysql-5.7-1.0.2
+    serviceVersion: "5.7.44"
+    replicas: 1
+    resources:
+      requests: {cpu: 500m, memory: 2Gi}
+      limits: {cpu: "1", memory: 4Gi}
+    volumeClaimTemplates:
+    - name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: longhorn-1
+        resources: {requests: {storage: 10Gi}}
+---
+apiVersion: apps.kubeblocks.io/v1
+kind: Cluster
+metadata: {name: kafka, namespace: __NS__}
+spec:
+  clusterDef: kafka
+  topology: combined
+  terminationPolicy: Delete
+  componentSpecs:
+  - name: kafka-combine
+    componentDef: kafka-combine-1.0.2
+    serviceVersion: "3.3.2"
+    replicas: 1
+    resources:
+      requests: {cpu: 500m, memory: 1Gi}
+      limits: {cpu: "1", memory: 2Gi}
+    volumeClaimTemplates:
+    - name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: longhorn-1
+        resources: {requests: {storage: 10Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: kafka, namespace: __NS__}
+spec:
+  selector:
+    app.kubernetes.io/instance: kafka
+    apps.kubeblocks.io/component-name: kafka-combine
+  ports: [{name: kafka, port: 9092, targetPort: 9092}]
 `
 
 const rbacTpl = `apiVersion: rbac.authorization.k8s.io/v1

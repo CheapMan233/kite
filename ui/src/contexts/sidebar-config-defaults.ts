@@ -77,6 +77,12 @@ defaultMenus['sidebar.groups.application'].push({
   icon: getResourceIconComponent('IconPackage'),
 })
 
+defaultMenus['sidebar.groups.application'].push({
+  titleKey: 'nav.environments',
+  url: '/environments',
+  icon: getResourceIconComponent('IconBox'),
+})
+
 export const SIDEBAR_CONFIG_VERSION = 4
 
 function getIconName(iconComponent: ComponentType<{ className?: string }>) {

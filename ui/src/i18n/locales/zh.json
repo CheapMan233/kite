@@ -461,7 +461,8 @@
     "storageversionmigrations": "StorageVersionMigrations",
     "helmReleases": "Helm Release",
     "helmCharts": "App Catalog",
-    "registry": "镜像仓库"
+    "registry": "镜像仓库",
+    "environments": "隔离环境"
   },
   "overview": {
     "title": "概览",

@@ -456,7 +456,8 @@
     "storageversionmigrations": "StorageVersionMigrations",
     "helmReleases": "Helm Release",
     "helmCharts": "App Catalog",
-    "registry": "Registry"
+    "registry": "Registry",
+    "environments": "Isolated Environments"
   },
   "overview": {
     "title": "Overview",

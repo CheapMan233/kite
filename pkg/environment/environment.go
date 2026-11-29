@@ -161,8 +161,14 @@ func applyManifests(ctx context.Context, cs *cluster.ClientSet, ns, yamls string
 			obj.SetNamespace(ns)
 		}
 		gvr := gvrFor(obj)
-		if _, err := dyn.Resource(gvr).Namespace(obj.GetNamespace()).Apply(ctx, obj.GetName(), obj,
-			metav1.ApplyOptions{FieldManager: "clusterone", Force: true}); err != nil {
+		applyOpts := metav1.ApplyOptions{FieldManager: "clusterone", Force: true}
+		var err error
+		if obj.GetKind() == "ClusterRole" || obj.GetKind() == "ClusterRoleBinding" {
+			_, err = dyn.Resource(gvr).Apply(ctx, obj.GetName(), obj, applyOpts)
+		} else {
+			_, err = dyn.Resource(gvr).Namespace(obj.GetNamespace()).Apply(ctx, obj.GetName(), obj, applyOpts)
+		}
+		if err != nil {
 			return fmt.Errorf("apply %s %s 失败: %w", gvr.Resource, obj.GetName(), err)
 		}
 	}
