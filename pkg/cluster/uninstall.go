@@ -119,9 +119,8 @@ func runUninstall(task *uninstallTask, cluster *model.Cluster) {
 	cmd.Stderr = logFile
 	fmt.Fprintf(logFile, "[clusterone] $ kk delete cluster -f %s -y\n", cfgFile.Name())
 	if err := cmd.Run(); err != nil {
-		fmt.Fprintf(logFile, "\n[clusterone] 卸载失败: %v\n", err)
-		markUninstallStatus(task, "failed")
-		return
+		// 不视为致命：集群可能已部分卸载，继续清理节点本地数据 + 删除记录。
+		fmt.Fprintf(logFile, "[clusterone] 警告: kk delete cluster 退出非零（可能已部分卸载），继续清理: %v\n", err)
 	}
 
 	// 深度清理：删除各节点的中间件本地数据 + K8s/containerd 残留
