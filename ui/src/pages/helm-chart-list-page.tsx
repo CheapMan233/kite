@@ -169,6 +169,21 @@ function chartMatchesSearch(chart: HelmChart, query: string) {
   ].some((value) => value?.toLowerCase().includes(searchQuery))
 }
 
+type ChartCategory = 'all' | 'middleware' | 'tbos' | 'pess' | 'other'
+
+function chartCategory(project: string): Exclude<ChartCategory, 'all'> {
+  if (project === 'middleware') {
+    return 'middleware'
+  }
+  if (project === 'tbos') {
+    return 'tbos'
+  }
+  if (project === 'pess') {
+    return 'pess'
+  }
+  return 'other'
+}
+
 function AddRepositoryDialog({
   open,
   onOpenChange,
@@ -376,16 +391,11 @@ export function HelmChartListPage() {
   const totalRowCount = isArtifactHubSource
     ? (data?.total ?? charts.length)
     : charts.length
-  const projects = useMemo(
-    () =>
-      Array.from(
-        new Set(charts.map((c) => c.repositoryName).filter(Boolean))
-      ).sort(),
-    [charts]
-  )
   const filteredCharts =
     isRegistrySource && projectFilter !== 'all'
-      ? charts.filter((c) => c.repositoryName === projectFilter)
+      ? charts.filter(
+          (c) => chartCategory(c.repositoryName || '') === projectFilter
+        )
       : charts
 
   const columns = useMemo(
@@ -686,20 +696,27 @@ export function HelmChartListPage() {
           </div>
 
           <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center sm:justify-end">
-            {isRegistrySource && projects.length > 1 ? (
-              <select
-                value={projectFilter}
-                onChange={(e) => setProjectFilter(e.target.value)}
-                className="h-9 rounded-md border border-input bg-background px-3 text-sm"
-                aria-label="按分类筛选"
-              >
-                <option value="all">全部分类</option>
-                {projects.map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
+            {isRegistrySource ? (
+              <div className="flex flex-wrap items-center gap-2">
+                {(
+                  [
+                    { value: 'all', label: '全部' },
+                    { value: 'middleware', label: '中间件' },
+                    { value: 'tbos', label: 'tbos' },
+                    { value: 'pess', label: 'pess' },
+                    { value: 'other', label: '其他' },
+                  ] as { value: ChartCategory; label: string }[]
+                ).map((c) => (
+                  <Button
+                    key={c.value}
+                    variant={projectFilter === c.value ? 'default' : 'outline'}
+                    size="sm"
+                    onClick={() => setProjectFilter(c.value)}
+                  >
+                    {c.label}
+                  </Button>
                 ))}
-              </select>
+              </div>
             ) : null}
             <div className="flex w-full items-center gap-2 sm:w-auto">
               <div className="relative min-w-0 flex-1 sm:w-[280px]">
