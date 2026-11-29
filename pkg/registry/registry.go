@@ -226,7 +226,7 @@ type harborExtraAttrs struct {
 
 func (r *Registry) fetchRepositories(ctx context.Context) ([]RepoInfo, error) {
 	var projects []harborProject
-	if err := r.get(ctx, "/api/v2.0/projects", &projects); err != nil {
+	if err := r.get(ctx, "/api/v2.0/projects?page_size=100", &projects); err != nil {
 		return nil, err
 	}
 
@@ -246,27 +246,37 @@ func (r *Registry) fetchRepositories(ctx context.Context) ([]RepoInfo, error) {
 	}
 
 	// 并发抓取每个仓库的 artifact（原来串行 N+1 请求很慢）。
-	out := make([]RepoInfo, len(refs))
+	var out []RepoInfo
+	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
-	for i, ref := range refs {
+	for _, ref := range refs {
 		wg.Add(1)
-		go func(i int, ref repoRef) {
+		go func(ref repoRef) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			out[i] = r.buildRepoInfo(ctx, ref.project, ref.repo)
-		}(i, ref)
+			infos := r.buildRepoInfos(ctx, ref.project, ref.repo)
+			mu.Lock()
+			out = append(out, infos...)
+			mu.Unlock()
+		}(ref)
 	}
 	wg.Wait()
 
-	sort.Slice(out, func(i, j int) bool { return out[i].FullName < out[j].FullName })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].FullName != out[j].FullName {
+			return out[i].FullName < out[j].FullName
+		}
+		return out[i].Type < out[j].Type
+	})
 	return out, nil
 }
 
-// buildRepoInfo 拉取单个仓库的 artifact 并构造 RepoInfo。
-func (r *Registry) buildRepoInfo(ctx context.Context, project string, repo harborRepo) RepoInfo {
-	info := RepoInfo{
+// buildRepoInfos 拉取单个仓库的 artifact，按类型（image/chart）分别构造 RepoInfo。
+// 一个仓库可能同时有 IMAGE 与 CHART artifact，此时返回两条，供镜像仓库与 App Catalog 各自过滤。
+func (r *Registry) buildRepoInfos(ctx context.Context, project string, repo harborRepo) []RepoInfo {
+	base := RepoInfo{
 		Project:   project,
 		FullName:  repo.Name,
 		Name:      strings.TrimPrefix(repo.Name, project+"/"),
@@ -274,30 +284,47 @@ func (r *Registry) buildRepoInfo(ctx context.Context, project string, repo harbo
 		Type:      "unknown",
 	}
 	var arts []harborArtifact
-	if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(project)+"/repositories/"+url.PathEscape(info.Name)+"/artifacts?page_size=100", &arts); err == nil && len(arts) > 0 {
-		a := arts[0]
-		switch a.Type {
-		case "IMAGE":
-			info.Type = "image"
-		case "CHART":
-			info.Type = "chart"
-		default:
-			info.Type = strings.ToLower(a.Type)
-		}
-		info.PushTime = a.PushTime
-		info.Size = a.Size
-		info.Description = a.ExtraAttrs.Description
-		info.Version = a.ExtraAttrs.Version
-		info.AppVersion = a.ExtraAttrs.AppVersion
-		if info.Type == "chart" && info.Version != "" {
-			info.OciRef = "oci://" + r.host() + "/" + info.Project + "/" + info.Name + ":" + info.Version
-		}
-		for _, t := range a.Tags {
-			info.Tags = append(info.Tags, t.Name)
-		}
-		sort.Strings(info.Tags)
+	if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(project)+"/repositories/"+url.PathEscape(base.Name)+"/artifacts?page_size=100", &arts); err != nil || len(arts) == 0 {
+		return []RepoInfo{base}
 	}
-	return info
+
+	groups := map[string]*RepoInfo{}
+	for _, a := range arts {
+		t := strings.ToLower(a.Type)
+		if t != "image" && t != "chart" {
+			continue
+		}
+		g, ok := groups[t]
+		if !ok {
+			g = &RepoInfo{
+				Project:     project,
+				FullName:    repo.Name,
+				Name:        base.Name,
+				PullCount:   repo.PullCount,
+				Type:        t,
+				PushTime:    a.PushTime,
+				Size:        a.Size,
+				Description: a.ExtraAttrs.Description,
+				Version:     a.ExtraAttrs.Version,
+				AppVersion:  a.ExtraAttrs.AppVersion,
+			}
+			groups[t] = g
+		}
+		for _, tg := range a.Tags {
+			g.Tags = append(g.Tags, tg.Name)
+		}
+	}
+
+	var out []RepoInfo
+	for _, g := range groups {
+		sort.Strings(g.Tags)
+		if g.Type == "chart" && g.Version != "" {
+			g.OciRef = "oci://" + r.host() + "/" + g.Project + "/" + g.Name + ":" + g.Version
+		}
+		out = append(out, *g)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Type < out[j].Type })
+	return out
 }
 
 func (r *Registry) latestVersion(ctx context.Context, project, name string) (string, error) {
