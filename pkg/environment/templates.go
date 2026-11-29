@@ -1,0 +1,276 @@
+package environment
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+
+	"github.com/zxh326/kite/pkg/cluster"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/remotecommand"
+)
+
+// chartSpec 描述一个待下发 chart：release 名 + 中心仓项目 + chart 名。
+type chartSpec struct {
+	release   string
+	project   string
+	chart     string
+	imageRepo string // 为空则用模板默认值（已重写到中心仓）
+}
+
+// pessCharts 按依赖顺序下发 PESS 服务（与 deploy-ordered.sh 一致）。
+var pessCharts = []chartSpec{
+	{release: "auth", project: "pess", chart: "auth"},
+	{release: "gateway", project: "pess", chart: "gateway"},
+	{release: "alarm", project: "pess", chart: "alarm"},
+	{release: "complex-alarm", project: "pess", chart: "complex-alarm"},
+	{release: "asset", project: "pess", chart: "asset"},
+	{release: "door-ctrl", project: "pess", chart: "door-ctrl"},
+	{release: "data-collection", project: "pess", chart: "data-collection"},
+	{release: "data-controller", project: "pess", chart: "data-controller"},
+	{release: "duty-manager", project: "pess", chart: "duty-manager"},
+	{release: "ops-manager", project: "pess", chart: "ops-manager"},
+	{release: "work-order", project: "pess", chart: "work-order"},
+	{release: "report", project: "pess", chart: "report"},
+	{release: "mediamtx", project: "pess", chart: "mediamtx"},
+	{release: "headless-browser", project: "pess", chart: "headless-browser"},
+	{release: "text2vec", project: "pess", chart: "text2vec"},
+	{release: "wiki", project: "pess", chart: "wiki"},
+	{release: "tbos-adapter", project: "pess", chart: "tbos-adapter"},
+	{release: "snmp-server", project: "pess", chart: "snmp-server"},
+	{release: "personal-hub", project: "pess", chart: "personal-hub"},
+	{release: "sub-system", project: "pess", chart: "sub-system"},
+	{release: "notify", project: "pess", chart: "notify"},
+	{release: "administration", project: "pess", chart: "administration"},
+	{release: "web-client", project: "pess", chart: "web-client"},
+}
+
+// tbosCharts TBOS 服务（9 个）。
+var tbosCharts = []chartSpec{
+	{release: "agent", project: "tbos", chart: "agent"},
+	{release: "cgi", project: "tbos", chart: "cgi"},
+	{release: "cmdb", project: "tbos", chart: "cmdb"},
+	{release: "collector", project: "tbos", chart: "collector"},
+	{release: "data-cache", project: "tbos", chart: "data-cache"},
+	{release: "data-compute", project: "tbos", chart: "data-compute"},
+	{release: "data-query", project: "tbos", chart: "data-query"},
+	{release: "scheduler", project: "tbos", chart: "scheduler"},
+	{release: "web", project: "tbos", chart: "web"},
+}
+
+// middlewareManifests 返回中间件 YAML（镜像全部指向中心仓）。
+// 覆盖 TDengine（StatefulSet）+ Redis（Deployment）。MySQL/Kafka/ES 由 KubeBlocks
+// 集群对象承载，后续按中心仓补齐其 cluster 模板。
+func middlewareManifests(ns string) string {
+	return rewriteManifest(strings.ReplaceAll(middlewareTpl, "__NS__", ns), ns)
+}
+
+// rbacManifests 返回 administration 的每环境独立 ClusterRole/Binding。
+func rbacManifests(ns string) string {
+	return strings.ReplaceAll(rbacTpl, "__NS__", ns)
+}
+
+const middlewareTpl = `apiVersion: v1
+kind: Service
+metadata: {name: tdengine, namespace: __NS__, labels: {app: tdengine}}
+spec:
+  clusterIP: None
+  selector: {app: tdengine}
+  ports:
+  - {name: server, port: 6030, targetPort: 6030}
+  - {name: rest-tcp, port: 6031, targetPort: 6031}
+  - {name: cluster, port: 6035, targetPort: 6035}
+  - {name: rest-http, port: 6041, targetPort: 6041}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: tdengine-rest, namespace: __NS__, labels: {app: tdengine}}
+spec:
+  selector: {app: tdengine}
+  ports: [{name: rest-http, port: 6041, targetPort: 6041}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: tdengine, namespace: __NS__, labels: {app: tdengine}}
+spec:
+  serviceName: tdengine
+  replicas: 1
+  selector: {matchLabels: {app: tdengine}}
+  template:
+    metadata: {labels: {app: tdengine}}
+    spec:
+      containers:
+      - name: tdengine
+        image: registry.cnit.local:5000/middleware/tdengine:3.4.1.13.community
+        imagePullPolicy: IfNotPresent
+        ports:
+        - {name: server, containerPort: 6030}
+        - {name: rest-tcp, containerPort: 6031}
+        - {name: cluster, containerPort: 6035}
+        - {name: rest-http, containerPort: 6041}
+        env:
+        - name: POD_NAME
+          valueFrom: {fieldRef: {fieldPath: metadata.name}}
+        - {name: SERVICE_NAME, value: tdengine}
+        - {name: STS_NAME, value: tdengine}
+        - {name: STS_NAMESPACE, value: __NS__}
+        - {name: TAOS_SERVER_PORT, value: "6030"}
+        - {name: TAOS_FQDN, value: "$(POD_NAME).tdengine.__NS__.svc.cluster.local"}
+        - {name: TAOS_FIRST_EP, value: "tdengine-0.tdengine.__NS__.svc.cluster.local:6030"}
+        - {name: TZ, value: Asia/Shanghai}
+        resources:
+          requests: {cpu: 512m, memory: 1Gi}
+          limits: {cpu: "1", memory: 2Gi}
+        readinessProbe: {tcpSocket: {port: 6030}, initialDelaySeconds: 10, periodSeconds: 5}
+        volumeMounts:
+        - {name: data, mountPath: /var/lib/taos}
+        - {name: log, mountPath: /var/log/taos}
+        - {name: zoneinfo, mountPath: /usr/share/zoneinfo, readOnly: true}
+      volumes:
+      - name: zoneinfo
+        hostPath: {path: /usr/share/zoneinfo}
+  volumeClaimTemplates:
+  - metadata: {name: data}
+    spec:
+      accessModes: [ReadWriteOnce]
+      resources: {requests: {storage: 10Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: redis, namespace: __NS__}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: redis}}
+  template:
+    metadata: {labels: {app: redis}}
+    spec:
+      containers:
+      - name: redis
+        image: registry.cnit.local:5000/bitnamilegacy/redis:7.2.4-debian-12-r9
+        args: ["redis-server", "--requirepass", "cnit", "--appendonly", "no", "--save", ""]
+        ports: [{containerPort: 6379}]
+        resources:
+          requests: {cpu: "200m", memory: "128Mi"}
+          limits: {cpu: "1", memory: "1Gi"}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: redis, namespace: __NS__}
+spec:
+  selector: {app: redis}
+  ports: [{port: 6379, targetPort: 6379}]
+`
+
+const rbacTpl = `apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: administration-__NS__}
+rules:
+- apiGroups: [""]
+  resources: ["namespaces"]
+  verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: administration-__NS__}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: administration-__NS__
+subjects:
+- kind: ServiceAccount
+  name: administration
+  namespace: __NS__
+`
+
+// injectHostAliases 把中间件/共享域名以 hostAliases 注入所有 Deployment。
+func injectHostAliases(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
+	cli := cs.K8sClient.ClientSet
+	type alias struct{ ip string; hosts []string }
+	var aliases []alias
+	addSvc := func(svc string, hosts ...string) {
+		s, err := cli.CoreV1().Services(ns).Get(ctx, svc, metav1.GetOptions{})
+		if err != nil || s.Spec.ClusterIP == "" {
+			return
+		}
+		aliases = append(aliases, alias{ip: s.Spec.ClusterIP, hosts: hosts})
+	}
+	addSvc("mysql-mysql", "mysql", "mysql.middleware")
+	addSvc("redis", "redis", "redis.middleware")
+	addSvc("redis-sentinel", "redis-sentinel.middleware", "redis-redis-sentinel-redis-sentinel.middleware")
+	addSvc("tdengine-rest", "tdengine-rest.middleware")
+	addSvc("kafka", "kafka.middleware")
+	// TBOS 服务 <name>.tbos
+	for _, name := range []string{"agent", "cgi", "cmdb", "collector", "data-cache", "data-compute", "data-query", "scheduler", "web"} {
+		addSvc(name, name+".tbos")
+	}
+
+	if len(aliases) == 0 {
+		return nil
+	}
+
+	deps, err := cli.AppsV1().Deployments(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	for _, d := range deps.Items {
+		hostAliases := append([]corev1.HostAlias{}, d.Spec.Template.Spec.HostAliases...)
+		for _, a := range aliases {
+			hostAliases = append(hostAliases, corev1.HostAlias{IP: a.ip, Hostnames: a.hosts})
+		}
+		patch := fmt.Sprintf(`{"spec":{"template":{"spec":{"hostAliases":%s}}}}`, hostAliasesJSON(hostAliases))
+		if _, err := cli.AppsV1().Deployments(ns).Patch(ctx, d.Name, types.MergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil {
+			logf(log, "  hostAliases 注入 %s 失败: %v", d.Name, err)
+		}
+	}
+	logf(log, "  hostAliases 已注入 %d 个 Deployment", len(deps.Items))
+	return nil
+}
+
+// createKafkaTopics 单 broker 环境预建 RF=1 topic（alarm 等避免自动按 RF=3 建）。
+// 通过 kafka pod 内 kafka-topics.sh 执行；容器未就绪时跳过（后续可重跑）。
+func createKafkaTopics(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) {
+	for _, topic := range []string{"alarm", "ASSET_SPACE_DELETE"} {
+		cmd := fmt.Sprintf("kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic %s --partitions 10 --replication-factor 1", topic)
+		if err := execInPod(ctx, cs, ns, "kafka-kafka-combine-0", "kafka", cmd); err != nil {
+			logf(log, "  预建 Kafka topic %s 跳过: %v", topic, err)
+		}
+	}
+	logf(log, "  Kafka topic 预建完成")
+}
+
+// hostAliasesJSON 用字符串拼 JSON（hostAliases 数量少，可控）。
+func hostAliasesJSON(list []corev1.HostAlias) string {
+	parts := make([]string, 0, len(list))
+	for _, h := range list {
+		hosts := make([]string, 0, len(h.Hostnames))
+		for _, hh := range h.Hostnames {
+			hosts = append(hosts, `"`+hh+`"`)
+		}
+		parts = append(parts, fmt.Sprintf(`{"ip":%q,"hostnames":[%s]}`, h.IP, strings.Join(hosts, ",")))
+	}
+	return "[" + strings.Join(parts, ",") + "]"
+}
+
+// execInPod 在 pod 指定容器里执行命令。
+func execInPod(ctx context.Context, cs *cluster.ClientSet, ns, pod, container, cmd string) error {
+	cli := cs.K8sClient.ClientSet
+	req := cli.CoreV1().RESTClient().Post().
+		Resource("pods").Name(pod).Namespace(ns).SubResource("exec").
+		VersionedParams(&corev1.PodExecOptions{
+			Container: container,
+			Command:   []string{"/bin/sh", "-c", cmd},
+			Stdout:    true,
+			Stderr:    true,
+		}, scheme.ParameterCodec)
+
+	exec, err := remotecommand.NewSPDYExecutor(cs.K8sClient.Configuration, http.MethodPost, req.URL())
+	if err != nil {
+		return err
+	}
+	return exec.StreamWithContext(ctx, remotecommand.StreamOptions{})
+}

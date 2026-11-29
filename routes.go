@@ -11,6 +11,7 @@ import (
 	"github.com/zxh326/kite/pkg/audit"
 	"github.com/zxh326/kite/pkg/auth"
 	"github.com/zxh326/kite/pkg/cluster"
+	"github.com/zxh326/kite/pkg/environment"
 	"github.com/zxh326/kite/pkg/helm"
 	"github.com/zxh326/kite/pkg/images"
 	"github.com/zxh326/kite/pkg/metrics"
@@ -165,6 +166,12 @@ func registerProtectedRoutes(r *gin.RouterGroup, authHandler *auth.AuthHandler, 
 
 func registerClusterProtectedRoutes(api *gin.RouterGroup, helmChartsHandler *helm.HelmChartHandler) {
 	api.GET("/overview", system.GetOverview)
+
+	// 隔离环境：一键下发 / 列表 / 删除（全部走中心仓）
+	api.GET("/environments", environment.ListEnvironmentsHandler)
+	api.POST("/environments", environment.ProvisionEnvironmentHandler)
+	api.GET("/environments/provision/:id", environment.GetProvisionStatusHandler)
+	api.DELETE("/environments/:name", environment.DeleteEnvironmentHandler)
 
 	metricsHandler := metrics.NewHandler()
 	api.GET("/prometheus/resource-usage-history", metricsHandler.GetResourceUsageHistory)
