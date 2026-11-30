@@ -375,6 +375,33 @@ func (r *Registry) buildRepoInfos(ctx context.Context, project string, repo harb
 	return out
 }
 
+// LatestImageVersion 返回某仓库 IMAGE 制品的真实版本 tag（优先非 latest），供 image.tag 使用。
+func (r *Registry) LatestImageVersion(ctx context.Context, project, name string) string {
+	var arts []harborArtifact
+	if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(project)+"/repositories/"+url.PathEscape(name)+"/artifacts?page_size=100", &arts); err != nil {
+		return ""
+	}
+	var tags []string
+	for _, a := range arts {
+		if strings.ToLower(a.Type) != "image" {
+			continue
+		}
+		for _, t := range a.Tags {
+			tags = append(tags, t.Name)
+		}
+	}
+	if len(tags) == 0 {
+		return ""
+	}
+	sort.Strings(tags)
+	for i := len(tags) - 1; i >= 0; i-- {
+		if tags[i] != "latest" {
+			return tags[i]
+		}
+	}
+	return tags[len(tags)-1]
+}
+
 func (r *Registry) latestVersion(ctx context.Context, project, name string) (string, error) {
 	var arts []harborArtifact
 	if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(project)+"/repositories/"+url.PathEscape(name)+"/artifacts?page_size=100", &arts); err != nil {

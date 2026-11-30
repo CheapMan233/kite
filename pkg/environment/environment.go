@@ -8,10 +8,11 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/zxh326/kite/pkg/cluster"
-	"github.com/zxh326/kite/pkg/common"
 	"github.com/zxh326/kite/pkg/helmutil"
+	kregistry "github.com/zxh326/kite/pkg/registry"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -19,7 +20,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/serializer/yaml"
 	"k8s.io/client-go/dynamic"
 	chart "helm.sh/helm/v4/pkg/chart/v2"
-	"helm.sh/helm/v4/pkg/registry"
 )
 
 //go:embed tbos-ddl.sql
@@ -297,6 +297,17 @@ func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, proje
 	if len(imageValues) > 0 {
 		values["image"] = imageValues
 	}
+	// release 已存在则升级，否则全新安装（重复下发同一环境不会因“name in use”失败）
+	if existing, _ := helmutil.GetRelease(cfg, release); existing != nil {
+		if _, err := helmutil.UpgradeRelease(ctx, cfg, release, loaded, values, helmutil.UpgradeReleaseOptions{
+			Namespace: ns,
+			Wait:      false,
+		}); err != nil {
+			return fmt.Errorf("helm upgrade %s 失败: %w", release, err)
+		}
+		logf(log, "  ok %s/%s (upgraded)", project, chartName)
+		return nil
+	}
 	if _, err := helmutil.InstallRelease(ctx, cfg, loaded, values, helmutil.InstallReleaseOptions{
 		ReleaseName:     release,
 		Namespace:       ns,
@@ -334,27 +345,14 @@ func rewriteManifest(s, ns string) string {
 // resolveImageVersion 从中心仓解析镜像的真实版本 tag（排除 latest）。
 func resolveImageVersion(ref string) string {
 	ref = strings.TrimPrefix(ref, "registry.cnit.local:5000/")
-	if !strings.Contains(ref, "/") {
+	ref = strings.TrimPrefix(ref, CentralRegistry+"/")
+	parts := strings.SplitN(ref, "/", 2)
+	if len(parts) != 2 {
 		return ""
 	}
-	client, err := registry.NewClient(
-		registry.ClientOptPlainHTTP(),
-		registry.ClientOptBasicAuth(common.RegistryUsername, common.RegistryPassword),
-	)
-	if err != nil {
-		return ""
-	}
-	tags, err := client.Tags(ref)
-	if err != nil || len(tags) == 0 {
-		return ""
-	}
-	// 取最后一个非 latest 的 tag（Harbor 返回的 tag 列表通常按时间排序，版本 tag 在 latest 之外）
-	for i := len(tags) - 1; i >= 0; i-- {
-		if tags[i] != "latest" {
-			return tags[i]
-		}
-	}
-	return tags[len(tags)-1]
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return kregistry.NewRegistry().LatestImageVersion(ctx, parts[0], parts[1])
 }
 
 func rewriteMap(v interface{}, ns string) interface{} {	switch x := v.(type) {
