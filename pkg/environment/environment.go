@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -97,6 +98,11 @@ func ProvisionEnvironment(ctx context.Context, cs *cluster.ClientSet, env string
 	logf(log, "[1/4] 下发中间件")
 	if err := applyManifests(ctx, cs, ns, middlewareManifests(ns)); err != nil {
 		return fmt.Errorf("中间件下发失败: %w", err)
+	}
+
+	logf(log, "[1.5/4] 初始化 MySQL（重置 root 密码为 cnit）")
+	if err := initMySQL(ctx, cs, ns, log); err != nil {
+		logf(log, "  警告: MySQL 初始化失败: %v", err)
 	}
 
 	logf(log, "[2/4] 安装 PESS 服务")
@@ -235,10 +241,14 @@ func rewriteChartRefs(c *chart.Chart, ns string) {
 	c.Values = rewriteMap(c.Values, ns).(map[string]interface{})
 }
 
+// datedTagRe 匹配带日期的 image tag（如 20260515T163535），中心仓只有 latest/版本 tag。
+var datedTagRe = regexp.MustCompile(`20\d{6}T\d{6}`)
+
 func rewriteManifest(s, ns string) string {
 	s = strings.ReplaceAll(s, "registry.cnit.local:5000", CentralRegistry)
 	s = strings.ReplaceAll(s, "registry.cnit.local", CentralRegistry)
 	s = strings.ReplaceAll(s, "pess-bob", ns)
+	s = datedTagRe.ReplaceAllString(s, "latest")
 	return s
 }
 

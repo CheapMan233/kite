@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/zxh326/kite/pkg/cluster"
 	corev1 "k8s.io/api/core/v1"
@@ -337,6 +338,41 @@ subjects:
   namespace: __NS__
 `
 
+// initMySQL 等 MySQL 就绪后，把 root 密码重置为 cnit（PESS 服务硬编码的密码）。
+func initMySQL(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
+	cli := cs.K8sClient.ClientSet
+	for i := 0; i < 60; i++ {
+		pod, err := cli.CoreV1().Pods(ns).Get(ctx, "mysql-mysql-0", metav1.GetOptions{})
+		if err == nil && pod.Status.Phase == corev1.PodRunning {
+			ready := true
+			for _, c := range pod.Status.Conditions {
+				if c.Type == corev1.PodReady && c.Status != corev1.ConditionTrue {
+					ready = false
+				}
+			}
+			if ready {
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
+	secret, err := cli.CoreV1().Secrets(ns).Get(ctx, "mysql-mysql-account-root", metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	rootPwd := string(secret.Data["password"])
+	cmd := fmt.Sprintf(`mysql -h127.0.0.1 -uroot -p%s -e "ALTER USER 'root'@'%%' IDENTIFIED BY 'cnit'; FLUSH PRIVILEGES;"`, rootPwd)
+	if err := execInPod(ctx, cs, ns, "mysql-mysql-0", "mysql", cmd); err != nil {
+		return fmt.Errorf("重置 MySQL root 密码失败: %w", err)
+	}
+	logf(log, "  MySQL root 密码已重置为 cnit")
+	return nil
+}
+
 // injectHostAliases 把中间件/共享域名以 hostAliases 注入所有 Deployment。
 func injectHostAliases(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
 	cli := cs.K8sClient.ClientSet
@@ -354,6 +390,12 @@ func injectHostAliases(ctx context.Context, cs *cluster.ClientSet, ns string, lo
 	addSvc("redis-sentinel", "redis-sentinel.middleware", "redis-redis-sentinel-redis-sentinel.middleware")
 	addSvc("tdengine-rest", "tdengine-rest.middleware")
 	addSvc("kafka", "kafka.middleware")
+	// Kafka 单 broker 场景：0/1/2 三个 advertised-listener 域名都映射到同一 advertised listener IP
+	addSvc("kafka-kafka-combine-advertised-listener-0",
+		"kafka-kafka-broker-advertised-listener-0.middleware.svc.cluster.local",
+		"kafka-kafka-broker-advertised-listener-1.middleware.svc.cluster.local",
+		"kafka-kafka-broker-advertised-listener-2.middleware.svc.cluster.local",
+	)
 	// TBOS 服务 <name>.tbos
 	for _, name := range []string{"agent", "cgi", "cmdb", "collector", "data-cache", "data-compute", "data-query", "scheduler", "web"} {
 		addSvc(name, name+".tbos")
