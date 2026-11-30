@@ -368,10 +368,10 @@ export function EnvironmentPage() {
         <div>
           <h2 className="text-lg font-semibold">
             {envSection === 'templates'
-              ? '环境模板'
+              ? '模板管理'
               : envSection === 'envs'
-                ? '已下发环境'
-                : '工单'}
+                ? '环境管理'
+                : '工单管理'}
           </h2>
           <p className="text-sm text-muted-foreground">
             {envSection === 'templates'
@@ -456,12 +456,6 @@ export function EnvironmentPage() {
 
       {envSection === 'envs' && (
       <div className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold">已下发环境</h3>
-          <Button size="sm" variant="ghost" onClick={() => void load()}>
-            刷新
-          </Button>
-        </div>
         {envs.length === 0 ? (
           <p className="py-4 text-center text-sm text-muted-foreground">暂无</p>
         ) : (
@@ -596,7 +590,6 @@ export function EnvironmentPage() {
 
       {envSection === 'tasks' && (
       <div className="space-y-3">
-        <h3 className="text-sm font-semibold">下发工单</h3>
         {tasks.length === 0 ? (
           <p className="py-4 text-center text-sm text-muted-foreground">暂无工单</p>
         ) : (

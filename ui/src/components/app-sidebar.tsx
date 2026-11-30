@@ -260,13 +260,15 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   return (
     <Sidebar collapsible="offcanvas" {...props}>
       <SidebarHeader>
-        <SidebarMenu>
-          <SidebarMenuItem>
-            <div className="flex items-center gap-2 rounded-md border border-border/60 bg-gradient-to-r from-muted/40 to-muted/20 px-2 py-1.5 backdrop-blur-sm">
-              <ClusterSelector />
-            </div>
-          </SidebarMenuItem>
-        </SidebarMenu>
+        {!isEnvDelivery && (
+          <SidebarMenu>
+            <SidebarMenuItem>
+              <div className="flex items-center gap-2 rounded-md border border-border/60 bg-gradient-to-r from-muted/40 to-muted/20 px-2 py-1.5 backdrop-blur-sm">
+                <ClusterSelector />
+              </div>
+            </SidebarMenuItem>
+          </SidebarMenu>
+        )}
       </SidebarHeader>
 
       <SidebarContent>
@@ -297,9 +299,9 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
           <SidebarGroupContent>
             <SidebarMenu>
               {[
-                { url: '/environments?section=templates', label: '环境模板', Icon: Layers },
-                { url: '/environments?section=envs', label: '已下发环境', Icon: Server },
-                { url: '/environments?section=tasks', label: '工单', Icon: ClipboardList },
+                { url: '/environments?section=templates', label: '模板管理', Icon: Layers },
+                { url: '/environments?section=envs', label: '环境管理', Icon: Server },
+                { url: '/environments?section=tasks', label: '工单管理', Icon: ClipboardList },
               ].map(({ url, label, Icon }) => (
                 <SidebarMenuItem key={url}>
                   <SidebarMenuButton tooltip={label} asChild isActive={isActive(url)}>

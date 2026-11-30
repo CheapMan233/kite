@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -179,11 +180,27 @@ func ProvisionTemplateHandler(c *gin.Context) {
 	if clusterName == "" {
 		clusterName = c.GetHeader("x-cluster-name")
 	}
+	// 工单目标命名空间取所有步骤的命名空间汇总（模板可能同时下发到 pess / tbos）
+	nsSet := map[string]bool{}
+	for _, s := range steps {
+		if s.Namespace != "" {
+			nsSet[s.Namespace] = true
+		}
+	}
+	var nsNames []string
+	for n := range nsSet {
+		nsNames = append(nsNames, n)
+	}
+	sort.Strings(nsNames)
+	nsSummary := strings.Join(nsNames, ", ")
+	if nsSummary == "" {
+		nsSummary = ns
+	}
 	task := model.DeployTask{
 		TemplateID:   tpl.ID,
 		TemplateName: tpl.Name,
 		Cluster:      clusterName,
-		Namespace:    ns,
+		Namespace:    nsSummary,
 		Status:       "running",
 	}
 	if err := model.DB.Create(&task).Error; err != nil {
