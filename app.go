@@ -40,6 +40,7 @@ func initializeApp(ctx context.Context) (*cluster.ClusterManager, error) {
 	if err != nil {
 		return nil, err
 	}
+	cm.StartPatrol(0)
 	if err := internal.StartConfigWatcher(ctx, common.ConfigFilePath); err != nil {
 		klog.Warningf("Failed to watch config file: %v", err)
 	}

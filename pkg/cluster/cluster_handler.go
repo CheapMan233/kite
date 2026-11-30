@@ -160,6 +160,9 @@ func (cm *ClusterManager) UpdateCluster(c *gin.Context) {
 		InCluster     *bool  `json:"inCluster"`
 		IsDefault     *bool  `json:"isDefault"`
 		Enabled       *bool  `json:"enabled"`
+		SSHHost       string `json:"sshHost"`
+		SSHUser       string `json:"sshUser"`
+		SSHPassword   string `json:"sshPassword"`
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -204,6 +207,13 @@ func (cm *ClusterManager) UpdateCluster(c *gin.Context) {
 
 	if req.Config != "" {
 		updates["config"] = model.SecretString(req.Config)
+	}
+	if req.SSHHost != "" {
+		updates["ssh_host"] = req.SSHHost
+		updates["ssh_user"] = req.SSHUser
+	}
+	if req.SSHPassword != "" {
+		updates["ssh_password"] = model.SecretString(req.SSHPassword)
 	}
 
 	if err := model.UpdateCluster(cluster, updates); err != nil {

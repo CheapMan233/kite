@@ -49,9 +49,12 @@ func (cm *ClusterManager) AddClusterViaSSH(c *gin.Context) {
 	}
 
 	cluster := &model.Cluster{
-		Name:   req.Name,
-		Config: model.SecretString(kubeconfig),
-		Enable: true,
+		Name:        req.Name,
+		Config:      model.SecretString(kubeconfig),
+		Enable:      true,
+		SSHHost:     req.Host,
+		SSHUser:     req.Username,
+		SSHPassword: model.SecretString(req.Password),
 	}
 	if err := model.AddCluster(cluster); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})

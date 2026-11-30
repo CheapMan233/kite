@@ -9,6 +9,10 @@ type Cluster struct {
 	InCluster     bool         `json:"in_cluster" gorm:"type:boolean;default:false"`
 	IsDefault     bool         `json:"is_default" gorm:"type:boolean;default:false"`
 	Enable        bool         `json:"enable" gorm:"type:boolean;default:true"`
+	// SSH 凭据用于「巡检纳管」：集群重置后自动重新取 kubeconfig。
+	SSHHost     string       `json:"ssh_host,omitempty" gorm:"type:varchar(100)"`
+	SSHUser     string       `json:"ssh_user,omitempty" gorm:"type:varchar(50)"`
+	SSHPassword SecretString `json:"-" gorm:"type:text"`
 }
 
 func AddCluster(cluster *Cluster) error {
