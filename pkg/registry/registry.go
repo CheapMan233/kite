@@ -353,15 +353,28 @@ func (r *Registry) latestVersion(ctx context.Context, project, name string) (str
 	if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(project)+"/repositories/"+url.PathEscape(name)+"/artifacts?page_size=100", &arts); err != nil {
 		return "", err
 	}
-	if len(arts) == 0 || len(arts[0].Tags) == 0 {
+	// 混合仓库（同时有镜像与 chart）优先取 chart 制品的版本，避免取到镜像的 latest。
+	var chartTags []string
+	for _, a := range arts {
+		if strings.ToLower(a.Type) != "chart" {
+			continue
+		}
+		for _, t := range a.Tags {
+			chartTags = append(chartTags, t.Name)
+		}
+	}
+	if len(chartTags) == 0 {
+		for _, a := range arts {
+			for _, t := range a.Tags {
+				chartTags = append(chartTags, t.Name)
+			}
+		}
+	}
+	if len(chartTags) == 0 {
 		return "", fmt.Errorf("chart %s/%s 无可用版本", project, name)
 	}
-	tags := make([]string, 0, len(arts[0].Tags))
-	for _, t := range arts[0].Tags {
-		tags = append(tags, t.Name)
-	}
-	sort.Strings(tags)
-	return tags[len(tags)-1], nil
+	sort.Strings(chartTags)
+	return chartTags[len(chartTags)-1], nil
 }
 
 func (r *Registry) get(ctx context.Context, path string, out any) error {
