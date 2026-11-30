@@ -514,48 +514,31 @@ export function EnvironmentPage() {
 
                 {s.type === 'helm' ? (
                   <div className="space-y-2">
-                    <div className="grid grid-cols-2 gap-2">
-                      <div className="space-y-1">
-                        <span className="text-xs text-muted-foreground">模块</span>
-                        <select
-                          value={s.chart ? chartKey(s.project, s.chart) : ''}
-                          onChange={(e) => {
-                            const [p, c] = e.target.value.split('/')
-                            updateStep(i, {
-                              project: p || '',
-                              chart: c || '',
-                              version: '',
-                              namespace: p || '',
-                            })
-                          }}
-                          className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
-                        >
-                          <option value="">选择模块</option>
-                          {chartOptions.map((c) => {
-                            const k = chartKey(c.repositoryName, c.name)
-                            return (
-                              <option key={k} value={k}>
-                                {k}
-                              </option>
-                            )
-                          })}
-                        </select>
-                      </div>
-                      <div className="space-y-1">
-                        <span className="text-xs text-muted-foreground">镜像版本</span>
-                        <select
-                          value={s.version}
-                          onChange={(e) => updateStep(i, { version: e.target.value })}
-                          className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
-                        >
-                          <option value="">最新（latest）</option>
-                          {imageTags(s.project, s.chart).map((v) => (
-                            <option key={v} value={v}>
-                              {v}
+                    <div className="space-y-1">
+                      <span className="text-xs text-muted-foreground">模块（部署什么）</span>
+                      <select
+                        value={s.chart ? chartKey(s.project, s.chart) : ''}
+                        onChange={(e) => {
+                          const [p, c] = e.target.value.split('/')
+                          updateStep(i, {
+                            project: p || '',
+                            chart: c || '',
+                            version: '',
+                            namespace: p || '',
+                          })
+                        }}
+                        className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                      >
+                        <option value="">选择模块</option>
+                        {chartOptions.map((c) => {
+                          const k = chartKey(c.repositoryName, c.name)
+                          return (
+                            <option key={k} value={k}>
+                              {k}
                             </option>
-                          ))}
-                        </select>
-                      </div>
+                          )
+                        })}
+                      </select>
                     </div>
                     <div className="grid grid-cols-2 gap-2">
                       <div className="space-y-1">
