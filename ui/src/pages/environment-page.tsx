@@ -225,9 +225,18 @@ export function EnvironmentPage() {
   const openDeploy = (t: Template) => {
     setDeployTemplate(t)
     setTargetCluster(currentCluster || clusters[0]?.name || '')
+    // 默认选中最新的真实镜像版本，避免默认落到空的 latest
+    const pickVersion = (s: TemplateStep) => {
+      if (s.version) {
+        return s.version
+      }
+      const tags = imageTags(s.project, s.chart).filter((v) => v !== 'latest')
+      return tags.length > 0 ? tags[tags.length - 1] : ''
+    }
     setDeploySteps(
       t.steps.map((s) => ({
         ...s,
+        version: pickVersion(s),
         namespace: s.namespace || s.project || '',
       }))
     )
@@ -325,20 +334,39 @@ export function EnvironmentPage() {
     )
   }
 
-  // 批量设版本只列出「所有模块都有的公共 tag」，避免把某模块不存在的版本批量设上去
+  // 批量设版本列出所有模块 tag 的并集（去 latest），应用时只对拥有该版本的模块生效
   const allImageTags = () => {
-    const helmSteps = deploySteps.filter((s) => s.type === 'helm')
-    if (helmSteps.length === 0) return []
-    let common: string[] | null = null
-    for (const s of helmSteps) {
-      const tags = imageTags(s.project, s.chart)
-      if (common === null) {
-        common = [...tags]
-      } else {
-        common = common.filter((t) => tags.includes(t))
+    const set = new Set<string>()
+    deploySteps.forEach((s) => {
+      if (s.type === 'helm') {
+        imageTags(s.project, s.chart).forEach((t) => {
+          if (t !== 'latest') {
+            set.add(t)
+          }
+        })
       }
+    })
+    return Array.from(set).sort().reverse()
+  }
+
+  const applyBatchVersion = (v: string) => {
+    setBatchVersion(v)
+    if (!v) {
+      return
     }
-    return common || []
+    const skipped = deploySteps.filter(
+      (s) => s.type === 'helm' && !imageTags(s.project, s.chart).includes(v)
+    ).length
+    setDeploySteps((prev) =>
+      prev.map((s) =>
+        s.type === 'helm' && imageTags(s.project, s.chart).includes(v)
+          ? { ...s, version: v }
+          : s
+      )
+    )
+    if (skipped > 0) {
+      toast.warning(`${skipped} 个模块没有版本 ${v}，已跳过`)
+    }
   }
 
   const chartOptions = useMemo(() => {
@@ -835,15 +863,7 @@ export function EnvironmentPage() {
               <select
                 className="h-8 rounded-md border border-input bg-background px-2 text-xs"
                 value={batchVersion}
-                onChange={(e) => {
-                  const v = e.target.value
-                  setBatchVersion(v)
-                  if (v) {
-                    setDeploySteps((prev) =>
-                      prev.map((s) => (s.type === 'helm' ? { ...s, version: v } : s))
-                    )
-                  }
-                }}
+                onChange={(e) => applyBatchVersion(e.target.value)}
               >
                 <option value="">批量设版本</option>
                 {allImageTags().map((v) => (
