@@ -16,6 +16,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/zxh326/kite/pkg/common"
+	"github.com/zxh326/kite/pkg/model"
 	chart "helm.sh/helm/v4/pkg/chart/v2"
 	"helm.sh/helm/v4/pkg/chart/v2/loader"
 	helmregistry "helm.sh/helm/v4/pkg/registry"
@@ -148,14 +149,53 @@ func (r *Registry) ListRepositories(ctx context.Context) ([]RepoInfo, error) {
 	r.mu.Unlock()
 
 	repos, err := r.fetchRepositories(ctx)
-	if err != nil {
-		return nil, err
+	if err != nil || len(repos) == 0 {
+		// Harbor 抖动时用数据库里最近一次成功的数据兜底
+		if cached, cerr := r.loadSnapshot(); cerr == nil && len(cached) > 0 {
+			r.mu.Lock()
+			r.reposCache = cached
+			r.reposAt = time.Now()
+			r.mu.Unlock()
+			return cached, nil
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	r.mu.Lock()
 	r.reposCache = repos
 	r.reposAt = time.Now()
 	r.mu.Unlock()
+	r.saveSnapshot(repos)
 	return repos, nil
+}
+
+// loadSnapshot 读取数据库里最近一次成功拉取的镜像仓数据。
+func (r *Registry) loadSnapshot() ([]RepoInfo, error) {
+	var snap model.RegistrySnapshot
+	if err := model.DB.Where("key = ?", "repositories").First(&snap).Error; err != nil {
+		return nil, err
+	}
+	var repos []RepoInfo
+	if err := json.Unmarshal([]byte(snap.Data), &repos); err != nil {
+		return nil, err
+	}
+	return repos, nil
+}
+
+// saveSnapshot 把本次成功拉取的数据落库，供 Harbor 抖动时兜底。
+func (r *Registry) saveSnapshot(repos []RepoInfo) {
+	b, err := json.Marshal(repos)
+	if err != nil {
+		return
+	}
+	var snap model.RegistrySnapshot
+	if err := model.DB.Where("key = ?", "repositories").First(&snap).Error; err != nil {
+		_ = model.DB.Create(&model.RegistrySnapshot{Key: "repositories", Data: string(b)}).Error
+		return
+	}
+	snap.Data = string(b)
+	_ = model.DB.Save(&snap).Error
 }
 
 // ChartDetail 读取 chart 的 Chart.yaml / values.yaml / templates。
