@@ -538,7 +538,7 @@ export function EnvironmentPage() {
       )}
 
       <Dialog open={!!envPods} onOpenChange={(o) => !o && setEnvPods(null)}>
-        <DialogContent className="max-w-3xl">
+        <DialogContent className="sm:max-w-4xl">
           <DialogHeader>
             <DialogTitle>Pod 状态 · {envPods?.env.name}</DialogTitle>
             <DialogDescription>
@@ -670,7 +670,7 @@ export function EnvironmentPage() {
       )}
 
       <Dialog open={!!logTask} onOpenChange={(o) => !o && setLogTask(null)}>
-        <DialogContent className="max-w-3xl">
+        <DialogContent className="sm:max-w-4xl">
           <DialogHeader>
             <DialogTitle>工单日志 · {logTask?.templateName}</DialogTitle>
             <DialogDescription>
@@ -689,7 +689,7 @@ export function EnvironmentPage() {
       </Dialog>
 
       <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
-        <DialogContent className="max-h-[80vh] max-w-3xl overflow-y-auto">
+        <DialogContent className="max-h-[80vh] sm:max-w-4xl overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{editing ? '编辑模板' : '新建模板'}</DialogTitle>
             <DialogDescription>
@@ -824,7 +824,7 @@ export function EnvironmentPage() {
       </Dialog>
 
       <Dialog open={!!deployTemplate} onOpenChange={(o) => !o && setDeployTemplate(null)}>
-        <DialogContent className="max-h-[80vh] max-w-3xl overflow-y-auto">
+        <DialogContent className="max-h-[80vh] sm:max-w-5xl overflow-y-auto">
           <DialogHeader>
             <DialogTitle>下发「{deployTemplate?.name}」</DialogTitle>
             <DialogDescription>
@@ -880,8 +880,8 @@ export function EnvironmentPage() {
               <thead className="sticky top-0 bg-muted/80 text-xs text-muted-foreground">
                 <tr>
                   <th className="px-2 py-1.5 text-left">模块</th>
-                  <th className="px-2 py-1.5 text-left">命名空间</th>
-                  <th className="px-2 py-1.5 text-left">镜像版本</th>
+                  <th className="w-[150px] px-2 py-1.5 text-left">命名空间</th>
+                  <th className="w-[190px] px-2 py-1.5 text-left">镜像版本</th>
                 </tr>
               </thead>
               <tbody>
