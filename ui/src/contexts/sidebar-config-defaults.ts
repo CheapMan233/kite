@@ -65,13 +65,7 @@ resourceCatalog
     })
   })
 
-defaultMenus['sidebar.groups.application'].push({
-  titleKey: 'nav.helmCharts',
-  url: '/charts',
-  icon: getResourceIconComponent('IconPackage'),
-})
-
-export const SIDEBAR_CONFIG_VERSION = 6
+export const SIDEBAR_CONFIG_VERSION = 7
 
 function getIconName(iconComponent: ComponentType<{ className?: string }>) {
   const entry = Object.entries(sidebarIconMap).find(
