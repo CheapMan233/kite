@@ -38,6 +38,7 @@ func ProvisionEnvironmentHandler(c *gin.Context) {
 	cs := c.MustGet("cluster").(*cluster.ClientSet)
 	var req struct {
 		Name string `json:"name" binding:"required"`
+		Mode string `json:"mode"` // isolated(默认) | original
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -48,6 +49,10 @@ func ProvisionEnvironmentHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "环境名只能包含小写字母、数字和连字符"})
 		return
 	}
+	provision := ProvisionIsolated
+	if req.Mode == "original" {
+		provision = ProvisionOriginal
+	}
 	taskID := name + "-" + randSuffix()
 	envTaskMu.Lock()
 	envTasks[taskID] = &provisionTask{Status: "running"}
@@ -55,7 +60,7 @@ func ProvisionEnvironmentHandler(c *gin.Context) {
 
 	go func() {
 		var buf strings.Builder
-		err := ProvisionEnvironment(context.Background(), cs, name, &buf)
+		err := provision(context.Background(), cs, name, &buf)
 		envTaskMu.Lock()
 		t := envTasks[taskID]
 		if err != nil {

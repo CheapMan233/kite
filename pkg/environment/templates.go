@@ -569,3 +569,26 @@ func execInPod(ctx context.Context, cs *cluster.ClientSet, ns, pod, container, c
 	}
 	return exec.StreamWithContext(ctx, remotecommand.StreamOptions{})
 }
+
+// execSQL 在 MySQL pod 里执行一段 SQL（通过 stdin 传入，用于 tbos ddl 等模板初始化）。
+func execSQL(ctx context.Context, cs *cluster.ClientSet, ns, sql string, log io.Writer) error {
+	cli := cs.K8sClient.ClientSet
+	req := cli.CoreV1().RESTClient().Post().
+		Resource("pods").Name("mysql-mysql-0").Namespace(ns).SubResource("exec").
+		VersionedParams(&corev1.PodExecOptions{
+			Container: "mysql",
+			Command:   []string{"mysql", "-h127.0.0.1", "-uroot", "-pcnit", "tbos"},
+			Stdin:     true,
+			Stdout:    true,
+			Stderr:    true,
+		}, scheme.ParameterCodec)
+	exec, err := remotecommand.NewSPDYExecutor(cs.K8sClient.Configuration, http.MethodPost, req.URL())
+	if err != nil {
+		return err
+	}
+	return exec.StreamWithContext(ctx, remotecommand.StreamOptions{
+		Stdin:  strings.NewReader(sql),
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	})
+}

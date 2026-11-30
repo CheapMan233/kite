@@ -2,6 +2,7 @@ package environment
 
 import (
 	"context"
+	"embed"
 	"fmt"
 	"io"
 	"regexp"
@@ -20,6 +21,15 @@ import (
 	chart "helm.sh/helm/v4/pkg/chart/v2"
 	"helm.sh/helm/v4/pkg/registry"
 )
+
+//go:embed tbos-ddl.sql
+var tbosDDLFS embed.FS
+
+// tbosDDL 是 TBOS 库表初始化 SQL（模板固定部分）。
+var tbosDDL = func() string {
+	b, _ := tbosDDLFS.ReadFile("tbos-ddl.sql")
+	return string(b)
+}()
 
 // CentralRegistry 是唯一镜像/helm 中心仓（Harbor）。所有下发服务统一走这里，
 // 绝不依赖主机本地 registry（registry.cnit.local）。
@@ -84,61 +94,97 @@ func DeleteEnvironment(ctx context.Context, cs *cluster.ClientSet, name string) 
 	return nil
 }
 
-// ProvisionEnvironment 一键下发一套隔离环境（Go 原生编排，全部走中心仓）：
-//  1. 创建 namespace pess-<env>
-//  2. 下发中间件（MySQL/Redis/Kafka/TDengine/ES，YAML 模板内置，镜像指向中心仓）
-//  3. 按依赖顺序 helm 安装 PESS + TBOS chart（OCI 从中心仓拉取，模板内 registry/namespace 重写）
-//  4. 收尾：RBAC、hostAliases、Kafka topic
-func ProvisionEnvironment(ctx context.Context, cs *cluster.ClientSet, env string, log io.Writer) error {
-	ns := "pess-" + env
-	logf(log, "== 下发隔离环境 %s ==", ns)
+// Stack 定义一个可复用的下发栈（模板的落地单元）：
+// 一个 namespace + 服务集 + SQL 初始化 + 可选独立中间件。
+type Stack struct {
+	Name       string
+	Namespace  string
+	Charts     []chartSpec
+	SQLInit    string
+	Middleware bool
+}
+
+// deployStack 在指定 namespace 里下发一个完整栈：中间件 + 服务 + SQL + 收尾。
+func deployStack(ctx context.Context, cs *cluster.ClientSet, s Stack, log io.Writer) error {
+	ns := s.Namespace
+	logf(log, "== 下发栈 %s -> %s ==", s.Name, ns)
 
 	if err := createNamespace(ctx, cs, ns); err != nil {
 		return err
 	}
 
-	logf(log, "[1/4] 下发中间件")
-	if err := applyManifests(ctx, cs, ns, middlewareManifests(ns)); err != nil {
-		return fmt.Errorf("中间件下发失败: %w", err)
-	}
-
-	logf(log, "[1.5/4] 初始化 MySQL（重置 root 密码为 cnit）")
-	if err := initMySQL(ctx, cs, ns, log); err != nil {
-		logf(log, "  警告: MySQL 初始化失败: %v", err)
-	}
-
-	logf(log, "[1.6/4] 初始化数据库（13 个库 + yjtbos 用户）")
-	if err := initDatabases(ctx, cs, ns, log); err != nil {
-		logf(log, "  警告: 数据库初始化失败: %v", err)
-	}
-
-	logf(log, "[2/4] 安装 PESS 服务")
-	for _, c := range pessCharts {
-		if err := installChart(ctx, cs, ns, c.release, c.project, c.chart, c.imageRepo, log); err != nil {
-			logf(log, "  警告: PESS %s 安装失败（继续）: %v", c.release, err)
+	if s.Middleware {
+		logf(log, "[中间件] %s", ns)
+		if err := applyManifests(ctx, cs, ns, middlewareManifests(ns)); err != nil {
+			return fmt.Errorf("中间件下发失败: %w", err)
+		}
+		if err := initMySQL(ctx, cs, ns, log); err != nil {
+			logf(log, "  警告: MySQL 初始化失败: %v", err)
+		}
+		if err := initDatabases(ctx, cs, ns, log); err != nil {
+			logf(log, "  警告: 数据库初始化失败: %v", err)
 		}
 	}
 
-	logf(log, "[3/4] 安装 TBOS 服务")
-	for _, c := range tbosCharts {
+	logf(log, "[服务] %s（%d 个 chart）", ns, len(s.Charts))
+	for _, c := range s.Charts {
 		if err := installChart(ctx, cs, ns, c.release, c.project, c.chart, c.imageRepo, log); err != nil {
-			logf(log, "  警告: TBOS %s 安装失败（继续）: %v", c.release, err)
+			logf(log, "  警告: %s 安装失败（继续）: %v", c.release, err)
 		}
 	}
 
-	logf(log, "[4/4] 收尾（RBAC / hostAliases / Kafka topic / 端口）")
-	if err := applyManifests(ctx, cs, ns, rbacManifests(ns)); err != nil {
-		logf(log, "  警告: RBAC 应用失败: %v", err)
+	if s.SQLInit != "" {
+		logf(log, "[SQL 初始化] %s", ns)
+		if err := execSQL(ctx, cs, ns, s.SQLInit, log); err != nil {
+			logf(log, "  警告: SQL 初始化失败: %v", err)
+		}
 	}
-	if err := injectHostAliases(ctx, cs, ns, log); err != nil {
-		logf(log, "  警告: hostAliases 注入失败: %v", err)
-	}
+
+	logf(log, "[收尾] RBAC / hostAliases / Kafka / 端口")
+	_ = applyManifests(ctx, cs, ns, rbacManifests(ns))
+	_ = injectHostAliases(ctx, cs, ns, log)
 	createKafkaTopics(ctx, cs, ns, log)
-	exposeServices(ctx, cs, ns, env, log)
+	exposeServices(ctx, cs, ns, "", log)
 	restartDeployments(ctx, cs, ns, log)
 
-	logf(log, "== 隔离环境 %s 下发完成 ==", ns)
+	logf(log, "== 栈 %s 下发完成 ==", s.Name)
 	return nil
+}
+
+// ProvisionIsolated 形态①：独立隔离环境（pess-<env> 一个 ns 里 PESS+TBOS+中间件）。
+func ProvisionIsolated(ctx context.Context, cs *cluster.ClientSet, env string, log io.Writer) error {
+	charts := append(append([]chartSpec{}, pessCharts...), tbosCharts...)
+	return deployStack(ctx, cs, Stack{
+		Name:       "pess-tbos",
+		Namespace:  "pess-" + env,
+		Charts:     charts,
+		SQLInit:    tbosDDL,
+		Middleware: true,
+	}, log)
+}
+
+// ProvisionOriginal 形态②：原版独立（PESS、TBOS 各一个 ns，各自独立一套中间件）。
+func ProvisionOriginal(ctx context.Context, cs *cluster.ClientSet, env string, log io.Writer) error {
+	if err := deployStack(ctx, cs, Stack{
+		Name:       "pess",
+		Namespace:  "pess-" + env,
+		Charts:     pessCharts,
+		Middleware: true,
+	}, log); err != nil {
+		return err
+	}
+	return deployStack(ctx, cs, Stack{
+		Name:       "tbos",
+		Namespace:  "tbos-" + env,
+		Charts:     tbosCharts,
+		SQLInit:    tbosDDL,
+		Middleware: true,
+	}, log)
+}
+
+// ProvisionEnvironment 兼容旧调用：默认走独立隔离环境形态。
+func ProvisionEnvironment(ctx context.Context, cs *cluster.ClientSet, env string, log io.Writer) error {
+	return ProvisionIsolated(ctx, cs, env, log)
 }
 
 // createNamespace 创建 namespace（幂等）。
