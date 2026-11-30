@@ -107,8 +107,24 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
 
   const visibleGroups = useMemo(() => {
     if (!config) return []
+    const globalRoutes = [
+      '/dashboard',
+      '/registry',
+      '/environments',
+      '/clusters',
+      '/settings',
+      '/charts',
+      '/search',
+    ]
+    const isGlobalRoute = globalRoutes.some(
+      (p) => location.pathname === p || location.pathname.startsWith(p + '/')
+    )
     return config.groups
       .filter((group) => group.visible)
+      // 全局页（概览/镜像仓/环境模板/集群管理/设置）只显示「应用」组，隐藏集群资源组
+      .filter(
+        (group) => !isGlobalRoute || group.id === 'sidebar-groups-application'
+      )
       .sort((a, b) => a.order - b.order)
       .map((group) => ({
         ...group,
@@ -119,7 +135,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
           .sort((a, b) => a.order - b.order),
       }))
       .filter((group) => group.items.length > 0)
-  }, [config, isCRDItemAvailable])
+  }, [config, isCRDItemAvailable, location.pathname])
 
   const isActive = (url: string) => {
     if (url === '/') {
