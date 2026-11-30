@@ -911,7 +911,9 @@ export function EnvironmentPage() {
                           onChange={(e) => updateDeployStep(i, { version: e.target.value })}
                         >
                           <option value="">latest</option>
-                          {imageTags(s.project, s.chart).map((v) => (
+                          {imageTags(s.project, s.chart)
+                            .filter((v) => v !== 'latest')
+                            .map((v) => (
                             <option key={v} value={v}>
                               {v}
                             </option>
