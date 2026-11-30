@@ -30,7 +30,6 @@ import {
 
 import { Collapsible, CollapsibleTrigger } from './ui/collapsible'
 import { ClusterSelector } from './cluster-selector'
-import { VersionInfo } from './version-info'
 
 export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   const { t } = useTranslation()
@@ -243,41 +242,6 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
     <Sidebar collapsible="offcanvas" {...props}>
       <SidebarHeader>
         <SidebarMenu>
-          <SidebarMenuItem>
-            <SidebarMenuButton
-              asChild
-              className="data-[slot=sidebar-menu-button]:!p-1.5 hover:bg-accent/50 transition-colors"
-            >
-              <Link to="/clusters" onClick={handleMenuItemClick}>
-                <div className="relative flex w-full items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <img src={Icon} alt="ClusterOne" className="h-8 w-8" />
-                    <div className="flex flex-col">
-                      <span className="bg-gradient-to-r from-primary to-primary/70 bg-clip-text text-base font-semibold text-transparent">
-                        ClusterOne
-                      </span>
-                      <VersionInfo />
-                    </div>
-                  </div>
-                  {versionInfo?.hasNewVersion ? (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.preventDefault()
-                        e.stopPropagation()
-                        if (versionInfo?.releaseUrl) {
-                          window.open(versionInfo.releaseUrl, '_blank')
-                        }
-                      }}
-                      className="absolute right-0 top-0 mr-1 mt-1 rounded-sm bg-red-500/10 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-red-500 hover:bg-red-500/20"
-                    >
-                      New
-                    </button>
-                  ) : null}
-                </div>
-              </Link>
-            </SidebarMenuButton>
-          </SidebarMenuItem>
           <SidebarMenuItem>
             <div className="flex items-center gap-2 rounded-md border border-border/60 bg-gradient-to-r from-muted/40 to-muted/20 px-2 py-1.5 backdrop-blur-sm">
               <ClusterSelector />

@@ -14,6 +14,7 @@ import { LanguageToggle } from './language-toggle'
 import { ModeToggle } from './mode-toggle'
 import { Search } from './search'
 import { UserMenu } from './user-menu'
+import { VersionInfo } from './version-info'
 
 const tabs = [
   { to: '/registry', label: '镜像仓', icon: Box },
@@ -34,9 +35,14 @@ export function TopNav() {
   return (
     <>
       <header className="flex h-12 shrink-0 items-center gap-2 border-b bg-primary/10 px-3 lg:px-4">
-        <NavLink to="/clusters" className="flex shrink-0 items-center gap-2 font-semibold">
-          <img src={Icon} alt="ClusterOne" className="h-6 w-6" />
-          <span className="hidden text-sm sm:inline">ClusterOne</span>
+        <NavLink to="/clusters" className="flex shrink-0 items-center gap-2">
+          <img src={Icon} alt="ClusterOne" className="h-7 w-7" />
+          <div className="hidden flex-col leading-tight sm:flex">
+            <span className="bg-gradient-to-r from-primary to-primary/70 bg-clip-text text-sm font-semibold text-transparent">
+              ClusterOne
+            </span>
+            <VersionInfo />
+          </div>
         </NavLink>
         <nav className="flex min-w-0 items-center gap-1 overflow-x-auto" aria-label="主导航">
           {tabs.map(({ to, label, icon: TabIcon }) => (
