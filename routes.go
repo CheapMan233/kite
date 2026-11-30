@@ -34,6 +34,9 @@ func setupAPIRouter(r *gin.RouterGroup, cm *cluster.ClusterManager) {
 	authHandler := auth.NewAuthHandler()
 	helmChartsHandler := helm.NewHelmChartHandler()
 
+	// 首次运行时种子环境模板
+	environment.SeedTemplates()
+
 	registerBaseRoutes(r)
 	r.GET("/api/v1/bootstrap", authHandler.Bootstrap)
 	registerAuthRoutes(r, authHandler)

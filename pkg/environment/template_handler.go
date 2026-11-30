@@ -293,3 +293,52 @@ func sanitizeName(s string) string {
 	}
 	return b.String()
 }
+
+// SeedTemplates 首次运行时为两种内置形态各创建一个模板（不覆盖已有数据）。
+func SeedTemplates() {
+	var count int64
+	if err := model.DB.Model(&model.EnvironmentTemplate{}).Count(&count).Error; err != nil || count > 0 {
+		return
+	}
+	allCharts := []model.TemplateStep{}
+	for _, c := range pessCharts {
+		allCharts = append(allCharts, model.TemplateStep{Type: "helm", Name: c.release, Project: c.project, Chart: c.chart})
+	}
+	for _, c := range tbosCharts {
+		allCharts = append(allCharts, model.TemplateStep{Type: "helm", Name: c.release, Project: c.project, Chart: c.chart})
+	}
+	stepsJSON, _ := json.Marshal(allCharts)
+	_ = model.DB.Create(&model.EnvironmentTemplate{
+		Name:        "PESS 隔离环境",
+		Description: "在单个命名空间部署 PESS + TBOS 全部 Helm 服务（可编辑增删步骤）",
+		Steps:       string(stepsJSON),
+	}).Error
+
+	pessSteps := []model.TemplateStep{}
+	for _, c := range pessCharts {
+		pessSteps = append(pessSteps, model.TemplateStep{Type: "helm", Name: c.release, Project: c.project, Chart: c.chart})
+	}
+	tbosSteps := []model.TemplateStep{}
+	for _, c := range tbosCharts {
+		tbosSteps = append(tbosSteps, model.TemplateStep{Type: "helm", Name: c.release, Project: c.project, Chart: c.chart, Namespace: "tbos"})
+	}
+	pessJSON, _ := json.Marshal(pessSteps)
+	_ = model.DB.Create(&model.EnvironmentTemplate{
+		Name:        "PESS 独立",
+		Description: "仅部署 PESS 服务到下发命名空间",
+		Steps:       string(pessJSON),
+	}).Error
+	combined := append(append([]model.TemplateStep{}, pessSteps...), tbosSteps...)
+	combinedJSON, _ := json.Marshal(combined)
+	_ = model.DB.Create(&model.EnvironmentTemplate{
+		Name:        "PESS + TBOS 原版独立",
+		Description: "PESS 部署到下发命名空间，TBOS 部署到 tbos 命名空间",
+		Steps:       string(combinedJSON),
+	}).Error
+	tbosJSON, _ := json.Marshal(tbosSteps)
+	_ = model.DB.Create(&model.EnvironmentTemplate{
+		Name:        "TBOS 独立",
+		Description: "仅部署 TBOS 服务到 tbos 命名空间",
+		Steps:       string(tbosJSON),
+	}).Error
+}
