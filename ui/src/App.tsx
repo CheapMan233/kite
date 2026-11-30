@@ -74,9 +74,9 @@ function AppContent() {
 
   return (
     <>
-      <div className="flex h-dvh flex-col">
+      <SidebarProvider className="flex-col">
         <TopNav />
-        <SidebarProvider className="min-h-0 flex-1">
+        <div className="flex min-h-0 flex-1">
           {!hideSidebar ? <AppSidebar variant="inset" /> : null}
           <SidebarInset className="min-h-0 overflow-y-auto overscroll-none scrollbar-hide">
             <div className="@container/main flex min-h-0 flex-1 flex-col">
@@ -89,8 +89,8 @@ function AppContent() {
               </div>
             </div>
           </SidebarInset>
-        </SidebarProvider>
-      </div>
+        </div>
+      </SidebarProvider>
       {isOpen ? (
         <GlobalSearch open={isOpen} onOpenChange={closeSearch} />
       ) : null}

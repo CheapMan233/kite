@@ -41,7 +41,7 @@ export function TopNav() {
 
   return (
     <>
-      <header className="flex shrink-0 items-center gap-2 border-b bg-primary/10 px-3 py-1.5 lg:px-4">
+      <header className="flex h-12 shrink-0 items-center gap-2 border-b bg-primary/10 px-3 lg:px-4">
         {hasSidebar ? (
           <>
             <SidebarTrigger className="-ml-1 shrink-0" />
