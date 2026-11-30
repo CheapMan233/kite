@@ -13,7 +13,6 @@ import {
   GlobalSearchProvider,
   useGlobalSearch,
 } from './components/global-search-provider'
-import { SiteHeader } from './components/site-header'
 import { TopNav } from './components/top-nav'
 import { SidebarInset, SidebarProvider } from './components/ui/sidebar'
 import { Toaster } from './components/ui/sonner'
@@ -80,7 +79,6 @@ function AppContent() {
         <SidebarProvider className="min-h-0 flex-1">
           {!hideSidebar ? <AppSidebar variant="inset" /> : null}
           <SidebarInset className="min-h-0 overflow-y-auto overscroll-none scrollbar-hide">
-            <SiteHeader />
             <div className="@container/main flex min-h-0 flex-1 flex-col">
               <div className="flex min-h-0 flex-1 flex-col gap-4 py-4 md:gap-6">
                 <div className="flex min-h-0 flex-1 flex-col px-4 lg:px-6">
