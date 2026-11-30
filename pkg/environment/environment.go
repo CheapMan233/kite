@@ -39,9 +39,61 @@ const CentralRegistry = "192.168.173.21"
 type EnvironmentInfo struct {
 	Name      string `json:"name"`
 	Namespace string `json:"namespace"`
+	Cluster   string `json:"cluster"`
 	Ready     int    `json:"ready"`
 	Total     int    `json:"total"`
 	Healthy   bool   `json:"healthy"`
+}
+
+// EnvironmentPod 是环境里单个 Pod 的就绪/异常信息。
+type EnvironmentPod struct {
+	Name     string `json:"name"`
+	Phase    string `json:"phase"`
+	Ready    bool   `json:"ready"`
+	Restarts int32  `json:"restarts"`
+	Message  string `json:"message"`
+}
+
+// ListEnvironmentPods 列出某环境命名空间下所有 Pod 的就绪状态与异常原因。
+func ListEnvironmentPods(ctx context.Context, cs *cluster.ClientSet, ns string) ([]EnvironmentPod, error) {
+	cli := cs.K8sClient.ClientSet
+	pods, err := cli.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]EnvironmentPod, 0, len(pods.Items))
+	for _, p := range pods.Items {
+		ready := false
+		for _, cond := range p.Status.Conditions {
+			if cond.Type == "Ready" && cond.Status == "True" {
+				ready = true
+				break
+			}
+		}
+		var restarts int32
+		var msg string
+		for _, cst := range p.Status.ContainerStatuses {
+			restarts += cst.RestartCount
+			if cst.State.Waiting != nil {
+				msg = cst.State.Waiting.Reason
+				if cst.State.Waiting.Message != "" {
+					msg += ": " + cst.State.Waiting.Message
+				}
+			}
+		}
+		if !ready && msg == "" && p.Status.Phase == "Pending" {
+			msg = "Pending"
+		}
+		out = append(out, EnvironmentPod{
+			Name:     p.Name,
+			Phase:    string(p.Status.Phase),
+			Ready:    ready,
+			Restarts: restarts,
+			Message:  msg,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
 }
 
 // ListEnvironments 列出集群里所有 pess-* 隔离环境及 pod 就绪状态。
@@ -76,6 +128,7 @@ func ListEnvironments(ctx context.Context, cs *cluster.ClientSet) ([]Environment
 		out = append(out, EnvironmentInfo{
 			Name:      strings.TrimPrefix(ns.Name, "pess-"),
 			Namespace: ns.Name,
+			Cluster:   cs.Name,
 			Ready:     ready,
 			Total:     total,
 			Healthy:   total > 0 && ready == total,

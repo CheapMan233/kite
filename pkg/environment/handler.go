@@ -91,6 +91,18 @@ func GetProvisionStatusHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, t)
 }
 
+// GetEnvironmentPodsHandler GET /api/v1/environments/:name/pods
+func GetEnvironmentPodsHandler(c *gin.Context) {
+	cs := c.MustGet("cluster").(*cluster.ClientSet)
+	name := c.Param("name")
+	pods, err := ListEnvironmentPods(c.Request.Context(), cs, "pess-"+name)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, pods)
+}
+
 // DeleteEnvironmentHandler DELETE /api/v1/admin/environments/:name
 func DeleteEnvironmentHandler(c *gin.Context) {
 	cs := c.MustGet("cluster").(*cluster.ClientSet)

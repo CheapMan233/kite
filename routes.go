@@ -177,6 +177,7 @@ func registerClusterProtectedRoutes(api *gin.RouterGroup, helmChartsHandler *hel
 	api.POST("/environments", environment.ProvisionEnvironmentHandler)
 	api.GET("/environments/provision/:id", environment.GetProvisionStatusHandler)
 	api.DELETE("/environments/:name", environment.DeleteEnvironmentHandler)
+	api.GET("/environments/:name/pods", environment.GetEnvironmentPodsHandler)
 
 	// 环境模板（工作流：Helm 部署 + 前置/后置脚本）
 	api.GET("/env-templates", environment.ListTemplatesHandler)

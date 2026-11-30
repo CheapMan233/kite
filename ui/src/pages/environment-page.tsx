@@ -50,9 +50,18 @@ interface RepoInfo {
 interface EnvironmentInfo {
   name: string
   namespace: string
+  cluster: string
   ready: number
   total: number
   healthy: boolean
+}
+
+interface EnvironmentPod {
+  name: string
+  phase: string
+  ready: boolean
+  restarts: number
+  message: string
 }
 
 interface DeployTask {
@@ -103,6 +112,9 @@ export function EnvironmentPage() {
   const [deploying, setDeploying] = useState(false)
   const [templateToDelete, setTemplateToDelete] = useState<Template | null>(null)
   const [logTask, setLogTask] = useState<DeployTask | null>(null)
+  const [envPods, setEnvPods] = useState<{ env: EnvironmentInfo; pods: EnvironmentPod[] } | null>(null)
+  const [envToDelete, setEnvToDelete] = useState<EnvironmentInfo | null>(null)
+  const [deletingEnv, setDeletingEnv] = useState(false)
 
   const chartKey = (project: string, chart: string) => `${project}/${chart}`
 
@@ -264,6 +276,35 @@ export function EnvironmentPage() {
     }
   }
 
+  const openEnvPods = async (e: EnvironmentInfo) => {
+    setEnvPods({ env: e, pods: [] })
+    try {
+      const pods = await apiClient.get<EnvironmentPod[]>(
+        `/_clusters/${encodeURIComponent(e.cluster)}/environments/${encodeURIComponent(e.name)}/pods`
+      )
+      setEnvPods({ env: e, pods: pods || [] })
+    } catch (err) {
+      toast.error((err as Error)?.message || '加载 Pod 失败')
+    }
+  }
+
+  const deleteEnv = async () => {
+    if (!envToDelete) return
+    setDeletingEnv(true)
+    try {
+      await apiClient.delete(
+        `/_clusters/${encodeURIComponent(envToDelete.cluster)}/environments/${encodeURIComponent(envToDelete.name)}`
+      )
+      toast.success('环境已删除')
+      setEnvToDelete(null)
+      void load()
+    } catch (err) {
+      toast.error((err as Error)?.message || '删除失败')
+    } finally {
+      setDeletingEnv(false)
+    }
+  }
+
   const updateStep = (i: number, patch: Partial<TemplateStep>) => {
     setSteps((prev) => prev.map((s, idx) => (idx === i ? { ...s, ...patch } : s)))
   }
@@ -393,23 +434,142 @@ export function EnvironmentPage() {
       )}
 
       <div className="space-y-3">
-        <h3 className="text-sm font-semibold">已下发环境（当前集群）</h3>
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm font-semibold">已下发环境</h3>
+          <Button size="sm" variant="ghost" onClick={() => void load()}>
+            刷新
+          </Button>
+        </div>
         {envs.length === 0 ? (
           <p className="py-4 text-center text-sm text-muted-foreground">暂无</p>
         ) : (
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            {envs.map((e) => (
-              <div key={e.namespace} className="rounded-lg border bg-card p-3 text-sm">
-                <div className="font-medium">{e.name}</div>
-                <div className="font-mono text-xs text-muted-foreground">{e.namespace}</div>
-                <div className="mt-1 text-xs">
-                  {e.healthy ? '健康' : '未就绪'} · {e.ready}/{e.total}
-                </div>
-              </div>
-            ))}
+          <div className="overflow-hidden rounded-lg border">
+            <table className="w-full text-sm">
+              <thead className="bg-muted/50 text-xs text-muted-foreground">
+                <tr>
+                  <th className="px-3 py-2 text-left">环境</th>
+                  <th className="px-3 py-2 text-left">集群</th>
+                  <th className="px-3 py-2 text-left">命名空间</th>
+                  <th className="px-3 py-2 text-left">就绪</th>
+                  <th className="px-3 py-2 text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {envs.map((e) => (
+                  <tr key={e.namespace} className="border-t">
+                    <td className="px-3 py-2 font-medium">{e.name}</td>
+                    <td className="px-3 py-2 font-mono text-xs">{e.cluster || '—'}</td>
+                    <td className="px-3 py-2 font-mono text-xs">{e.namespace}</td>
+                    <td className="px-3 py-2">
+                      <span
+                        className={`inline-flex rounded-full px-2 py-0.5 text-xs ${
+                          e.healthy
+                            ? 'bg-green-100 text-green-700'
+                            : 'bg-amber-100 text-amber-700'
+                        }`}
+                      >
+                        {e.ready}/{e.total}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 text-right">
+                      <Button size="sm" variant="ghost" onClick={() => void openEnvPods(e)}>
+                        详情
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="text-destructive"
+                        onClick={() => setEnvToDelete(e)}
+                      >
+                        删除
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
       </div>
+
+      <Dialog open={!!envPods} onOpenChange={(o) => !o && setEnvPods(null)}>
+        <DialogContent className="max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>Pod 状态 · {envPods?.env.name}</DialogTitle>
+            <DialogDescription>
+              {envPods?.env.cluster} / {envPods?.env.namespace}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="max-h-[55vh] overflow-auto rounded-md border">
+            <table className="w-full text-sm">
+              <thead className="sticky top-0 bg-muted/80 text-xs text-muted-foreground">
+                <tr>
+                  <th className="px-2 py-1.5 text-left">Pod</th>
+                  <th className="px-2 py-1.5 text-left">阶段</th>
+                  <th className="px-2 py-1.5 text-left">就绪</th>
+                  <th className="px-2 py-1.5 text-left">重启</th>
+                  <th className="px-2 py-1.5 text-left">异常</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(envPods?.pods || []).map((p) => (
+                  <tr key={p.name} className="border-t">
+                    <td className="px-2 py-1.5 font-mono text-xs">{p.name}</td>
+                    <td className="px-2 py-1.5 text-xs">{p.phase}</td>
+                    <td className="px-2 py-1.5">
+                      <span className={p.ready ? 'text-green-600' : 'text-red-600'}>
+                        {p.ready ? '就绪' : '未就绪'}
+                      </span>
+                    </td>
+                    <td className="px-2 py-1.5 text-xs">{p.restarts}</td>
+                    <td className="px-2 py-1.5 text-xs text-muted-foreground">
+                      {p.message || '—'}
+                    </td>
+                  </tr>
+                ))}
+                {(envPods?.pods || []).length === 0 && (
+                  <tr>
+                    <td
+                      colSpan={5}
+                      className="px-2 py-3 text-center text-xs text-muted-foreground"
+                    >
+                      加载中…
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEnvPods(null)}>
+              关闭
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!envToDelete} onOpenChange={(o) => !o && setEnvToDelete(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>删除环境「{envToDelete?.name}」？</DialogTitle>
+            <DialogDescription>
+              会卸载该环境所有 Helm release 并删除命名空间 {envToDelete?.namespace}，不可恢复。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => setEnvToDelete(null)}
+              disabled={deletingEnv}
+            >
+              取消
+            </Button>
+            <Button variant="destructive" onClick={() => void deleteEnv()} disabled={deletingEnv}>
+              {deletingEnv ? '删除中…' : '删除'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <div className="space-y-3">
         <h3 className="text-sm font-semibold">下发工单</h3>
