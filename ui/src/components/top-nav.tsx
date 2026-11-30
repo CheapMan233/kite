@@ -1,8 +1,7 @@
-import { Box, LayoutDashboard, Layers, Server } from 'lucide-react'
+import { Box, Layers, Server } from 'lucide-react'
 import { NavLink } from 'react-router-dom'
 
 const tabs = [
-  { to: '/dashboard', label: '概览', icon: LayoutDashboard },
   { to: '/registry', label: '镜像仓', icon: Box },
   { to: '/environments', label: '环境模板', icon: Layers },
   { to: '/clusters', label: '集群管理', icon: Server },
@@ -11,12 +10,12 @@ const tabs = [
 export function TopNav() {
   return (
     <header className="flex shrink-0 items-center gap-4 border-b bg-background px-4 py-2 lg:px-6">
-      <div className="flex items-center gap-2 font-semibold">
+      <NavLink to="/clusters" className="flex items-center gap-2 font-semibold">
         <span className="flex h-6 w-6 items-center justify-center rounded bg-primary text-xs text-primary-foreground">
           C1
         </span>
         <span className="text-sm">ClusterOne</span>
-      </div>
+      </NavLink>
       <nav className="flex items-center gap-1" aria-label="主导航">
         {tabs.map(({ to, label, icon: Icon }) => (
           <NavLink

@@ -1,4 +1,4 @@
-import { createBrowserRouter } from 'react-router-dom'
+import { createBrowserRouter, Navigate } from 'react-router-dom'
 
 import App, { StandaloneAIChatApp } from './App'
 import { InitCheckRoute } from './components/init-check-route'
@@ -11,7 +11,6 @@ import { HelmChartDetailPage } from './pages/helm-chart-detail-page'
 import { HelmChartListPage } from './pages/helm-chart-list-page'
 import { InitializationPage } from './pages/initialization'
 import { LoginPage } from './pages/login'
-import { Overview } from './pages/overview'
 import { RegistryPage } from './pages/registry-page'
 import { ResourceDetail } from './pages/resource-detail'
 import { ResourceList } from './pages/resource-list'
@@ -55,11 +54,11 @@ export const router = createBrowserRouter(
       children: [
         {
           index: true,
-          element: <Overview />,
+          element: <Navigate to="/clusters" replace />,
         },
         {
           path: 'dashboard',
-          element: <Overview />,
+          element: <Navigate to="/clusters" replace />,
         },
         {
           path: 'settings',

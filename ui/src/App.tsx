@@ -61,20 +61,17 @@ function AppContent() {
     return <Outlet />
   }
 
-  // 全局页（概览/镜像仓/环境模板/设置）不显示左侧集群栏，只保留顶部导航。
+  // 全局页（镜像仓/环境模板/设置）不显示左侧集群栏，只保留顶部导航。
   const globalRoutes = [
-    '/dashboard',
     '/registry',
     '/environments',
     '/settings',
     '/charts',
     '/search',
   ]
-  const hideSidebar =
-    location.pathname === '/' ||
-    globalRoutes.some(
-      (p) => location.pathname === p || location.pathname.startsWith(p + '/')
-    )
+  const hideSidebar = globalRoutes.some(
+    (p) => location.pathname === p || location.pathname.startsWith(p + '/')
+  )
 
   return (
     <>
