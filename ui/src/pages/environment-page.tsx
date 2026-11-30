@@ -102,7 +102,9 @@ export function EnvironmentPage() {
 
   const [deployTemplate, setDeployTemplate] = useState<Template | null>(null)
   const [targetCluster, setTargetCluster] = useState('')
-  const [targetNS, setTargetNS] = useState('')
+  const [deploySteps, setDeploySteps] = useState<TemplateStep[]>([])
+  const [batchNS, setBatchNS] = useState('')
+  const [batchVersion, setBatchVersion] = useState('')
   const [deploying, setDeploying] = useState(false)
   const [templateToDelete, setTemplateToDelete] = useState<Template | null>(null)
   const [logTask, setLogTask] = useState<DeployTask | null>(null)
@@ -211,20 +213,25 @@ export function EnvironmentPage() {
   const openDeploy = (t: Template) => {
     setDeployTemplate(t)
     setTargetCluster(currentCluster || clusters[0]?.name || '')
-    setTargetNS('')
+    setDeploySteps(
+      t.steps.map((s) => ({
+        ...s,
+        namespace: s.namespace || s.project || '',
+      }))
+    )
   }
 
   const provision = async () => {
     if (!deployTemplate) return
-    if (!targetCluster || !targetNS.trim()) {
-      toast.error('请选择集群并填写目标命名空间')
+    if (!targetCluster) {
+      toast.error('请选择目标集群')
       return
     }
     setDeploying(true)
     try {
       const r = await apiClient.post<{ taskId: string }>(
         `/_clusters/${encodeURIComponent(targetCluster)}/env-templates/${deployTemplate.id}/provision`,
-        { namespace: targetNS.trim() }
+        { steps: deploySteps }
       )
       toast.success('已提交下发任务')
       const taskId = r.taskId
@@ -252,6 +259,25 @@ export function EnvironmentPage() {
 
   const updateStep = (i: number, patch: Partial<TemplateStep>) => {
     setSteps((prev) => prev.map((s, idx) => (idx === i ? { ...s, ...patch } : s)))
+  }
+
+  const updateDeployStep = (i: number, patch: Partial<TemplateStep>) => {
+    setDeploySteps((prev) => prev.map((s, idx) => (idx === i ? { ...s, ...patch } : s)))
+  }
+
+  const applyBatchNS = () => {
+    if (!batchNS.trim()) return
+    setDeploySteps((prev) =>
+      prev.map((s) => (s.type === 'helm' ? { ...s, namespace: batchNS.trim() } : s))
+    )
+  }
+
+  const allImageTags = () => {
+    const set = new Set<string>()
+    deploySteps.forEach((s) => {
+      if (s.type === 'helm') imageTags(s.project, s.chart).forEach((t) => set.add(t))
+    })
+    return Array.from(set)
   }
 
   const chartOptions = useMemo(() => {
@@ -596,10 +622,12 @@ export function EnvironmentPage() {
       </Dialog>
 
       <Dialog open={!!deployTemplate} onOpenChange={(o) => !o && setDeployTemplate(null)}>
-        <DialogContent>
+        <DialogContent className="max-h-[80vh] max-w-3xl overflow-y-auto">
           <DialogHeader>
             <DialogTitle>下发「{deployTemplate?.name}」</DialogTitle>
-            <DialogDescription>选择目标集群和命名空间开始执行模板步骤。</DialogDescription>
+            <DialogDescription>
+              选目标集群，确认每个模块的命名空间和镜像版本，提交后生成工单。
+            </DialogDescription>
           </DialogHeader>
           <div className="space-y-2">
             <Label>目标集群</Label>
@@ -615,21 +643,102 @@ export function EnvironmentPage() {
               ))}
             </select>
           </div>
-          <div className="space-y-2">
-            <Label>目标命名空间</Label>
-            <Input
-              value={targetNS}
-              onChange={(e) => setTargetNS(e.target.value)}
-              placeholder="例如 pess-demo1"
-              autoFocus
-            />
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs text-muted-foreground">
+              共 {deploySteps.filter((s) => s.type === 'helm').length} 个 Helm 模块
+            </span>
+            <div className="ml-auto flex items-center gap-1">
+              <Input
+                className="h-8 w-32"
+                placeholder="批量命名空间"
+                value={batchNS}
+                onChange={(e) => setBatchNS(e.target.value)}
+              />
+              <Button size="sm" variant="outline" disabled={!batchNS.trim()} onClick={applyBatchNS}>
+                应用
+              </Button>
+              <select
+                className="h-8 rounded-md border border-input bg-background px-2 text-xs"
+                value={batchVersion}
+                onChange={(e) => {
+                  const v = e.target.value
+                  setBatchVersion(v)
+                  if (v) {
+                    setDeploySteps((prev) =>
+                      prev.map((s) => (s.type === 'helm' ? { ...s, version: v } : s))
+                    )
+                  }
+                }}
+              >
+                <option value="">批量设版本</option>
+                {allImageTags().map((v) => (
+                  <option key={v} value={v}>
+                    {v}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
+
+          <div className="max-h-[45vh] overflow-auto rounded-md border">
+            <table className="w-full text-sm">
+              <thead className="sticky top-0 bg-muted/80 text-xs text-muted-foreground">
+                <tr>
+                  <th className="px-2 py-1.5 text-left">模块</th>
+                  <th className="px-2 py-1.5 text-left">命名空间</th>
+                  <th className="px-2 py-1.5 text-left">镜像版本</th>
+                </tr>
+              </thead>
+              <tbody>
+                {deploySteps.map((s, i) => (
+                  <tr key={i} className="border-t">
+                    <td className="px-2 py-1.5 font-mono text-xs">
+                      {s.type === 'helm'
+                        ? chartKey(s.project, s.chart)
+                        : `[${s.type}] ${s.name || ''}`}
+                    </td>
+                    <td className="px-2 py-1.5">
+                      {s.type === 'helm' ? (
+                        <Input
+                          className="h-8"
+                          value={s.namespace}
+                          onChange={(e) => updateDeployStep(i, { namespace: e.target.value })}
+                        />
+                      ) : (
+                        <span className="text-xs text-muted-foreground">—</span>
+                      )}
+                    </td>
+                    <td className="px-2 py-1.5">
+                      {s.type === 'helm' ? (
+                        <select
+                          className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                          value={s.version}
+                          onChange={(e) => updateDeployStep(i, { version: e.target.value })}
+                        >
+                          <option value="">latest</option>
+                          {imageTags(s.project, s.chart).map((v) => (
+                            <option key={v} value={v}>
+                              {v}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span className="text-xs text-muted-foreground">—</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
           <DialogFooter>
             <Button variant="outline" onClick={() => setDeployTemplate(null)} disabled={deploying}>
               取消
             </Button>
             <Button onClick={() => void provision()} disabled={deploying}>
-              {deploying ? '提交中…' : '下发'}
+              {deploying ? '提交中…' : '提交工单'}
             </Button>
           </DialogFooter>
         </DialogContent>

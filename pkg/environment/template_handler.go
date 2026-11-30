@@ -152,8 +152,9 @@ func ProvisionTemplateHandler(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Namespace string `json:"namespace"`
-		Mode      string `json:"mode"`
+		Namespace string               `json:"namespace"`
+		Mode      string               `json:"mode"`
+		Steps     []model.TemplateStep `json:"steps"`
 	}
 	_ = c.ShouldBindJSON(&req)
 	ns := strings.TrimSpace(req.Namespace)
@@ -162,8 +163,10 @@ func ProvisionTemplateHandler(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "template not found"})
 		return
 	}
-	var steps []model.TemplateStep
-	_ = json.Unmarshal([]byte(tpl.Steps), &steps)
+	steps := req.Steps
+	if len(steps) == 0 {
+		_ = json.Unmarshal([]byte(tpl.Steps), &steps)
+	}
 	if len(steps) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "模板没有任何步骤"})
 		return
