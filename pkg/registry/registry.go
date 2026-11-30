@@ -33,7 +33,16 @@ type Registry struct {
 	reposAt    time.Time
 }
 
-const cacheTTL = 60 * time.Second
+const cacheTTL = 5 * time.Minute
+
+// WarmCache 在后台预取仓库列表，避免用户首次访问时等待。
+func WarmCache() {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		_, _ = NewRegistry().ListRepositories(ctx)
+	}()
+}
 
 var (
 	sharedRegistry *Registry
@@ -235,21 +244,33 @@ func (r *Registry) fetchRepositories(ctx context.Context) ([]RepoInfo, error) {
 		repo    harborRepo
 	}
 	var refs []repoRef
+	var refsMu sync.Mutex
+	var pwg sync.WaitGroup
+	psem := make(chan struct{}, 8)
 	for _, p := range projects {
-		var repos []harborRepo
-		if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(p.Name)+"/repositories?page_size=100", &repos); err != nil {
-			return nil, err
-		}
-		for _, repo := range repos {
-			refs = append(refs, repoRef{project: p.Name, repo: repo})
-		}
+		pwg.Add(1)
+		go func(p harborProject) {
+			defer pwg.Done()
+			psem <- struct{}{}
+			defer func() { <-psem }()
+			var repos []harborRepo
+			if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(p.Name)+"/repositories?page_size=100", &repos); err != nil {
+				return
+			}
+			refsMu.Lock()
+			for _, repo := range repos {
+				refs = append(refs, repoRef{project: p.Name, repo: repo})
+			}
+			refsMu.Unlock()
+		}(p)
 	}
+	pwg.Wait()
 
 	// 并发抓取每个仓库的 artifact（原来串行 N+1 请求很慢）。
 	var out []RepoInfo
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 8)
+	sem := make(chan struct{}, 16)
 	for _, ref := range refs {
 		wg.Add(1)
 		go func(ref repoRef) {

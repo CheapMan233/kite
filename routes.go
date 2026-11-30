@@ -36,6 +36,8 @@ func setupAPIRouter(r *gin.RouterGroup, cm *cluster.ClusterManager) {
 
 	// 首次运行时种子环境模板
 	environment.SeedTemplates()
+	// 后台预热镜像仓缓存，避免首次进镜像仓/Helm 模板页等待
+	registry.WarmCache()
 
 	registerBaseRoutes(r)
 	r.GET("/api/v1/bootstrap", authHandler.Bootstrap)
