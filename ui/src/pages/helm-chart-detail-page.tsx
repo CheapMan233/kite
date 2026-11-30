@@ -534,7 +534,7 @@ export function HelmChartDetailPage() {
           'sticky z-40 bg-background px-4',
           isIframe
             ? 'top-0 -mx-4 lg:-mx-6 lg:px-6'
-            : 'top-(--header-height) -mx-4 -mt-4 pt-4 lg:-mx-6 lg:px-6'
+            : 'top-0 -mx-4 -mt-4 pt-4 lg:-mx-6 lg:px-6'
         )}
         tabs={tabs}
       />
