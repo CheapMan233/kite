@@ -60,6 +60,17 @@ interface ProvisionStatus {
   log: string
 }
 
+interface DeployTask {
+  id: number
+  templateId: number
+  templateName: string
+  cluster: string
+  namespace: string
+  status: string
+  log: string
+  createdAt: string
+}
+
 const newStep = (type: TemplateStep['type']): TemplateStep => ({
   type,
   name: '',
@@ -76,6 +87,7 @@ export function EnvironmentPage() {
 
   const [templates, setTemplates] = useState<Template[]>([])
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([])
+  const [tasks, setTasks] = useState<DeployTask[]>([])
   const [charts, setCharts] = useState<RegistryChart[]>([])
   const [images, setImages] = useState<RepoInfo[]>([])
   const [loading, setLoading] = useState(true)
@@ -93,6 +105,7 @@ export function EnvironmentPage() {
   const [targetNS, setTargetNS] = useState('')
   const [deploying, setDeploying] = useState(false)
   const [templateToDelete, setTemplateToDelete] = useState<Template | null>(null)
+  const [logTask, setLogTask] = useState<DeployTask | null>(null)
 
   const chartKey = (project: string, chart: string) => `${project}/${chart}`
 
@@ -100,18 +113,20 @@ export function EnvironmentPage() {
     setLoading(true)
     setError('')
     try {
-      const [tpls, evs, chs, imgs] = await Promise.all([
+      const [tpls, evs, chs, imgs, tks] = await Promise.all([
         apiClient.get<Template[]>('/env-templates'),
         apiClient.get<EnvironmentInfo[]>('/environments').catch(() => []),
         apiClient
           .get<{ items: RegistryChart[] }>('/charts/registry')
           .catch(() => ({ items: [] })),
         apiClient.get<RepoInfo[]>('/registry/repositories').catch(() => []),
+        apiClient.get<DeployTask[]>('/deploy-tasks').catch(() => []),
       ])
       setTemplates(tpls || [])
       setEnvs(evs || [])
       setCharts(chs.items || [])
       setImages(imgs || [])
+      setTasks(tks || [])
     } catch (e) {
       setError((e as Error)?.message || '加载失败')
     } finally {
@@ -216,7 +231,7 @@ export function EnvironmentPage() {
       const timer = window.setInterval(async () => {
         try {
           const st = await apiClient.get<ProvisionStatus>(
-            `/_clusters/${encodeURIComponent(targetCluster)}/env-template-tasks/${taskId}`
+            `/deploy-tasks/${taskId}`
           )
           if (st.status === 'success' || st.status === 'failed') {
             window.clearInterval(timer)
@@ -354,6 +369,77 @@ export function EnvironmentPage() {
           </div>
         )}
       </div>
+
+      <div className="space-y-3">
+        <h3 className="text-sm font-semibold">下发工单</h3>
+        {tasks.length === 0 ? (
+          <p className="py-4 text-center text-sm text-muted-foreground">暂无工单</p>
+        ) : (
+          <div className="overflow-hidden rounded-lg border">
+            <table className="w-full text-sm">
+              <thead className="bg-muted/50 text-xs text-muted-foreground">
+                <tr>
+                  <th className="px-3 py-2 text-left">模板</th>
+                  <th className="px-3 py-2 text-left">集群</th>
+                  <th className="px-3 py-2 text-left">命名空间</th>
+                  <th className="px-3 py-2 text-left">状态</th>
+                  <th className="px-3 py-2 text-left">时间</th>
+                  <th className="px-3 py-2 text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {tasks.map((t) => (
+                  <tr key={t.id} className="border-t">
+                    <td className="px-3 py-2">{t.templateName}</td>
+                    <td className="px-3 py-2 font-mono text-xs">{t.cluster || '—'}</td>
+                    <td className="px-3 py-2 font-mono text-xs">{t.namespace || '—'}</td>
+                    <td className="px-3 py-2">
+                      <span
+                        className={`inline-flex rounded-full px-2 py-0.5 text-xs ${
+                          t.status === 'success'
+                            ? 'bg-green-100 text-green-700'
+                            : t.status === 'failed'
+                              ? 'bg-red-100 text-red-700'
+                              : 'bg-amber-100 text-amber-700'
+                        }`}
+                      >
+                        {t.status}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 text-xs text-muted-foreground">
+                      {new Date(t.createdAt).toLocaleString()}
+                    </td>
+                    <td className="px-3 py-2 text-right">
+                      <Button size="sm" variant="ghost" onClick={() => setLogTask(t)}>
+                        日志
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <Dialog open={!!logTask} onOpenChange={(o) => !o && setLogTask(null)}>
+        <DialogContent className="max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>工单日志 · {logTask?.templateName}</DialogTitle>
+            <DialogDescription>
+              {logTask?.cluster} / {logTask?.namespace || '—'} · {logTask?.status}
+            </DialogDescription>
+          </DialogHeader>
+          <pre className="max-h-[50vh] overflow-auto whitespace-pre-wrap rounded-md bg-muted/40 p-3 text-xs">
+            {logTask?.log || '(暂无日志)'}
+          </pre>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setLogTask(null)}>
+              关闭
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
         <DialogContent className="max-h-[80vh] max-w-3xl overflow-y-auto">

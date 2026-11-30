@@ -184,7 +184,8 @@ func registerClusterProtectedRoutes(api *gin.RouterGroup, helmChartsHandler *hel
 	api.PUT("/env-templates/:id", environment.UpdateTemplateHandler)
 	api.DELETE("/env-templates/:id", environment.DeleteTemplateHandler)
 	api.POST("/env-templates/:id/provision", environment.ProvisionTemplateHandler)
-	api.GET("/env-template-tasks/:id", environment.GetTemplateProvisionStatusHandler)
+	api.GET("/deploy-tasks", environment.ListDeployTasksHandler)
+	api.GET("/deploy-tasks/:id", environment.GetDeployTaskHandler)
 
 	metricsHandler := metrics.NewHandler()
 	api.GET("/prometheus/resource-usage-history", metricsHandler.GetResourceUsageHistory)

@@ -128,17 +128,22 @@ func DeleteTemplateHandler(c *gin.Context) {
 
 // ---- 下发 ----
 
-type templateTask struct {
-	Status string
-	Log    string
+// taskLogWriter 把执行日志实时写入工单记录。
+type taskLogWriter struct {
+	taskID uint
+	buf    strings.Builder
+	mu     sync.Mutex
 }
 
-var (
-	templateTaskMu sync.Mutex
-	templateTasks  = map[string]*templateTask{}
-)
+func (w *taskLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf.Write(p)
+	model.DB.Model(&model.DeployTask{}).Where("id = ?", w.taskID).Update("log", w.buf.String())
+	return len(p), nil
+}
 
-// ProvisionTemplateHandler POST /templates/:id/provision
+// ProvisionTemplateHandler POST /env-templates/:id/provision
 func ProvisionTemplateHandler(c *gin.Context) {
 	cs := c.MustGet("cluster").(*cluster.ClientSet)
 	id, err := strconv.Atoi(c.Param("id"))
@@ -148,17 +153,10 @@ func ProvisionTemplateHandler(c *gin.Context) {
 	}
 	var req struct {
 		Namespace string `json:"namespace"`
-		Mode      string `json:"mode"` // 兼容旧形态
+		Mode      string `json:"mode"`
 	}
 	_ = c.ShouldBindJSON(&req)
 	ns := strings.TrimSpace(req.Namespace)
-	if ns == "" {
-		ns = "default"
-	}
-	if !isSafeEnvName(ns) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "命名空间名不合法"})
-		return
-	}
 	var tpl model.EnvironmentTemplate
 	if err := model.DB.First(&tpl, id).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "template not found"})
@@ -170,40 +168,66 @@ func ProvisionTemplateHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "模板没有任何步骤"})
 		return
 	}
-
-	taskID := tpl.Name + "-" + randSuffix()
-	templateTaskMu.Lock()
-	templateTasks[taskID] = &templateTask{Status: "running"}
-	templateTaskMu.Unlock()
+	if ns != "" && !isSafeEnvName(ns) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "命名空间名不合法"})
+		return
+	}
+	clusterName := c.Param("cluster")
+	if clusterName == "" {
+		clusterName = c.GetHeader("x-cluster-name")
+	}
+	task := model.DeployTask{
+		TemplateID:   tpl.ID,
+		TemplateName: tpl.Name,
+		Cluster:      clusterName,
+		Namespace:    ns,
+		Status:       "running",
+	}
+	if err := model.DB.Create(&task).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
 
 	go func() {
-		var buf strings.Builder
-		err := runTemplate(context.Background(), cs, ns, steps, &buf)
-		templateTaskMu.Lock()
-		t := templateTasks[taskID]
+		w := &taskLogWriter{taskID: task.ID}
+		err := runTemplate(context.Background(), cs, ns, steps, w)
+		status := "success"
 		if err != nil {
-			t.Status = "failed"
-			buf.WriteString("\n失败: " + err.Error())
-		} else {
-			t.Status = "success"
+			status = "failed"
+			_, _ = w.Write([]byte("\n失败: " + err.Error()))
 		}
-		t.Log = buf.String()
-		templateTaskMu.Unlock()
+		model.DB.Model(&model.DeployTask{}).Where("id = ?", task.ID).Updates(map[string]interface{}{
+			"status": status,
+			"log":    w.buf.String(),
+		})
 	}()
 
-	c.JSON(http.StatusAccepted, gin.H{"taskId": taskID, "status": "running"})
+	c.JSON(http.StatusAccepted, gin.H{"taskId": task.ID, "status": "running"})
 }
 
-// GetTemplateProvisionStatusHandler GET /templates/provision/:id
-func GetTemplateProvisionStatusHandler(c *gin.Context) {
-	templateTaskMu.Lock()
-	t := templateTasks[c.Param("id")]
-	templateTaskMu.Unlock()
-	if t == nil {
+// ListDeployTasksHandler GET /deploy-tasks
+func ListDeployTasksHandler(c *gin.Context) {
+	var list []model.DeployTask
+	if err := model.DB.Order("id desc").Limit(200).Find(&list).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, list)
+}
+
+// GetDeployTaskHandler GET /deploy-tasks/:id
+func GetDeployTaskHandler(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	var t model.DeployTask
+	if err := model.DB.First(&t, id).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "task not found"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"status": t.Status, "log": t.Log})
+	c.JSON(http.StatusOK, t)
 }
 
 // runTemplate 按顺序执行模板步骤。helm 部署、sql 在 MySQL 里执行、script 用 Job 执行。

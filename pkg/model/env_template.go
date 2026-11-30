@@ -27,3 +27,16 @@ type TemplateStep struct {
 	// script / sql 字段
 	Script string `json:"script"`
 }
+
+// DeployTask 是一次模板下发工单：记录目标集群、命名空间、状态、日志。
+type DeployTask struct {
+	ID           uint      `gorm:"primaryKey" json:"id"`
+	TemplateID   uint      `json:"templateId"`
+	TemplateName string    `json:"templateName"`
+	Cluster      string    `json:"cluster"`
+	Namespace    string    `json:"namespace"`
+	Status       string    `json:"status"` // running | success | failed
+	Log          string    `gorm:"type:text" json:"log"`
+	CreatedAt    time.Time `json:"createdAt"`
+	UpdatedAt    time.Time `json:"updatedAt"`
+}
