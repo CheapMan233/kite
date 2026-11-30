@@ -418,12 +418,16 @@ func exposeServices(ctx context.Context, cs *cluster.ClientSet, ns, env string, 
 			logf(log, "  %s 改 NodePort 失败: %v", svc, err)
 		}
 	}
-	// mediamtx Service（chart 可能只建了 Deployment）
+	// mediamtx Service（chart 可能只建了 Deployment）：用 Deployment 自身的 selector
 	if _, err := cli.CoreV1().Services(ns).Get(ctx, "mediamtx", metav1.GetOptions{}); err != nil {
+		sel := map[string]string{"app.kubernetes.io/name": "mediamtx"}
+		if d, derr := cli.AppsV1().Deployments(ns).Get(ctx, "mediamtx", metav1.GetOptions{}); derr == nil && len(d.Spec.Selector.MatchLabels) > 0 {
+			sel = d.Spec.Selector.MatchLabels
+		}
 		svc := &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{Name: "mediamtx", Namespace: ns},
 			Spec: corev1.ServiceSpec{
-				Selector: map[string]string{"app.kubernetes.io/name": "mediamtx"},
+				Selector: sel,
 				Ports: []corev1.ServicePort{
 					{Name: "rtsp", Port: 8554, TargetPort: intstr.FromInt(8554)},
 					{Name: "rtmp", Port: 1935, TargetPort: intstr.FromInt(1935)},

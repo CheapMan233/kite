@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/zxh326/kite/pkg/cluster"
+	"github.com/zxh326/kite/pkg/common"
 	"github.com/zxh326/kite/pkg/helmutil"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -17,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/serializer/yaml"
 	"k8s.io/client-go/dynamic"
 	chart "helm.sh/helm/v4/pkg/chart/v2"
+	"helm.sh/helm/v4/pkg/registry"
 )
 
 // CentralRegistry 是唯一镜像/helm 中心仓（Harbor）。所有下发服务统一走这里，
@@ -225,6 +227,15 @@ func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, proje
 		return err
 	}
 	values := map[string]interface{}{"namespace": ns}
+	// 从中心仓解析该服务镜像的真实版本（非 latest），作为 image.tag
+	repo := imageRepo
+	if repo == "" {
+		repo = CentralRegistry + "/" + project + "/" + chartName
+	}
+	if v := resolveImageVersion(repo); v != "" {
+		values["image"] = map[string]interface{}{"tag": v}
+		logf(log, "  %s/%s -> 版本 %s", project, chartName, v)
+	}
 	if imageRepo != "" {
 		values["image"] = map[string]interface{}{"repository": imageRepo}
 	}
@@ -262,8 +273,33 @@ func rewriteManifest(s, ns string) string {
 	return s
 }
 
-func rewriteMap(v interface{}, ns string) interface{} {
-	switch x := v.(type) {
+// resolveImageVersion 从中心仓解析镜像的真实版本 tag（排除 latest）。
+func resolveImageVersion(ref string) string {
+	ref = strings.TrimPrefix(ref, "registry.cnit.local:5000/")
+	if !strings.Contains(ref, "/") {
+		return ""
+	}
+	client, err := registry.NewClient(
+		registry.ClientOptPlainHTTP(),
+		registry.ClientOptBasicAuth(common.RegistryUsername, common.RegistryPassword),
+	)
+	if err != nil {
+		return ""
+	}
+	tags, err := client.Tags(ref)
+	if err != nil || len(tags) == 0 {
+		return ""
+	}
+	// 取最后一个非 latest 的 tag（Harbor 返回的 tag 列表通常按时间排序，版本 tag 在 latest 之外）
+	for i := len(tags) - 1; i >= 0; i-- {
+		if tags[i] != "latest" {
+			return tags[i]
+		}
+	}
+	return tags[len(tags)-1]
+}
+
+func rewriteMap(v interface{}, ns string) interface{} {	switch x := v.(type) {
 	case map[string]interface{}:
 		out := make(map[string]interface{}, len(x))
 		for k, vv := range x {
