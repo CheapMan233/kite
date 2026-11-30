@@ -11,7 +11,7 @@ const tabs = [
 
 export function TopNav() {
   return (
-    <header className="flex shrink-0 items-center gap-4 border-b bg-background px-4 py-2 lg:px-6">
+    <header className="flex shrink-0 items-center gap-4 border-b bg-primary/10 px-4 py-2 lg:px-6">
       <NavLink to="/clusters" className="flex items-center gap-2 font-semibold">
         <img src={Icon} alt="ClusterOne" className="h-7 w-7" />
         <span className="text-sm">ClusterOne</span>
