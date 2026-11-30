@@ -128,7 +128,7 @@ func deployStack(ctx context.Context, cs *cluster.ClientSet, s Stack, log io.Wri
 
 	logf(log, "[服务] %s（%d 个 chart）", ns, len(s.Charts))
 	for _, c := range s.Charts {
-		if err := installChart(ctx, cs, ns, c.release, c.project, c.chart, "", c.imageRepo, log); err != nil {
+		if err := installChart(ctx, cs, ns, c.release, c.project, c.chart, "", "", c.imageRepo, log); err != nil {
 			logf(log, "  警告: %s 安装失败（继续）: %v", c.release, err)
 		}
 	}
@@ -260,7 +260,8 @@ func gvrFor(obj *unstructured.Unstructured) schema.GroupVersionResource {
 }
 
 // installChart 从中心仓 OCI 拉取 chart 并 helm 安装（模板内 registry/namespace 重写）。
-func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, project, chartName, chartVersion, imageRepo string, log io.Writer) error {
+// chartVersion 是 chart 的 OCI tag（为空表示最新）；imageVersion 是要写入 image.tag 的镜像版本。
+func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, project, chartName, chartVersion, imageVersion, imageRepo string, log io.Writer) error {
 	ref := "oci://" + CentralRegistry + "/" + project + "/" + chartName
 	if chartVersion != "" {
 		ref += ":" + chartVersion
@@ -276,17 +277,25 @@ func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, proje
 		return err
 	}
 	values := map[string]interface{}{"namespace": ns}
-	// 从中心仓解析该服务镜像的真实版本（非 latest），作为 image.tag
-	repo := imageRepo
-	if repo == "" {
-		repo = CentralRegistry + "/" + project + "/" + chartName
-	}
-	if v := resolveImageVersion(repo); v != "" {
-		values["image"] = map[string]interface{}{"tag": v}
-		logf(log, "  %s/%s -> 版本 %s", project, chartName, v)
-	}
+	imageValues := map[string]interface{}{}
 	if imageRepo != "" {
-		values["image"] = map[string]interface{}{"repository": imageRepo}
+		imageValues["repository"] = imageRepo
+	}
+	if imageVersion != "" {
+		imageValues["tag"] = imageVersion
+		logf(log, "  %s/%s -> 镜像版本 %s", project, chartName, imageVersion)
+	} else {
+		repo := imageRepo
+		if repo == "" {
+			repo = CentralRegistry + "/" + project + "/" + chartName
+		}
+		if v := resolveImageVersion(repo); v != "" {
+			imageValues["tag"] = v
+			logf(log, "  %s/%s -> 版本 %s", project, chartName, v)
+		}
+	}
+	if len(imageValues) > 0 {
+		values["image"] = imageValues
 	}
 	if _, err := helmutil.InstallRelease(ctx, cfg, loaded, values, helmutil.InstallReleaseOptions{
 		ReleaseName:     release,

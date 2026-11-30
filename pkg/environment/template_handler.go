@@ -235,6 +235,8 @@ func GetDeployTaskHandler(c *gin.Context) {
 
 // runTemplate 按顺序执行模板步骤。helm 部署、sql 在 MySQL 里执行、script 用 Job 执行。
 func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []model.TemplateStep, log io.Writer) error {
+	failures := 0
+	okCount := 0
 	logf(log, "== 执行模板到命名空间 %s（%d 步）==", ns, len(steps))
 	for i, step := range steps {
 		logf(log, "[%d/%d] %s (%s)", i+1, len(steps), step.Name, step.Type)
@@ -251,28 +253,41 @@ func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []
 			if err := createNamespace(ctx, cs, targetNS); err != nil {
 				logf(log, "  警告: 建命名空间失败: %v", err)
 			}
-			if err := installChart(ctx, cs, targetNS, step.Name, step.Project, step.Chart, step.Version, "", log); err != nil {
-				logf(log, "  警告: helm 部署失败（继续）: %v", err)
+			if err := installChart(ctx, cs, targetNS, step.Name, step.Project, step.Chart, "", step.Version, "", log); err != nil {
+				failures++
+				logf(log, "  失败: helm 部署失败: %v", err)
+			} else {
+				okCount++
 			}
 		case "sql":
 			if strings.TrimSpace(step.Script) == "" {
 				continue
 			}
 			if err := execSQL(ctx, cs, ns, step.Script, log); err != nil {
-				logf(log, "  警告: SQL 执行失败: %v", err)
+				failures++
+				logf(log, "  失败: SQL 执行失败: %v", err)
+			} else {
+				okCount++
 			}
 		case "script":
 			if strings.TrimSpace(step.Script) == "" {
 				continue
 			}
 			if err := runShellJob(ctx, cs, ns, step.Name, step.Script); err != nil {
-				logf(log, "  警告: 脚本作业创建失败: %v", err)
+				failures++
+				logf(log, "  失败: 脚本作业创建失败: %v", err)
+			} else {
+				okCount++
 			}
 		default:
+			failures++
 			logf(log, "  未知步骤类型: %s", step.Type)
 		}
 	}
-	logf(log, "== 模板执行完成 ==")
+	logf(log, "== 模板执行完成：成功 %d 步，失败 %d 步 ==", okCount, failures)
+	if failures > 0 {
+		return fmt.Errorf("模板执行有 %d 步失败（成功 %d 步）", failures, okCount)
+	}
 	return nil
 }
 

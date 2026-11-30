@@ -55,11 +55,6 @@ interface EnvironmentInfo {
   healthy: boolean
 }
 
-interface ProvisionStatus {
-  status: string
-  log: string
-}
-
 interface DeployTask {
   id: number
   templateId: number
@@ -229,27 +224,39 @@ export function EnvironmentPage() {
     }
     setDeploying(true)
     try {
-      const r = await apiClient.post<{ taskId: string }>(
+      const r = await apiClient.post<{ taskId: number }>(
         `/_clusters/${encodeURIComponent(targetCluster)}/env-templates/${deployTemplate.id}/provision`,
         { steps: deploySteps }
       )
-      toast.success('已提交下发任务')
       const taskId = r.taskId
+      setDeployTemplate(null)
+      toast.success('工单已提交')
+      // 立即打开新工单日志
+      try {
+        const first = await apiClient.get<DeployTask>(`/deploy-tasks/${taskId}`)
+        setLogTask(first)
+        setTasks((prev) => (prev.some((t) => t.id === first.id) ? prev : [first, ...prev]))
+      } catch {
+        /* ignore */
+      }
+      // 轮询刷新工单列表和日志，直到结束
       const timer = window.setInterval(async () => {
         try {
-          const st = await apiClient.get<ProvisionStatus>(
-            `/deploy-tasks/${taskId}`
-          )
+          const st = await apiClient.get<DeployTask>(`/deploy-tasks/${taskId}`)
+          setTasks((prev) => {
+            const exists = prev.some((t) => t.id === st.id)
+            return exists ? prev.map((t) => (t.id === st.id ? st : t)) : [st, ...prev]
+          })
+          setLogTask((cur) => (cur && cur.id === st.id ? { ...cur, ...st } : cur))
           if (st.status === 'success' || st.status === 'failed') {
             window.clearInterval(timer)
-            if (st.status === 'success') toast.success('模板下发完成')
-            else toast.error('模板下发失败')
-            void load()
+            if (st.status === 'success') toast.success('工单执行完成')
+            else toast.error('工单执行失败，请查看日志')
           }
         } catch {
           /* 继续轮询 */
         }
-      }, 5000)
+      }, 3000)
     } catch (e) {
       toast.error((e as Error)?.message || '下发失败')
     } finally {
