@@ -40,6 +40,13 @@ interface RegistryChart {
   version: string
 }
 
+interface RepoInfo {
+  project: string
+  name: string
+  type: string
+  tags: string[]
+}
+
 interface EnvironmentInfo {
   name: string
   namespace: string
@@ -70,9 +77,9 @@ export function EnvironmentPage() {
   const [templates, setTemplates] = useState<Template[]>([])
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([])
   const [charts, setCharts] = useState<RegistryChart[]>([])
+  const [images, setImages] = useState<RepoInfo[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [versions, setVersions] = useState<Record<string, string[]>>({})
 
   const [editorOpen, setEditorOpen] = useState(false)
   const [editing, setEditing] = useState<Template | null>(null)
@@ -93,16 +100,18 @@ export function EnvironmentPage() {
     setLoading(true)
     setError('')
     try {
-      const [tpls, evs, chs] = await Promise.all([
+      const [tpls, evs, chs, imgs] = await Promise.all([
         apiClient.get<Template[]>('/env-templates'),
         apiClient.get<EnvironmentInfo[]>('/environments').catch(() => []),
         apiClient
           .get<{ items: RegistryChart[] }>('/charts/registry')
           .catch(() => ({ items: [] })),
+        apiClient.get<RepoInfo[]>('/registry/repositories').catch(() => []),
       ])
       setTemplates(tpls || [])
       setEnvs(evs || [])
       setCharts(chs.items || [])
+      setImages(imgs || [])
     } catch (e) {
       setError((e as Error)?.message || '加载失败')
     } finally {
@@ -113,20 +122,6 @@ export function EnvironmentPage() {
   useEffect(() => {
     void load()
   }, [])
-
-  const loadVersions = async (project: string, chart: string) => {
-    const key = chartKey(project, chart)
-    if (versions[key]) return
-    try {
-      const d = await apiClient.get<{
-        versions?: { version: string }[]
-      }>(`/charts/registry/${encodeURIComponent(project)}/${encodeURIComponent(chart)}`)
-      const list = (d.versions || []).map((v) => v.version)
-      setVersions((prev) => ({ ...prev, [key]: list }))
-    } catch {
-      setVersions((prev) => ({ ...prev, [key]: [] }))
-    }
-  }
 
   const openCreate = () => {
     setEditing(null)
@@ -253,6 +248,17 @@ export function EnvironmentPage() {
       return true
     })
   }, [charts])
+
+  // 某模块（project/chart）在镜像仓里的真实镜像版本列表
+  const imageTags = (project: string, chart: string) => {
+    const repo = images.find(
+      (r) => r.project === project && r.name === chart && r.type === 'image'
+    )
+    return repo?.tags || []
+  }
+
+  // 模块默认命名空间：pess -> pess，middleware -> middleware，tbos -> tbos
+  const defaultNamespace = (project: string) => project || ''
 
   return (
     <div className="space-y-6 p-6">
@@ -398,17 +404,21 @@ export function EnvironmentPage() {
                   <div className="space-y-2">
                     <div className="grid grid-cols-2 gap-2">
                       <div className="space-y-1">
-                        <span className="text-xs text-muted-foreground">图表（项目/名称）</span>
+                        <span className="text-xs text-muted-foreground">模块</span>
                         <select
                           value={s.chart ? chartKey(s.project, s.chart) : ''}
                           onChange={(e) => {
                             const [p, c] = e.target.value.split('/')
-                            updateStep(i, { project: p || '', chart: c || '', version: '' })
-                            if (p && c) void loadVersions(p, c)
+                            updateStep(i, {
+                              project: p || '',
+                              chart: c || '',
+                              version: '',
+                              namespace: p || '',
+                            })
                           }}
                           className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
                         >
-                          <option value="">选择图表</option>
+                          <option value="">选择模块</option>
                           {chartOptions.map((c) => {
                             const k = chartKey(c.repositoryName, c.name)
                             return (
@@ -420,14 +430,14 @@ export function EnvironmentPage() {
                         </select>
                       </div>
                       <div className="space-y-1">
-                        <span className="text-xs text-muted-foreground">版本</span>
+                        <span className="text-xs text-muted-foreground">镜像版本</span>
                         <select
                           value={s.version}
                           onChange={(e) => updateStep(i, { version: e.target.value })}
                           className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
                         >
-                          <option value="">最新版本</option>
-                          {(versions[chartKey(s.project, s.chart)] || []).map((v) => (
+                          <option value="">最新（latest）</option>
+                          {imageTags(s.project, s.chart).map((v) => (
                             <option key={v} value={v}>
                               {v}
                             </option>
@@ -445,9 +455,9 @@ export function EnvironmentPage() {
                         />
                       </div>
                       <div className="space-y-1">
-                        <span className="text-xs text-muted-foreground">命名空间（留空用下发 ns）</span>
+                        <span className="text-xs text-muted-foreground">命名空间（默认按模块）</span>
                         <Input
-                          placeholder="留空用下发命名空间"
+                          placeholder={defaultNamespace(s.project) || '例如 pess'}
                           value={s.namespace}
                           onChange={(e) => updateStep(i, { namespace: e.target.value })}
                         />
