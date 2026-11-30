@@ -390,10 +390,13 @@ export function HelmChartDetailPage() {
   const { t } = useTranslation()
   const [installDialogOpen, setInstallDialogOpen] = useState(false)
   const version = searchParams.get('version') || undefined
+  const sourceParam = searchParams.get('source')
   const source =
-    searchParams.get('source') === artifactHubSource
+    sourceParam === artifactHubSource
       ? artifactHubSource
-      : undefined
+      : sourceParam === 'registry'
+        ? 'registry'
+        : undefined
   const isIframe = searchParams.get('iframe') === 'true'
   const tabParam = searchParams.get('tab')
   const activeTab =
