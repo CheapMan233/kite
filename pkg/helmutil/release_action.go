@@ -19,6 +19,7 @@ type InstallReleaseOptions struct {
 	CreateNamespace bool
 	DryRun          bool
 	Wait            bool
+	TakeOwnership   bool
 }
 
 type UninstallReleaseOptions struct {
@@ -79,6 +80,9 @@ func InstallRelease(ctx context.Context, cfg *action.Configuration, chartToInsta
 	install.Timeout = opts.Timeout
 	install.Description = opts.Description
 	install.CreateNamespace = opts.CreateNamespace
+	if opts.TakeOwnership {
+		install.TakeOwnership = true
+	}
 	if opts.DryRun {
 		install.DryRunStrategy = action.DryRunClient
 	}

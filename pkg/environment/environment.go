@@ -278,6 +278,11 @@ func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, proje
 	}
 	values := map[string]interface{}{"namespace": ns}
 	imageValues := map[string]interface{}{}
+	// administration chart 的镜像仓库是 admin-cluster（与 chart 名不同），且需要 middleware 命名空间（其内建 Role）
+	if imageRepo == "" && chartName == "administration" {
+		imageRepo = CentralRegistry + "/pess/admin-cluster"
+		_ = createNamespace(ctx, cs, "middleware")
+	}
 	if imageRepo != "" {
 		imageValues["repository"] = imageRepo
 	}
@@ -300,8 +305,9 @@ func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, proje
 	// release 已存在则升级，否则全新安装（重复下发同一环境不会因“name in use”失败）
 	if existing, _ := helmutil.GetRelease(cfg, release); existing != nil {
 		if _, err := helmutil.UpgradeRelease(ctx, cfg, release, loaded, values, helmutil.UpgradeReleaseOptions{
-			Namespace: ns,
-			Wait:      false,
+			Namespace:      ns,
+			Wait:           false,
+			ForceConflicts: true,
 		}); err != nil {
 			return fmt.Errorf("helm upgrade %s 失败: %w", release, err)
 		}
@@ -313,6 +319,7 @@ func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, proje
 		Namespace:       ns,
 		CreateNamespace: false,
 		Wait:            false,
+		TakeOwnership:   true,
 	}); err != nil {
 		return fmt.Errorf("helm install %s 失败: %w", release, err)
 	}
