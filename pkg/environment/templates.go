@@ -404,18 +404,36 @@ FLUSH PRIVILEGES;"`
 func exposeServices(ctx context.Context, cs *cluster.ClientSet, ns, env string, log io.Writer) {
 	cli := cs.K8sClient.ClientSet
 	_ = env
-	// web-client 与 web 若已存在则改为 NodePort，让 K8s 自动分配端口
-	for _, svc := range []string{"web-client", "web"} {
-		s, err := cli.CoreV1().Services(ns).Get(ctx, svc, metav1.GetOptions{})
-		if err != nil || s == nil {
-			continue
+	// web-client：chart 可能只建了 Deployment，补一个 http:80 / https:443 的 NodePort Service
+	if _, err := cli.CoreV1().Services(ns).Get(ctx, "web-client", metav1.GetOptions{}); err != nil {
+		sel := map[string]string{"app.kubernetes.io/name": "web-client", "app.kubernetes.io/instance": "web-client"}
+		if d, derr := cli.AppsV1().Deployments(ns).Get(ctx, "web-client", metav1.GetOptions{}); derr == nil && len(d.Spec.Selector.MatchLabels) > 0 {
+			sel = d.Spec.Selector.MatchLabels
 		}
-		if s.Spec.Type == corev1.ServiceTypeNodePort {
-			continue
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "web-client", Namespace: ns},
+			Spec: corev1.ServiceSpec{
+				Type:     corev1.ServiceTypeNodePort,
+				Selector: sel,
+				Ports: []corev1.ServicePort{
+					{Name: "http", Port: 80, TargetPort: intstr.FromInt(80)},
+					{Name: "https", Port: 443, TargetPort: intstr.FromInt(443)},
+				},
+			},
 		}
-		s.Spec.Type = corev1.ServiceTypeNodePort
-		if _, err := cli.CoreV1().Services(ns).Update(ctx, s, metav1.UpdateOptions{}); err != nil {
-			logf(log, "  %s 改 NodePort 失败: %v", svc, err)
+		if _, err := cli.CoreV1().Services(ns).Create(ctx, svc, metav1.CreateOptions{}); err != nil {
+			logf(log, "  创建 web-client Service 失败: %v", err)
+		} else {
+			logf(log, "  已创建 web-client NodePort Service (http:80/https:443)")
+		}
+	}
+	// web(TBOS) 若已存在则改 NodePort
+	if s, err := cli.CoreV1().Services(ns).Get(ctx, "web", metav1.GetOptions{}); err == nil && s != nil {
+		if s.Spec.Type != corev1.ServiceTypeNodePort {
+			s.Spec.Type = corev1.ServiceTypeNodePort
+			if _, err := cli.CoreV1().Services(ns).Update(ctx, s, metav1.UpdateOptions{}); err != nil {
+				logf(log, "  web 改 NodePort 失败: %v", err)
+			}
 		}
 	}
 	// mediamtx Service（chart 可能只建了 Deployment）：用 Deployment 自身的 selector

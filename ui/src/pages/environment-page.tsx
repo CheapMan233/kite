@@ -279,12 +279,20 @@ export function EnvironmentPage() {
     )
   }
 
+  // 批量设版本只列出「所有模块都有的公共 tag」，避免把某模块不存在的版本批量设上去
   const allImageTags = () => {
-    const set = new Set<string>()
-    deploySteps.forEach((s) => {
-      if (s.type === 'helm') imageTags(s.project, s.chart).forEach((t) => set.add(t))
-    })
-    return Array.from(set)
+    const helmSteps = deploySteps.filter((s) => s.type === 'helm')
+    if (helmSteps.length === 0) return []
+    let common: string[] | null = null
+    for (const s of helmSteps) {
+      const tags = imageTags(s.project, s.chart)
+      if (common === null) {
+        common = [...tags]
+      } else {
+        common = common.filter((t) => tags.includes(t))
+      }
+    }
+    return common || []
   }
 
   const chartOptions = useMemo(() => {
