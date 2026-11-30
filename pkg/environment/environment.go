@@ -128,7 +128,7 @@ func deployStack(ctx context.Context, cs *cluster.ClientSet, s Stack, log io.Wri
 
 	logf(log, "[服务] %s（%d 个 chart）", ns, len(s.Charts))
 	for _, c := range s.Charts {
-		if err := installChart(ctx, cs, ns, c.release, c.project, c.chart, c.imageRepo, log); err != nil {
+		if err := installChart(ctx, cs, ns, c.release, c.project, c.chart, "", c.imageRepo, log); err != nil {
 			logf(log, "  警告: %s 安装失败（继续）: %v", c.release, err)
 		}
 	}
@@ -260,8 +260,11 @@ func gvrFor(obj *unstructured.Unstructured) schema.GroupVersionResource {
 }
 
 // installChart 从中心仓 OCI 拉取 chart 并 helm 安装（模板内 registry/namespace 重写）。
-func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, project, chartName, imageRepo string, log io.Writer) error {
+func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, project, chartName, chartVersion, imageRepo string, log io.Writer) error {
 	ref := "oci://" + CentralRegistry + "/" + project + "/" + chartName
+	if chartVersion != "" {
+		ref += ":" + chartVersion
+	}
 	loaded, err := helmutil.LoadArchive(ref, nil)
 	if err != nil {
 		return fmt.Errorf("拉取 %s 失败: %w", ref, err)

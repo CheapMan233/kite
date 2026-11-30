@@ -224,7 +224,7 @@ func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []
 			if err := createNamespace(ctx, cs, targetNS); err != nil {
 				logf(log, "  警告: 建命名空间失败: %v", err)
 			}
-			if err := installChart(ctx, cs, targetNS, step.Name, step.Project, step.Chart, "", log); err != nil {
+			if err := installChart(ctx, cs, targetNS, step.Name, step.Project, step.Chart, step.Version, "", log); err != nil {
 				logf(log, "  警告: helm 部署失败（继续）: %v", err)
 			}
 		case "sql":

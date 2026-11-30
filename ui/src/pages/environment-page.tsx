@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { Layers, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import { Copy, Layers, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 
 import { apiClient } from '@/lib/api-client'
@@ -34,6 +34,12 @@ interface Template {
   steps: TemplateStep[]
 }
 
+interface RegistryChart {
+  repositoryName: string
+  name: string
+  version: string
+}
+
 interface EnvironmentInfo {
   name: string
   namespace: string
@@ -63,8 +69,10 @@ export function EnvironmentPage() {
 
   const [templates, setTemplates] = useState<Template[]>([])
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([])
+  const [charts, setCharts] = useState<RegistryChart[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [versions, setVersions] = useState<Record<string, string[]>>({})
 
   const [editorOpen, setEditorOpen] = useState(false)
   const [editing, setEditing] = useState<Template | null>(null)
@@ -79,16 +87,22 @@ export function EnvironmentPage() {
   const [deploying, setDeploying] = useState(false)
   const [templateToDelete, setTemplateToDelete] = useState<Template | null>(null)
 
+  const chartKey = (project: string, chart: string) => `${project}/${chart}`
+
   const load = async () => {
     setLoading(true)
     setError('')
     try {
-      const [tpls, evs] = await Promise.all([
+      const [tpls, evs, chs] = await Promise.all([
         apiClient.get<Template[]>('/env-templates'),
         apiClient.get<EnvironmentInfo[]>('/environments').catch(() => []),
+        apiClient
+          .get<{ items: RegistryChart[] }>('/charts/registry')
+          .catch(() => ({ items: [] })),
       ])
       setTemplates(tpls || [])
       setEnvs(evs || [])
+      setCharts(chs.items || [])
     } catch (e) {
       setError((e as Error)?.message || '加载失败')
     } finally {
@@ -99,6 +113,20 @@ export function EnvironmentPage() {
   useEffect(() => {
     void load()
   }, [])
+
+  const loadVersions = async (project: string, chart: string) => {
+    const key = chartKey(project, chart)
+    if (versions[key]) return
+    try {
+      const d = await apiClient.get<{
+        versions?: { version: string }[]
+      }>(`/charts/registry/${encodeURIComponent(project)}/${encodeURIComponent(chart)}`)
+      const list = (d.versions || []).map((v) => v.version)
+      setVersions((prev) => ({ ...prev, [key]: list }))
+    } catch {
+      setVersions((prev) => ({ ...prev, [key]: [] }))
+    }
+  }
 
   const openCreate = () => {
     setEditing(null)
@@ -114,6 +142,20 @@ export function EnvironmentPage() {
     setDescription(t.description)
     setSteps(t.steps.length ? t.steps : [newStep('helm')])
     setEditorOpen(true)
+  }
+
+  const duplicateTemplate = async (t: Template) => {
+    try {
+      await apiClient.post('/env-templates', {
+        name: `${t.name} - 副本`,
+        description: t.description,
+        steps: t.steps,
+      })
+      toast.success('模板已复制')
+      void load()
+    } catch (e) {
+      toast.error((e as Error)?.message || '复制失败')
+    }
   }
 
   const save = async () => {
@@ -202,6 +244,16 @@ export function EnvironmentPage() {
     setSteps((prev) => prev.map((s, idx) => (idx === i ? { ...s, ...patch } : s)))
   }
 
+  const chartOptions = useMemo(() => {
+    const seen = new Set<string>()
+    return charts.filter((c) => {
+      const k = chartKey(c.repositoryName, c.name)
+      if (seen.has(k)) return false
+      seen.add(k)
+      return true
+    })
+  }, [charts])
+
   return (
     <div className="space-y-6 p-6">
       <div className="flex items-center justify-between">
@@ -250,12 +302,12 @@ export function EnvironmentPage() {
               <ol className="mt-2 space-y-0.5 text-xs text-muted-foreground">
                 {t.steps.slice(0, 4).map((s, i) => (
                   <li key={i} className="truncate">
-                    {i + 1}. [{s.type}] {s.name || s.chart || s.script.slice(0, 20)}
+                    {i + 1}. [{s.type}] {s.chart ? `${s.project}/${s.chart}` : s.name || s.script.slice(0, 18)}
                   </li>
                 ))}
                 {t.steps.length > 4 ? <li>… 共 {t.steps.length} 步</li> : null}
               </ol>
-              <div className="mt-4 flex items-center gap-2">
+              <div className="mt-4 flex flex-wrap items-center gap-2">
                 <Button size="sm" onClick={() => openDeploy(t)}>
                   <Plus className="mr-1 size-3.5" />
                   下发
@@ -263,6 +315,10 @@ export function EnvironmentPage() {
                 <Button size="sm" variant="outline" onClick={() => openEdit(t)}>
                   <Pencil className="mr-1 size-3.5" />
                   编辑
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => void duplicateTemplate(t)}>
+                  <Copy className="mr-1 size-3.5" />
+                  复制
                 </Button>
                 <Button size="sm" variant="ghost" onClick={() => setTemplateToDelete(t)}>
                   <Trash2 className="mr-1 size-3.5" />
@@ -293,13 +349,12 @@ export function EnvironmentPage() {
         )}
       </div>
 
-      {/* 模板编辑器 */}
       <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
         <DialogContent className="max-h-[80vh] max-w-3xl overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{editing ? '编辑模板' : '新建模板'}</DialogTitle>
             <DialogDescription>
-              配置模板的步骤。helm 步骤选择项目/图表；script/sql 填写脚本内容。
+              helm 步骤从中心仓选图表与版本；script/sql 步骤填脚本内容。
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2">
@@ -338,44 +393,97 @@ export function EnvironmentPage() {
                     <Trash2 className="size-3.5" />
                   </Button>
                 </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <Input
-                    placeholder="步骤名称"
-                    value={s.name}
-                    onChange={(e) => updateStep(i, { name: e.target.value })}
-                  />
-                  {s.type === 'helm' ? (
-                    <Input
-                      placeholder="项目 (如 pess)"
-                      value={s.project}
-                      onChange={(e) => updateStep(i, { project: e.target.value })}
+
+                {s.type === 'helm' ? (
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <span className="text-xs text-muted-foreground">图表（项目/名称）</span>
+                        <select
+                          value={s.chart ? chartKey(s.project, s.chart) : ''}
+                          onChange={(e) => {
+                            const [p, c] = e.target.value.split('/')
+                            updateStep(i, { project: p || '', chart: c || '', version: '' })
+                            if (p && c) void loadVersions(p, c)
+                          }}
+                          className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                        >
+                          <option value="">选择图表</option>
+                          {chartOptions.map((c) => {
+                            const k = chartKey(c.repositoryName, c.name)
+                            return (
+                              <option key={k} value={k}>
+                                {k}
+                              </option>
+                            )
+                          })}
+                        </select>
+                      </div>
+                      <div className="space-y-1">
+                        <span className="text-xs text-muted-foreground">版本</span>
+                        <select
+                          value={s.version}
+                          onChange={(e) => updateStep(i, { version: e.target.value })}
+                          className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                        >
+                          <option value="">最新版本</option>
+                          {(versions[chartKey(s.project, s.chart)] || []).map((v) => (
+                            <option key={v} value={v}>
+                              {v}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <span className="text-xs text-muted-foreground">步骤名称（可留空）</span>
+                        <Input
+                          placeholder="如 auth"
+                          value={s.name}
+                          onChange={(e) => updateStep(i, { name: e.target.value })}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <span className="text-xs text-muted-foreground">命名空间（留空用下发 ns）</span>
+                        <Input
+                          placeholder="留空用下发命名空间"
+                          value={s.namespace}
+                          onChange={(e) => updateStep(i, { namespace: e.target.value })}
+                        />
+                      </div>
+                    </div>
+                    <details className="text-xs">
+                      <summary className="cursor-pointer text-muted-foreground">
+                        手动输入项目/图表
+                      </summary>
+                      <div className="mt-2 grid grid-cols-2 gap-2">
+                        <Input
+                          placeholder="项目，如 pess"
+                          value={s.project}
+                          onChange={(e) => updateStep(i, { project: e.target.value })}
+                        />
+                        <Input
+                          placeholder="图表，如 auth"
+                          value={s.chart}
+                          onChange={(e) => updateStep(i, { chart: e.target.value })}
+                        />
+                      </div>
+                    </details>
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    <span className="text-xs text-muted-foreground">
+                      {s.type === 'sql' ? 'SQL 语句' : 'Shell 脚本'}
+                    </span>
+                    <textarea
+                      className="h-24 w-full rounded-md border border-input bg-background p-2 font-mono text-xs"
+                      placeholder={s.type === 'sql' ? 'SQL 语句' : 'Shell 脚本'}
+                      value={s.script}
+                      onChange={(e) => updateStep(i, { script: e.target.value })}
                     />
-                  ) : (
-                    <div />
-                  )}
-                  {s.type === 'helm' ? (
-                    <Input
-                      placeholder="图表名 (如 auth)"
-                      value={s.chart}
-                      onChange={(e) => updateStep(i, { chart: e.target.value })}
-                    />
-                  ) : null}
-                  {s.type === 'helm' ? (
-                    <Input
-                      placeholder="命名空间(留空用下发ns)"
-                      value={s.namespace}
-                      onChange={(e) => updateStep(i, { namespace: e.target.value })}
-                    />
-                  ) : null}
-                </div>
-                {s.type !== 'helm' ? (
-                  <textarea
-                    className="h-24 w-full rounded-md border border-input bg-background p-2 font-mono text-xs"
-                    placeholder={s.type === 'sql' ? 'SQL 语句' : 'Shell 脚本'}
-                    value={s.script}
-                    onChange={(e) => updateStep(i, { script: e.target.value })}
-                  />
-                ) : null}
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -391,7 +499,6 @@ export function EnvironmentPage() {
         </DialogContent>
       </Dialog>
 
-      {/* 下发对话框 */}
       <Dialog open={!!deployTemplate} onOpenChange={(o) => !o && setDeployTemplate(null)}>
         <DialogContent>
           <DialogHeader>
@@ -432,7 +539,6 @@ export function EnvironmentPage() {
         </DialogContent>
       </Dialog>
 
-      {/* 删除确认 */}
       <Dialog open={!!templateToDelete} onOpenChange={(o) => !o && setTemplateToDelete(null)}>
         <DialogContent>
           <DialogHeader>
