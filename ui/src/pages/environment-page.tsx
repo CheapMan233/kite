@@ -678,20 +678,7 @@ export function EnvironmentPage() {
           </div>
 
           <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <Label>步骤</Label>
-              <div className="flex gap-1">
-                <Button size="sm" variant="outline" onClick={() => setSteps([...steps, newStep('helm')])}>
-                  + Helm
-                </Button>
-                <Button size="sm" variant="outline" onClick={() => setSteps([...steps, newStep('script')])}>
-                  + 脚本
-                </Button>
-                <Button size="sm" variant="outline" onClick={() => setSteps([...steps, newStep('sql')])}>
-                  + SQL
-                </Button>
-              </div>
-            </div>
+            <Label>步骤（共 {steps.length} 步）</Label>
             {steps.map((s, i) => (
               <div key={i} className="space-y-2 rounded-md border p-3">
                 <div className="flex items-center justify-between">
@@ -784,6 +771,17 @@ export function EnvironmentPage() {
                 )}
               </div>
             ))}
+            <div className="flex gap-1 pt-1">
+              <Button size="sm" variant="outline" onClick={() => setSteps([...steps, newStep('helm')])}>
+                + Helm
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => setSteps([...steps, newStep('script')])}>
+                + 脚本
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => setSteps([...steps, newStep('sql')])}>
+                + SQL
+              </Button>
+            </div>
           </div>
 
           <DialogFooter>
