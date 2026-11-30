@@ -1,8 +1,9 @@
-import { Box, Layers, Server } from 'lucide-react'
+import { Box, Layers, Package, Server } from 'lucide-react'
 import { NavLink } from 'react-router-dom'
 
 const tabs = [
   { to: '/registry', label: '镜像仓', icon: Box },
+  { to: '/charts', label: 'Helm 模板', icon: Package },
   { to: '/environments', label: '环境模板', icon: Layers },
   { to: '/clusters', label: '集群管理', icon: Server },
 ]

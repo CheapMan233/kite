@@ -37,7 +37,7 @@ func ListEnvironmentsHandler(c *gin.Context) {
 func ProvisionEnvironmentHandler(c *gin.Context) {
 	cs := c.MustGet("cluster").(*cluster.ClientSet)
 	var req struct {
-		Name string `json:"name" binding:"required"`
+		Name string `json:"name"`
 		Mode string `json:"mode"` // isolated(默认) | original
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -45,9 +45,12 @@ func ProvisionEnvironmentHandler(c *gin.Context) {
 		return
 	}
 	name := strings.TrimSpace(req.Name)
-	if name == "" || !isSafeEnvName(name) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "环境名只能包含小写字母、数字和连字符"})
-		return
+	// 原版形态固定 ns（pess/tbos），不需要环境名；隔离形态必须给合法环境名
+	if req.Mode != "original" {
+		if name == "" || !isSafeEnvName(name) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "环境名只能包含小写字母、数字和连字符"})
+			return
+		}
 	}
 	provision := ProvisionIsolated
 	if req.Mode == "original" {

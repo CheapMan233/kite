@@ -163,11 +163,11 @@ func ProvisionIsolated(ctx context.Context, cs *cluster.ClientSet, env string, l
 	}, log)
 }
 
-// ProvisionOriginal 形态②：原版独立（PESS、TBOS 各一个 ns，各自独立一套中间件）。
-func ProvisionOriginal(ctx context.Context, cs *cluster.ClientSet, env string, log io.Writer) error {
+// ProvisionOriginal 形态②：原版独立（PESS、TBOS 各一个固定 ns：pess / tbos，各自独立一套中间件）。
+func ProvisionOriginal(ctx context.Context, cs *cluster.ClientSet, _ string, log io.Writer) error {
 	if err := deployStack(ctx, cs, Stack{
 		Name:       "pess",
-		Namespace:  "pess-" + env,
+		Namespace:  "pess",
 		Charts:     pessCharts,
 		Middleware: true,
 	}, log); err != nil {
@@ -175,7 +175,7 @@ func ProvisionOriginal(ctx context.Context, cs *cluster.ClientSet, env string, l
 	}
 	return deployStack(ctx, cs, Stack{
 		Name:       "tbos",
-		Namespace:  "tbos-" + env,
+		Namespace:  "tbos",
 		Charts:     tbosCharts,
 		SQLInit:    tbosDDL,
 		Middleware: true,
