@@ -457,7 +457,7 @@
     "helmReleases": "Helm Release",
     "helmCharts": "App Catalog",
     "registry": "Registry",
-    "environments": "Isolated Environments"
+    "environments": "Environment Templates"
   },
   "overview": {
     "title": "Overview",

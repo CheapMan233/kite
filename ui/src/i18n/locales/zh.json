@@ -462,7 +462,7 @@
     "helmReleases": "Helm Release",
     "helmCharts": "App Catalog",
     "registry": "镜像仓库",
-    "environments": "隔离环境"
+    "environments": "环境模板"
   },
   "overview": {
     "title": "概览",

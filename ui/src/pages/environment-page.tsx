@@ -31,12 +31,13 @@ type ProvisionStatus = {
 }
 
 export function EnvironmentPage() {
-  usePageTitle('隔离环境')
+  usePageTitle('环境模板')
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [provisionOpen, setProvisionOpen] = useState(false)
   const [name, setName] = useState('')
+  const [mode, setMode] = useState<'isolated' | 'original'>('isolated')
   const [submitting, setSubmitting] = useState(false)
   const [envToDelete, setEnvToDelete] = useState<EnvironmentInfo | null>(null)
   const [deleting, setDeleting] = useState(false)
@@ -72,7 +73,7 @@ export function EnvironmentPage() {
     }
     setSubmitting(true)
     try {
-      const r = await apiClient.post<{ taskId: string; status: string }>('/environments', { name: n })
+      const r = await apiClient.post<{ taskId: string; status: string }>('/environments', { name: n, mode })
       setProvisionOpen(false)
       setName('')
       toast.success(`已提交下发环境「${n}」的任务`)
@@ -165,8 +166,8 @@ export function EnvironmentPage() {
     <div className="space-y-4 p-6">
       <div className="flex items-center justify-between">
         <div>
-          <h2 className="text-lg font-semibold">隔离环境</h2>
-          <p className="text-sm text-muted-foreground">一键下发 pess-&lt;名称&gt; 隔离环境，统一走中心仓（Harbor）</p>
+          <h2 className="text-lg font-semibold">环境模板</h2>
+          <p className="text-sm text-muted-foreground">按固定模板下发隔离环境或原版独立服务，统一走中心仓（Harbor）</p>
         </div>
         <div className="flex gap-2">
           <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
@@ -189,9 +190,9 @@ export function EnvironmentPage() {
       <Dialog open={provisionOpen} onOpenChange={setProvisionOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>下发隔离环境</DialogTitle>
+            <DialogTitle>下发环境模板</DialogTitle>
             <DialogDescription>
-              将创建 namespace <code className="font-mono">pess-&lt;名称&gt;</code>，并部署 PESS + TBOS + 中间件。
+              选择模板形态，按固定模板下发到目标集群。
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2">
@@ -203,6 +204,17 @@ export function EnvironmentPage() {
               placeholder="例如 demo1"
               autoFocus
             />
+          </div>
+          <div className="space-y-2">
+            <Label>模板形态</Label>
+            <select
+              value={mode}
+              onChange={(e) => setMode(e.target.value as 'isolated' | 'original')}
+              className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+            >
+              <option value="isolated">隔离环境（pess-&lt;名称&gt; 一个 ns：PESS + TBOS + 中间件）</option>
+              <option value="original">原版独立（PESS、TBOS 各一个 ns，各自独立中间件）</option>
+            </select>
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setProvisionOpen(false)} disabled={submitting}>
