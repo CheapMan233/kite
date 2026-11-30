@@ -71,19 +71,7 @@ defaultMenus['sidebar.groups.application'].push({
   icon: getResourceIconComponent('IconPackage'),
 })
 
-defaultMenus['sidebar.groups.application'].push({
-  titleKey: 'nav.registry',
-  url: '/registry',
-  icon: getResourceIconComponent('IconPackage'),
-})
-
-defaultMenus['sidebar.groups.application'].push({
-  titleKey: 'nav.environments',
-  url: '/environments',
-  icon: getResourceIconComponent('IconBox'),
-})
-
-export const SIDEBAR_CONFIG_VERSION = 5
+export const SIDEBAR_CONFIG_VERSION = 6
 
 function getIconName(iconComponent: ComponentType<{ className?: string }>) {
   const entry = Object.entries(sidebarIconMap).find(

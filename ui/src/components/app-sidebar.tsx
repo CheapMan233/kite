@@ -28,6 +28,7 @@ import {
 } from '@/components/ui/sidebar'
 
 import { Collapsible, CollapsibleTrigger } from './ui/collapsible'
+import { ClusterSelector } from './cluster-selector'
 import { VersionInfo } from './version-info'
 
 export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
@@ -276,6 +277,11 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
                 </div>
               </Link>
             </SidebarMenuButton>
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <div className="px-1 py-1.5">
+              <ClusterSelector />
+            </div>
           </SidebarMenuItem>
         </SidebarMenu>
       </SidebarHeader>

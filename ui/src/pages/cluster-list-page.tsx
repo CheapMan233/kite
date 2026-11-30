@@ -1,6 +1,5 @@
 import { useState } from 'react'
 
-import { ClusterSelector } from '@/components/cluster-selector'
 import { ClusterManagement } from '@/components/settings/cluster-management'
 import { usePageTitle } from '@/hooks/use-page-title'
 import { Overview } from '@/pages/overview'
@@ -14,10 +13,7 @@ export function ClusterListPage() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-3">
-          <ClusterSelector />
-          <span className="text-sm text-muted-foreground">当前集群资源概览与管理</span>
-        </div>
+        <span className="text-sm text-muted-foreground">当前集群资源概览与管理</span>
         <div className="flex gap-1 rounded-md border bg-muted/40 p-0.5">
           {(
             [
