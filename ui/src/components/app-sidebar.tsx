@@ -5,7 +5,7 @@ import { useSidebarConfig } from '@/contexts/sidebar-config-context'
 import { CollapsibleContent } from '@radix-ui/react-collapsible'
 import { IconLayoutDashboard } from '@tabler/icons-react'
 import { CustomResourceDefinition } from 'kubernetes-types/apiextensions/v1'
-import { ChevronDown, ChevronRight } from 'lucide-react'
+import { ChevronDown, ChevronRight, ClipboardList, Layers, Server } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { Link, useLocation } from 'react-router-dom'
 
@@ -121,6 +121,20 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   }, [config, isCRDItemAvailable])
 
   const isActive = (url: string) => {
+    const [path, query] = url.split('?')
+    if (query) {
+      if (location.pathname !== path) {
+        return false
+      }
+      const want = new URLSearchParams(query)
+      const have = new URLSearchParams(location.search)
+      for (const [k, v] of want) {
+        if (have.get(k) !== v) {
+          return false
+        }
+      }
+      return true
+    }
     if (url === '/') {
       return location.pathname === '/'
     }
@@ -129,6 +143,11 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
     }
     return location.pathname.startsWith(url)
   }
+
+  // 环境交付页只显示集群选择器 + 环境交付三项，隐藏与业务无关的 K8s 资源菜单
+  const isEnvDelivery =
+    location.pathname === '/environments' ||
+    location.pathname.startsWith('/environments/')
 
   // Handle menu item click on mobile - close sidebar
   const handleMenuItemClick = () => {
@@ -251,6 +270,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
       </SidebarHeader>
 
       <SidebarContent>
+        {!isEnvDelivery && (
         <SidebarGroup>
           <SidebarMenu>
             <SidebarMenuItem>
@@ -268,8 +288,33 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
             </SidebarMenuItem>
           </SidebarMenu>
         </SidebarGroup>
+        )}
 
-        {pinnedItems.length > 0 && (
+        <SidebarGroup>
+          <SidebarGroupLabel className="text-xs font-bold uppercase tracking-wide text-muted-foreground">
+            环境交付
+          </SidebarGroupLabel>
+          <SidebarGroupContent>
+            <SidebarMenu>
+              {[
+                { url: '/environments?section=templates', label: '环境模板', Icon: Layers },
+                { url: '/environments?section=envs', label: '已下发环境', Icon: Server },
+                { url: '/environments?section=tasks', label: '工单', Icon: ClipboardList },
+              ].map(({ url, label, Icon }) => (
+                <SidebarMenuItem key={url}>
+                  <SidebarMenuButton tooltip={label} asChild isActive={isActive(url)}>
+                    <Link to={url} onClick={handleMenuItemClick}>
+                      <Icon className="text-sidebar-primary" />
+                      <span>{label}</span>
+                    </Link>
+                  </SidebarMenuButton>
+                </SidebarMenuItem>
+              ))}
+            </SidebarMenu>
+          </SidebarGroupContent>
+        </SidebarGroup>
+
+        {!isEnvDelivery && pinnedItems.length > 0 && (
           <SidebarGroup>
             <SidebarGroupLabel className="text-xs font-bold uppercase tracking-wide text-muted-foreground">
               {t('sidebar.pinned', 'Pinned')}
@@ -280,7 +325,8 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
           </SidebarGroup>
         )}
 
-        {visibleGroups.map((group) => (
+        {!isEnvDelivery &&
+          visibleGroups.map((group) => (
           <Collapsible
             key={group.id}
             defaultOpen={!group.collapsed}

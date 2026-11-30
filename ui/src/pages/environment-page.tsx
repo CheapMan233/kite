@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Copy, Layers, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import { useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 
 import { apiClient } from '@/lib/api-client'
@@ -86,7 +87,7 @@ const newStep = (type: TemplateStep['type']): TemplateStep => ({
 })
 
 export function EnvironmentPage() {
-  usePageTitle('环境模板')
+  usePageTitle('环境管理')
   const { clusters, currentCluster } = useCluster()
 
   const [templates, setTemplates] = useState<Template[]>([])
@@ -115,6 +116,10 @@ export function EnvironmentPage() {
   const [envPods, setEnvPods] = useState<{ env: EnvironmentInfo; pods: EnvironmentPod[] } | null>(null)
   const [envToDelete, setEnvToDelete] = useState<EnvironmentInfo | null>(null)
   const [deletingEnv, setDeletingEnv] = useState(false)
+  const [searchParams] = useSearchParams()
+  const sectionParam = searchParams.get('section')
+  const envSection: 'templates' | 'envs' | 'tasks' =
+    sectionParam === 'envs' || sectionParam === 'tasks' ? sectionParam : 'templates'
 
   const chartKey = (project: string, chart: string) => `${project}/${chart}`
 
@@ -361,9 +366,19 @@ export function EnvironmentPage() {
     <div className="space-y-6 p-6">
       <div className="flex items-center justify-between">
         <div>
-          <h2 className="text-lg font-semibold">环境模板</h2>
+          <h2 className="text-lg font-semibold">
+            {envSection === 'templates'
+              ? '环境模板'
+              : envSection === 'envs'
+                ? '已下发环境'
+                : '工单'}
+          </h2>
           <p className="text-sm text-muted-foreground">
-            模板 = 有序步骤（Helm 部署 / 脚本 / SQL），可编辑、可创建、一键下发到任意集群。
+            {envSection === 'templates'
+              ? '模板 = 有序步骤（Helm 部署 / 脚本 / SQL），可编辑、可复制、一键下发。'
+              : envSection === 'envs'
+                ? '已下发的环境：查看各集群就绪状态、Pod 明细，可删除环境。'
+                : '下发工单：每次下发的执行状态与完整日志。'}
           </p>
         </div>
         <div className="flex gap-2">
@@ -371,14 +386,18 @@ export function EnvironmentPage() {
             <RefreshCw className="mr-1 size-3.5" />
             刷新
           </Button>
-          <Button size="sm" onClick={openCreate}>
-            <Plus className="mr-1 size-3.5" />
-            新建模板
-          </Button>
+          {envSection === 'templates' && (
+            <Button size="sm" onClick={openCreate}>
+              <Plus className="mr-1 size-3.5" />
+              新建模板
+            </Button>
+          )}
         </div>
       </div>
 
-      {error ? (
+      {envSection === 'templates' && (
+        <>
+          {error ? (
         <p className="text-sm text-destructive">{error}</p>
       ) : loading ? (
         <p className="py-8 text-center text-sm text-muted-foreground">加载模板…</p>
@@ -432,7 +451,10 @@ export function EnvironmentPage() {
           ))}
         </div>
       )}
+        </>
+      )}
 
+      {envSection === 'envs' && (
       <div className="space-y-3">
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-semibold">已下发环境</h3>
@@ -491,6 +513,7 @@ export function EnvironmentPage() {
           </div>
         )}
       </div>
+      )}
 
       <Dialog open={!!envPods} onOpenChange={(o) => !o && setEnvPods(null)}>
         <DialogContent className="max-w-3xl">
@@ -571,6 +594,7 @@ export function EnvironmentPage() {
         </DialogContent>
       </Dialog>
 
+      {envSection === 'tasks' && (
       <div className="space-y-3">
         <h3 className="text-sm font-semibold">下发工单</h3>
         {tasks.length === 0 ? (
@@ -622,6 +646,7 @@ export function EnvironmentPage() {
           </div>
         )}
       </div>
+      )}
 
       <Dialog open={!!logTask} onOpenChange={(o) => !o && setLogTask(null)}>
         <DialogContent className="max-w-3xl">
