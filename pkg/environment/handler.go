@@ -9,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/zxh326/kite/pkg/cluster"
+	"github.com/zxh326/kite/pkg/model"
 )
 
 // provisionTask 环境下发任务的进度与日志。
@@ -112,6 +113,57 @@ func DeleteEnvironmentHandler(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "deleted"})
+}
+
+// CloneEnvironmentHandler POST /api/v1/environments/clone
+// 把源环境（默认 pess-demo1）的资源整体克隆成一个新环境，作为下发工单记录。
+func CloneEnvironmentHandler(c *gin.Context) {
+	cs := c.MustGet("cluster").(*cluster.ClientSet)
+	var req struct {
+		Source string `json:"source"`
+		Target string `json:"target"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	src := strings.TrimSpace(req.Source)
+	if src == "" {
+		src = "pess-demo1"
+	}
+	if !strings.HasPrefix(src, "pess-") {
+		src = "pess-" + src
+	}
+	target := strings.TrimSpace(req.Target)
+	if target == "" || !isSafeEnvName(target) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "目标环境名只能包含小写字母、数字和连字符"})
+		return
+	}
+	dst := "pess-" + target
+	task := model.DeployTask{
+		TemplateName: "克隆 " + src,
+		Cluster:      cs.Name,
+		Namespace:    dst,
+		Status:       "running",
+	}
+	if err := model.DB.Create(&task).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	go func() {
+		w := &taskLogWriter{taskID: task.ID}
+		err := CloneEnvironment(context.Background(), cs, src, dst, w)
+		status := "success"
+		if err != nil {
+			status = "failed"
+			_, _ = w.Write([]byte("\n失败: " + err.Error()))
+		}
+		model.DB.Model(&model.DeployTask{}).Where("id = ?", task.ID).Updates(map[string]interface{}{
+			"status": status,
+			"log":    w.buf.String(),
+		})
+	}()
+	c.JSON(http.StatusAccepted, gin.H{"taskId": task.ID, "status": "running"})
 }
 
 func isSafeEnvName(s string) bool {

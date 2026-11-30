@@ -116,6 +116,10 @@ export function EnvironmentPage() {
   const [envPods, setEnvPods] = useState<{ env: EnvironmentInfo; pods: EnvironmentPod[] } | null>(null)
   const [envToDelete, setEnvToDelete] = useState<EnvironmentInfo | null>(null)
   const [deletingEnv, setDeletingEnv] = useState(false)
+  const [cloneOpen, setCloneOpen] = useState(false)
+  const [cloneSource, setCloneSource] = useState('demo1')
+  const [cloneTarget, setCloneTarget] = useState('')
+  const [cloning, setCloning] = useState(false)
   const [searchParams] = useSearchParams()
   const sectionParam = searchParams.get('section')
   const envSection: 'templates' | 'envs' | 'tasks' =
@@ -319,6 +323,57 @@ export function EnvironmentPage() {
     }
   }
 
+  const doClone = async () => {
+    if (!cloneTarget.trim()) {
+      toast.error('请输入新环境名')
+      return
+    }
+    if (!currentCluster) {
+      toast.error('未选择集群')
+      return
+    }
+    setCloning(true)
+    try {
+      const r = await apiClient.post<{ taskId: number }>(
+        `/_clusters/${encodeURIComponent(currentCluster)}/environments/clone`,
+        { source: cloneSource, target: cloneTarget.trim() }
+      )
+      setCloneOpen(false)
+      toast.success('克隆工单已提交')
+      const taskId = r.taskId
+      try {
+        const first = await apiClient.get<DeployTask>(`/deploy-tasks/${taskId}`)
+        setLogTask(first)
+        setTasks((prev) => (prev.some((t) => t.id === first.id) ? prev : [first, ...prev]))
+      } catch {
+        /* ignore */
+      }
+      const timer = window.setInterval(async () => {
+        try {
+          const st = await apiClient.get<DeployTask>(`/deploy-tasks/${taskId}`)
+          setTasks((prev) =>
+            prev.some((t) => t.id === st.id)
+              ? prev.map((t) => (t.id === st.id ? st : t))
+              : [st, ...prev]
+          )
+          setLogTask((cur) => (cur && cur.id === st.id ? { ...cur, ...st } : cur))
+          if (st.status === 'success' || st.status === 'failed') {
+            window.clearInterval(timer)
+            if (st.status === 'success') toast.success('克隆完成')
+            else toast.error('克隆失败，请查看日志')
+            void load()
+          }
+        } catch {
+          /* 继续轮询 */
+        }
+      }, 3000)
+    } catch (err) {
+      toast.error((err as Error)?.message || '克隆失败')
+    } finally {
+      setCloning(false)
+    }
+  }
+
   const updateStep = (i: number, patch: Partial<TemplateStep>) => {
     setSteps((prev) => prev.map((s, idx) => (idx === i ? { ...s, ...patch } : s)))
   }
@@ -418,6 +473,18 @@ export function EnvironmentPage() {
             <Button size="sm" onClick={openCreate}>
               <Plus className="mr-1 size-3.5" />
               新建模板
+            </Button>
+          )}
+          {envSection === 'envs' && (
+            <Button
+              size="sm"
+              onClick={() => {
+                setCloneTarget('')
+                setCloneOpen(true)
+              }}
+            >
+              <Copy className="mr-1 size-3.5" />
+              克隆环境
             </Button>
           )}
         </div>
@@ -668,6 +735,48 @@ export function EnvironmentPage() {
         )}
       </div>
       )}
+
+      <Dialog open={cloneOpen} onOpenChange={setCloneOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>克隆环境</DialogTitle>
+            <DialogDescription>
+              把源环境的完整资源（中间件、副本数、配置）克隆成一个新环境，适合从 demo1 复刻验收环境。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2">
+            <Label>源环境</Label>
+            <select
+              className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+              value={cloneSource}
+              onChange={(e) => setCloneSource(e.target.value)}
+            >
+              {!envs.some((e) => e.name === cloneSource) && (
+                <option value={cloneSource}>{cloneSource}</option>
+              )}
+              {envs.map((e) => (
+                <option key={e.name} value={e.name}>
+                  {e.name}（{e.ready}/{e.total}）
+                </option>
+              ))}
+            </select>
+            <Label>新环境名</Label>
+            <Input
+              value={cloneTarget}
+              onChange={(e) => setCloneTarget(e.target.value)}
+              placeholder="例如 test1（会创建 pess-test1）"
+            />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setCloneOpen(false)} disabled={cloning}>
+              取消
+            </Button>
+            <Button onClick={() => void doClone()} disabled={cloning}>
+              {cloning ? '提交中…' : '开始克隆'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={!!logTask} onOpenChange={(o) => !o && setLogTask(null)}>
         <DialogContent className="sm:max-w-4xl">
