@@ -148,7 +148,10 @@ func (r *Registry) ListRepositories(ctx context.Context) ([]RepoInfo, error) {
 	}
 	r.mu.Unlock()
 
-	repos, err := r.fetchRepositories(ctx)
+	// 用独立上下文拉取：前端请求中断/刷新不应该把正在进行的拉取取消掉（否则会缓存到半截数据）
+	fetchCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	repos, err := r.fetchRepositories(fetchCtx)
 	if err != nil || len(repos) == 0 {
 		// Harbor 抖动时用数据库里最近一次成功的数据兜底
 		if cached, cerr := r.loadSnapshot(); cerr == nil && len(cached) > 0 {
@@ -337,6 +340,11 @@ func (r *Registry) fetchRepositories(ctx context.Context) ([]RepoInfo, error) {
 		}(ref)
 	}
 	wg.Wait()
+
+	// 整体上下文已取消/超时时结果必然是残缺的，不写缓存
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("镜像仓数据拉取被中断: %w", err)
+	}
 
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].FullName != out[j].FullName {
