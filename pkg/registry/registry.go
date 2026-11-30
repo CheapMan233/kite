@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"sort"
@@ -327,7 +328,11 @@ func (r *Registry) buildRepoInfos(ctx context.Context, project string, repo harb
 		Type:      "unknown",
 	}
 	var arts []harborArtifact
-	if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(project)+"/repositories/"+url.PathEscape(base.Name)+"/artifacts?page_size=100", &arts); err != nil || len(arts) == 0 {
+	if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(project)+"/repositories/"+url.PathEscape(base.Name)+"/artifacts?page_size=100", &arts); err != nil {
+		log.Printf("registry: 拉取 %s/%s 制品失败: %v", project, base.Name, err)
+		return []RepoInfo{base}
+	}
+	if len(arts) == 0 {
 		return []RepoInfo{base}
 	}
 
@@ -399,7 +404,26 @@ func (r *Registry) latestVersion(ctx context.Context, project, name string) (str
 	return chartTags[len(chartTags)-1], nil
 }
 
+// get 带重试，抵御 Harbor 侧偶发的连接/读取抖动。
 func (r *Registry) get(ctx context.Context, path string, out any) error {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(attempt) * 250 * time.Millisecond):
+			}
+		}
+		lastErr = r.getOnce(ctx, path, out)
+		if lastErr == nil {
+			return nil
+		}
+	}
+	return lastErr
+}
+
+func (r *Registry) getOnce(ctx context.Context, path string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.baseURL+path, nil)
 	if err != nil {
 		return err
