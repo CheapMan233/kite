@@ -3,7 +3,7 @@ import Icon from '@/assets/icon.svg'
 import { useAuth } from '@/contexts/auth-context'
 import { useTerminal } from '@/contexts/terminal-context'
 import { Box, Layers, Package, Plus, Server, Settings, TerminalSquare } from 'lucide-react'
-import { NavLink, useNavigate } from 'react-router-dom'
+import { NavLink, useLocation, useNavigate } from 'react-router-dom'
 
 import { useIsMobile } from '@/hooks/use-mobile'
 import { Button } from '@/components/ui/button'
@@ -26,11 +26,24 @@ const tabs = [
 export function TopNav() {
   const isMobile = useIsMobile()
   const navigate = useNavigate()
+  const location = useLocation()
   const { user, capabilities } = useAuth()
   const { toggleTerminal, isOpen } = useTerminal()
   const [createDialogOpen, setCreateDialogOpen] = useState(false)
   const isAdmin = user?.isAdmin() ?? false
   const kubectlEnabled = capabilities.kubectlEnabled
+
+  // 集群内所有页面（Pods/Deployments/crds 等）都算「集群管理」；其余按路径前缀匹配。
+  const globalPrefixes = ['/registry', '/charts', '/environments', '/settings', '/search']
+  const isTabActive = (to: string) => {
+    const path = location.pathname
+    if (to === '/clusters') {
+      return !globalPrefixes.some(
+        (p) => path === p || path.startsWith(p + '/')
+      )
+    }
+    return path === to || path.startsWith(to + '/')
+  }
 
   return (
     <>
@@ -49,9 +62,9 @@ export function TopNav() {
             <NavLink
               key={to}
               to={to}
-              className={({ isActive }) =>
+              className={() =>
                 `flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-sm font-medium transition-colors ${
-                  isActive
+                  isTabActive(to)
                     ? 'bg-primary text-primary-foreground'
                     : 'text-muted-foreground hover:bg-accent hover:text-foreground'
                 }`
