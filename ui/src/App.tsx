@@ -2,7 +2,7 @@ import './App.css'
 
 import { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Outlet, useSearchParams } from 'react-router-dom'
+import { Outlet, useLocation, useSearchParams } from 'react-router-dom'
 
 import { AIChatbox, StandaloneAIChatbox } from './components/ai-chat/ai-chatbox'
 import { AppSidebar } from './components/app-sidebar'
@@ -54,16 +54,32 @@ function AppContent() {
   const { isOpen, closeSearch } = useGlobalSearch()
   const { isOpen: isTerminalOpen } = useTerminal()
   const [searchParams] = useSearchParams()
+  const location = useLocation()
   const isIframe = searchParams.get('iframe') === 'true'
 
   if (isIframe) {
     return <Outlet />
   }
 
+  // 全局页（概览/镜像仓/环境模板/设置）不显示左侧集群栏，只保留顶部导航。
+  const globalRoutes = [
+    '/dashboard',
+    '/registry',
+    '/environments',
+    '/settings',
+    '/charts',
+    '/search',
+  ]
+  const hideSidebar =
+    location.pathname === '/' ||
+    globalRoutes.some(
+      (p) => location.pathname === p || location.pathname.startsWith(p + '/')
+    )
+
   return (
     <>
       <SidebarProvider>
-        <AppSidebar variant="inset" />
+        {!hideSidebar ? <AppSidebar variant="inset" /> : null}
         <SidebarInset className="h-dvh overflow-y-auto overscroll-none scrollbar-hide">
           <SiteHeader />
           <TopNav />
