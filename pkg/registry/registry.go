@@ -58,11 +58,17 @@ var (
 // NewRegistry 返回共享的 Harbor 客户端（带缓存），配置来自 common（REGISTRY_URL/USERNAME/PASSWORD）。
 func NewRegistry() *Registry {
 	registryOnce.Do(func() {
+		transport := &http.Transport{
+			MaxIdleConns:        200,
+			MaxIdleConnsPerHost: 32,
+			MaxConnsPerHost:     32,
+			IdleConnTimeout:     90 * time.Second,
+		}
 		sharedRegistry = &Registry{
 			baseURL:  strings.TrimRight(common.RegistryURL, "/"),
 			username: common.RegistryUsername,
 			password: common.RegistryPassword,
-			client:   &http.Client{Timeout: 15 * time.Second},
+			client:   &http.Client{Timeout: 30 * time.Second, Transport: transport},
 		}
 	})
 	return sharedRegistry
@@ -276,7 +282,7 @@ func (r *Registry) fetchRepositories(ctx context.Context) ([]RepoInfo, error) {
 	var out []RepoInfo
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 16)
+	sem := make(chan struct{}, 8)
 	for _, ref := range refs {
 		wg.Add(1)
 		go func(ref repoRef) {
