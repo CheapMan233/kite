@@ -10,23 +10,31 @@ const tabs = [
 
 export function TopNav() {
   return (
-    <nav className="flex items-center gap-1 border-b px-4 py-1.5 lg:px-6" aria-label="主导航">
-      {tabs.map(({ to, label, icon: Icon }) => (
-        <NavLink
-          key={to}
-          to={to}
-          className={({ isActive }) =>
-            `flex items-center gap-2 rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${
-              isActive
-                ? 'bg-accent text-accent-foreground'
-                : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
-            }`
-          }
-        >
-          <Icon className="h-4 w-4" />
-          {label}
-        </NavLink>
-      ))}
-    </nav>
+    <header className="flex shrink-0 items-center gap-4 border-b bg-background px-4 py-2 lg:px-6">
+      <div className="flex items-center gap-2 font-semibold">
+        <span className="flex h-6 w-6 items-center justify-center rounded bg-primary text-xs text-primary-foreground">
+          C1
+        </span>
+        <span className="text-sm">ClusterOne</span>
+      </div>
+      <nav className="flex items-center gap-1" aria-label="主导航">
+        {tabs.map(({ to, label, icon: Icon }) => (
+          <NavLink
+            key={to}
+            to={to}
+            className={({ isActive }) =>
+              `flex items-center gap-2 rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${
+                isActive
+                  ? 'bg-primary text-primary-foreground'
+                  : 'text-muted-foreground hover:bg-accent hover:text-foreground'
+              }`
+            }
+          >
+            <Icon className="h-4 w-4" />
+            {label}
+          </NavLink>
+        ))}
+      </nav>
+    </header>
   )
 }

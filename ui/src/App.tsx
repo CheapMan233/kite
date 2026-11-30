@@ -78,22 +78,24 @@ function AppContent() {
 
   return (
     <>
-      <SidebarProvider>
-        {!hideSidebar ? <AppSidebar variant="inset" /> : null}
-        <SidebarInset className="h-dvh overflow-y-auto overscroll-none scrollbar-hide">
-          <SiteHeader />
-          <TopNav />
-          <div className="@container/main flex min-h-0 flex-1 flex-col">
-            <div className="flex min-h-0 flex-1 flex-col gap-4 py-4 md:gap-6">
-              <div className="flex min-h-0 flex-1 flex-col px-4 lg:px-6">
-                <ErrorBoundary>
-                  <Outlet />
-                </ErrorBoundary>
+      <div className="flex h-dvh flex-col">
+        <TopNav />
+        <SidebarProvider className="min-h-0 flex-1">
+          {!hideSidebar ? <AppSidebar variant="inset" /> : null}
+          <SidebarInset className="min-h-0 overflow-y-auto overscroll-none scrollbar-hide">
+            <SiteHeader />
+            <div className="@container/main flex min-h-0 flex-1 flex-col">
+              <div className="flex min-h-0 flex-1 flex-col gap-4 py-4 md:gap-6">
+                <div className="flex min-h-0 flex-1 flex-col px-4 lg:px-6">
+                  <ErrorBoundary>
+                    <Outlet />
+                  </ErrorBoundary>
+                </div>
               </div>
             </div>
-          </div>
-        </SidebarInset>
-      </SidebarProvider>
+          </SidebarInset>
+        </SidebarProvider>
+      </div>
       {isOpen ? (
         <GlobalSearch open={isOpen} onOpenChange={closeSearch} />
       ) : null}
