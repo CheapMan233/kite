@@ -35,12 +35,18 @@ type Registry struct {
 
 const cacheTTL = 5 * time.Minute
 
-// WarmCache 在后台预取仓库列表，避免用户首次访问时等待。
+// WarmCache 在后台预取仓库列表，避免用户首次访问时等待。带重试，避开 Harbor 刚启动的抖动。
 func WarmCache() {
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-		_, _ = NewRegistry().ListRepositories(ctx)
+		for i := 0; i < 6; i++ {
+			time.Sleep(time.Duration(3+i*3) * time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			repos, err := NewRegistry().ListRepositories(ctx)
+			cancel()
+			if err == nil && len(repos) > 0 {
+				return
+			}
+		}
 	}()
 }
 
@@ -291,6 +297,16 @@ func (r *Registry) fetchRepositories(ctx context.Context) ([]RepoInfo, error) {
 		}
 		return out[i].Type < out[j].Type
 	})
+	// 全部仓库都拿不到制品，说明整体拉取失败（Harbor 刚启动/网络抖动），返回错误避免把坏结果写进缓存。
+	typed := 0
+	for _, r := range out {
+		if r.Type != "unknown" {
+			typed++
+		}
+	}
+	if len(out) > 0 && typed == 0 {
+		return nil, fmt.Errorf("镜像仓数据拉取失败（全部仓库无制品，请稍后重试）")
+	}
 	return out, nil
 }
 
