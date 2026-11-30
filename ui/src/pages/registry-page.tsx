@@ -53,7 +53,7 @@ function formatBytes(n: number) {
 
 type SortKey = 'fullName' | 'project' | 'pullCount' | 'size' | 'pushTime'
 type SortDir = 'asc' | 'desc'
-type Category = 'all' | 'k8s' | 'longhorn' | 'business' | 'middleware'
+type Category = 'all' | 'k8s' | 'longhorn' | 'pess' | 'tbos' | 'middleware'
 
 function imageCategory(project: string): Exclude<Category, 'all'> {
   if (project === 'longhornio') {
@@ -62,8 +62,11 @@ function imageCategory(project: string): Exclude<Category, 'all'> {
   if (project === 'kubesphereio' || project === 'metrics-server') {
     return 'k8s'
   }
-  if (project === 'pess' || project === 'tbos') {
-    return 'business'
+  if (project === 'pess') {
+    return 'pess'
+  }
+  if (project === 'tbos') {
+    return 'tbos'
   }
   return 'middleware'
 }
@@ -254,7 +257,8 @@ export function RegistryPage() {
             { value: 'all', label: '全部' },
             { value: 'k8s', label: 'K8s' },
             { value: 'longhorn', label: 'Longhorn' },
-            { value: 'business', label: '业务服务' },
+            { value: 'pess', label: 'pess' },
+            { value: 'tbos', label: 'tbos' },
             { value: 'middleware', label: '中间件' },
           ] as { value: Category; label: string }[]
         ).map((c) => (
