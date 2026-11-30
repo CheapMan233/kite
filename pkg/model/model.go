@@ -104,6 +104,7 @@ func InitDB() {
 		PendingSession{},
 		HelmRepository{},
 		ScheduledTask{},
+		EnvironmentTemplate{},
 	}
 	for _, model := range models {
 		err = DB.AutoMigrate(model)

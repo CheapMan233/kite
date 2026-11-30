@@ -173,6 +173,14 @@ func registerClusterProtectedRoutes(api *gin.RouterGroup, helmChartsHandler *hel
 	api.GET("/environments/provision/:id", environment.GetProvisionStatusHandler)
 	api.DELETE("/environments/:name", environment.DeleteEnvironmentHandler)
 
+	// 环境模板（工作流：Helm 部署 + 前置/后置脚本）
+	api.GET("/env-templates", environment.ListTemplatesHandler)
+	api.POST("/env-templates", environment.CreateTemplateHandler)
+	api.PUT("/env-templates/:id", environment.UpdateTemplateHandler)
+	api.DELETE("/env-templates/:id", environment.DeleteTemplateHandler)
+	api.POST("/env-templates/:id/provision", environment.ProvisionTemplateHandler)
+	api.GET("/env-template-tasks/:id", environment.GetTemplateProvisionStatusHandler)
+
 	metricsHandler := metrics.NewHandler()
 	api.GET("/prometheus/resource-usage-history", metricsHandler.GetResourceUsageHistory)
 	api.GET("/prometheus/pods/:namespace/:podName/metrics", metricsHandler.GetPodMetrics)

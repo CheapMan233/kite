@@ -1,0 +1,295 @@
+package environment
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/gin-gonic/gin"
+	"github.com/zxh326/kite/pkg/cluster"
+	"github.com/zxh326/kite/pkg/model"
+)
+
+// templateResponse 是 API 返回的模板结构（steps 解析为数组）。
+type templateResponse struct {
+	ID          uint                 `json:"id"`
+	Name        string               `json:"name"`
+	Description string               `json:"description"`
+	Steps       []model.TemplateStep `json:"steps"`
+	CreatedAt   string               `json:"createdAt"`
+	UpdatedAt   string               `json:"updatedAt"`
+}
+
+func toTemplateResponse(t model.EnvironmentTemplate) templateResponse {
+	var steps []model.TemplateStep
+	_ = json.Unmarshal([]byte(t.Steps), &steps)
+	if steps == nil {
+		steps = []model.TemplateStep{}
+	}
+	return templateResponse{
+		ID:          t.ID,
+		Name:        t.Name,
+		Description: t.Description,
+		Steps:       steps,
+		CreatedAt:   t.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
+		UpdatedAt:   t.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),
+	}
+}
+
+type templateRequest struct {
+	Name        string               `json:"name"`
+	Description string               `json:"description"`
+	Steps       []model.TemplateStep `json:"steps"`
+}
+
+// ListTemplatesHandler GET /templates
+func ListTemplatesHandler(c *gin.Context) {
+	var list []model.EnvironmentTemplate
+	if err := model.DB.Order("created_at").Find(&list).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	out := make([]templateResponse, 0, len(list))
+	for _, t := range list {
+		out = append(out, toTemplateResponse(t))
+	}
+	c.JSON(http.StatusOK, out)
+}
+
+// CreateTemplateHandler POST /templates
+func CreateTemplateHandler(c *gin.Context) {
+	var req templateRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "模板名不能为空"})
+		return
+	}
+	steps, _ := json.Marshal(req.Steps)
+	t := model.EnvironmentTemplate{Name: name, Description: req.Description, Steps: string(steps)}
+	if err := model.DB.Create(&t).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusCreated, toTemplateResponse(t))
+}
+
+// UpdateTemplateHandler PUT /templates/:id
+func UpdateTemplateHandler(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	var t model.EnvironmentTemplate
+	if err := model.DB.First(&t, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "template not found"})
+		return
+	}
+	var req templateRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.Name) != "" {
+		t.Name = strings.TrimSpace(req.Name)
+	}
+	t.Description = req.Description
+	steps, _ := json.Marshal(req.Steps)
+	t.Steps = string(steps)
+	if err := model.DB.Save(&t).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, toTemplateResponse(t))
+}
+
+// DeleteTemplateHandler DELETE /templates/:id
+func DeleteTemplateHandler(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if err := model.DB.Delete(&model.EnvironmentTemplate{}, id).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "deleted"})
+}
+
+// ---- 下发 ----
+
+type templateTask struct {
+	Status string
+	Log    string
+}
+
+var (
+	templateTaskMu sync.Mutex
+	templateTasks  = map[string]*templateTask{}
+)
+
+// ProvisionTemplateHandler POST /templates/:id/provision
+func ProvisionTemplateHandler(c *gin.Context) {
+	cs := c.MustGet("cluster").(*cluster.ClientSet)
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	var req struct {
+		Namespace string `json:"namespace"`
+		Mode      string `json:"mode"` // 兼容旧形态
+	}
+	_ = c.ShouldBindJSON(&req)
+	ns := strings.TrimSpace(req.Namespace)
+	if ns == "" {
+		ns = "default"
+	}
+	if !isSafeEnvName(ns) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "命名空间名不合法"})
+		return
+	}
+	var tpl model.EnvironmentTemplate
+	if err := model.DB.First(&tpl, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "template not found"})
+		return
+	}
+	var steps []model.TemplateStep
+	_ = json.Unmarshal([]byte(tpl.Steps), &steps)
+	if len(steps) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "模板没有任何步骤"})
+		return
+	}
+
+	taskID := tpl.Name + "-" + randSuffix()
+	templateTaskMu.Lock()
+	templateTasks[taskID] = &templateTask{Status: "running"}
+	templateTaskMu.Unlock()
+
+	go func() {
+		var buf strings.Builder
+		err := runTemplate(context.Background(), cs, ns, steps, &buf)
+		templateTaskMu.Lock()
+		t := templateTasks[taskID]
+		if err != nil {
+			t.Status = "failed"
+			buf.WriteString("\n失败: " + err.Error())
+		} else {
+			t.Status = "success"
+		}
+		t.Log = buf.String()
+		templateTaskMu.Unlock()
+	}()
+
+	c.JSON(http.StatusAccepted, gin.H{"taskId": taskID, "status": "running"})
+}
+
+// GetTemplateProvisionStatusHandler GET /templates/provision/:id
+func GetTemplateProvisionStatusHandler(c *gin.Context) {
+	templateTaskMu.Lock()
+	t := templateTasks[c.Param("id")]
+	templateTaskMu.Unlock()
+	if t == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "task not found"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": t.Status, "log": t.Log})
+}
+
+// runTemplate 按顺序执行模板步骤。helm 部署、sql 在 MySQL 里执行、script 用 Job 执行。
+func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []model.TemplateStep, log io.Writer) error {
+	logf(log, "== 执行模板到命名空间 %s（%d 步）==", ns, len(steps))
+	for i, step := range steps {
+		logf(log, "[%d/%d] %s (%s)", i+1, len(steps), step.Name, step.Type)
+		switch step.Type {
+		case "helm":
+			if step.Chart == "" || step.Project == "" {
+				logf(log, "  跳过：缺少 project/chart")
+				continue
+			}
+			targetNS := step.Namespace
+			if targetNS == "" {
+				targetNS = ns
+			}
+			if err := createNamespace(ctx, cs, targetNS); err != nil {
+				logf(log, "  警告: 建命名空间失败: %v", err)
+			}
+			if err := installChart(ctx, cs, targetNS, step.Name, step.Project, step.Chart, "", log); err != nil {
+				logf(log, "  警告: helm 部署失败（继续）: %v", err)
+			}
+		case "sql":
+			if strings.TrimSpace(step.Script) == "" {
+				continue
+			}
+			if err := execSQL(ctx, cs, ns, step.Script, log); err != nil {
+				logf(log, "  警告: SQL 执行失败: %v", err)
+			}
+		case "script":
+			if strings.TrimSpace(step.Script) == "" {
+				continue
+			}
+			if err := runShellJob(ctx, cs, ns, step.Name, step.Script); err != nil {
+				logf(log, "  警告: 脚本作业创建失败: %v", err)
+			}
+		default:
+			logf(log, "  未知步骤类型: %s", step.Type)
+		}
+	}
+	logf(log, "== 模板执行完成 ==")
+	return nil
+}
+
+// runShellJob 用 busybox Job 在命名空间里执行一段 shell 脚本。
+func runShellJob(ctx context.Context, cs *cluster.ClientSet, ns, name, script string) error {
+	jobName := sanitizeName(name)
+	if jobName == "" {
+		jobName = "tpl-script"
+	}
+	job := fmt.Sprintf(`apiVersion: batch/v1
+kind: Job
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: script
+          image: %s/library/busybox:latest
+          command: ["sh", "-c"]
+          args:
+            - |
+%s
+`, jobName, ns, CentralRegistry, indent(script, "              "))
+	return applyManifests(ctx, cs, ns, job)
+}
+
+func indent(s, prefix string) string {
+	lines := strings.Split(s, "\n")
+	for i := range lines {
+		lines[i] = prefix + lines[i]
+	}
+	return strings.Join(lines, "\n")
+}
+
+func sanitizeName(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}

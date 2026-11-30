@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { Layers, Plus, Pencil, RefreshCw, Trash2 } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { Layers, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 
 import { apiClient } from '@/lib/api-client'
@@ -17,6 +17,23 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 
+interface TemplateStep {
+  type: 'helm' | 'script' | 'sql'
+  name: string
+  project: string
+  chart: string
+  version: string
+  namespace: string
+  script: string
+}
+
+interface Template {
+  id: number
+  name: string
+  description: string
+  steps: TemplateStep[]
+}
+
 interface EnvironmentInfo {
   name: string
   namespace: string
@@ -30,91 +47,48 @@ interface ProvisionStatus {
   log: string
 }
 
-interface TemplateDef {
-  id: 'isolated' | 'original'
-  name: string
-  description: string
-  ns: string
-  needsName: boolean
-}
-
-interface TemplateOverride {
-  name?: string
-  description?: string
-  removed?: boolean
-}
-
-const BUILTIN_TEMPLATES: TemplateDef[] = [
-  {
-    id: 'isolated',
-    name: 'PESS 隔离环境',
-    description:
-      '在 pess-<名称> 命名空间部署 PESS + TBOS + 中间件，并执行 SQL 初始化，全部走中心仓。',
-    ns: 'pess-<名称>',
-    needsName: true,
-  },
-  {
-    id: 'original',
-    name: 'PESS + TBOS 原版独立',
-    description:
-      '固定 pess / tbos 两个命名空间，各自独立一套中间件，并执行 SQL 初始化，全部走中心仓。',
-    ns: 'pess / tbos',
-    needsName: false,
-  },
-]
-
-const OVERRIDE_KEY = 'clusterone.template-overrides'
-
-function loadOverrides(): Record<string, TemplateOverride> {
-  try {
-    return JSON.parse(localStorage.getItem(OVERRIDE_KEY) || '{}')
-  } catch {
-    return {}
-  }
-}
+const newStep = (type: TemplateStep['type']): TemplateStep => ({
+  type,
+  name: '',
+  project: '',
+  chart: '',
+  version: '',
+  namespace: '',
+  script: '',
+})
 
 export function EnvironmentPage() {
   usePageTitle('环境模板')
   const { clusters, currentCluster } = useCluster()
 
+  const [templates, setTemplates] = useState<Template[]>([])
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [overrides, setOverrides] = useState<Record<string, TemplateOverride>>(
-    loadOverrides
-  )
-  const [deployTemplate, setDeployTemplate] = useState<TemplateDef | null>(null)
+
+  const [editorOpen, setEditorOpen] = useState(false)
+  const [editing, setEditing] = useState<Template | null>(null)
+  const [name, setName] = useState('')
+  const [description, setDescription] = useState('')
+  const [steps, setSteps] = useState<TemplateStep[]>([])
+  const [saving, setSaving] = useState(false)
+
+  const [deployTemplate, setDeployTemplate] = useState<Template | null>(null)
   const [targetCluster, setTargetCluster] = useState('')
-  const [envName, setEnvName] = useState('')
-  const [submitting, setSubmitting] = useState(false)
-  const [editing, setEditing] = useState<TemplateDef | null>(null)
-  const [editName, setEditName] = useState('')
-  const [editDesc, setEditDesc] = useState('')
-  const [envToDelete, setEnvToDelete] = useState<EnvironmentInfo | null>(null)
-  const [deleting, setDeleting] = useState(false)
-  const pollRef = useRef<number | null>(null)
-
-  const templates = useMemo(
-    () =>
-      BUILTIN_TEMPLATES.map((t) => ({
-        ...t,
-        name: overrides[t.id]?.name || t.name,
-        description: overrides[t.id]?.description || t.description,
-      })).filter((t) => !overrides[t.id]?.removed),
-    [overrides]
-  )
-
-  const saveOverrides = (next: Record<string, TemplateOverride>) => {
-    setOverrides(next)
-    localStorage.setItem(OVERRIDE_KEY, JSON.stringify(next))
-  }
+  const [targetNS, setTargetNS] = useState('')
+  const [deploying, setDeploying] = useState(false)
+  const [templateToDelete, setTemplateToDelete] = useState<Template | null>(null)
 
   const load = async () => {
     setLoading(true)
     setError('')
     try {
-      const data = await apiClient.get<EnvironmentInfo[]>('/environments')
-      setEnvs(data || [])
+      const [tpls, evs] = await Promise.all([
+        apiClient.get<Template[]>('/env-templates'),
+        apiClient.get<EnvironmentInfo[]>('/environments').catch(() => []),
+      ])
+      setTemplates(tpls || [])
+      setEnvs(evs || [])
     } catch (e) {
       setError((e as Error)?.message || '加载失败')
     } finally {
@@ -124,107 +98,108 @@ export function EnvironmentPage() {
 
   useEffect(() => {
     void load()
-    return () => {
-      if (pollRef.current) {
-        window.clearInterval(pollRef.current)
-      }
-    }
   }, [])
 
-  const openDeploy = (t: TemplateDef) => {
+  const openCreate = () => {
+    setEditing(null)
+    setName('')
+    setDescription('')
+    setSteps([newStep('helm')])
+    setEditorOpen(true)
+  }
+
+  const openEdit = (t: Template) => {
+    setEditing(t)
+    setName(t.name)
+    setDescription(t.description)
+    setSteps(t.steps.length ? t.steps : [newStep('helm')])
+    setEditorOpen(true)
+  }
+
+  const save = async () => {
+    if (!name.trim()) {
+      toast.error('请填写模板名')
+      return
+    }
+    if (steps.length === 0) {
+      toast.error('至少添加一个步骤')
+      return
+    }
+    setSaving(true)
+    try {
+      const body = { name: name.trim(), description, steps }
+      if (editing) {
+        await apiClient.put(`/env-templates/${editing.id}`, body)
+        toast.success('模板已更新')
+      } else {
+        await apiClient.post('/env-templates', body)
+        toast.success('模板已创建')
+      }
+      setEditorOpen(false)
+      void load()
+    } catch (e) {
+      toast.error((e as Error)?.message || '保存失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const removeTemplate = async () => {
+    if (!templateToDelete) return
+    try {
+      await apiClient.delete(`/env-templates/${templateToDelete.id}`)
+      toast.success('模板已删除')
+      setTemplateToDelete(null)
+      void load()
+    } catch (e) {
+      toast.error((e as Error)?.message || '删除失败')
+    }
+  }
+
+  const openDeploy = (t: Template) => {
     setDeployTemplate(t)
-    setEnvName('')
     setTargetCluster(currentCluster || clusters[0]?.name || '')
+    setTargetNS('')
   }
 
   const provision = async () => {
-    const t = deployTemplate
-    if (!t) return
-    if (!targetCluster) {
-      toast.error('请选择目标集群')
+    if (!deployTemplate) return
+    if (!targetCluster || !targetNS.trim()) {
+      toast.error('请选择集群并填写目标命名空间')
       return
     }
-    if (t.needsName) {
-      if (!envName.trim()) {
-        toast.error('请填写环境名')
-        return
-      }
-    }
-    setSubmitting(true)
+    setDeploying(true)
     try {
-      const path = `/_clusters/${encodeURIComponent(targetCluster)}/environments`
-      const r = await apiClient.post<{ taskId: string; status: string }>(path, {
-        name: envName.trim(),
-        mode: t.id,
-      })
-      setDeployTemplate(null)
-      toast.success(`已提交下发「${t.name}」到 ${targetCluster}`)
+      const r = await apiClient.post<{ taskId: string }>(
+        `/_clusters/${encodeURIComponent(targetCluster)}/env-templates/${deployTemplate.id}/provision`,
+        { namespace: targetNS.trim() }
+      )
+      toast.success('已提交下发任务')
       const taskId = r.taskId
-      pollRef.current = window.setInterval(async () => {
+      const timer = window.setInterval(async () => {
         try {
           const st = await apiClient.get<ProvisionStatus>(
-            `/_clusters/${encodeURIComponent(targetCluster)}/environments/provision/${taskId}`
+            `/_clusters/${encodeURIComponent(targetCluster)}/env-template-tasks/${taskId}`
           )
-          if (st.status === 'success') {
-            window.clearInterval(pollRef.current as number)
-            toast.success(`「${t.name}」下发完成`)
-            void load()
-          } else if (st.status === 'failed') {
-            window.clearInterval(pollRef.current as number)
-            toast.error(`「${t.name}」下发失败`)
+          if (st.status === 'success' || st.status === 'failed') {
+            window.clearInterval(timer)
+            if (st.status === 'success') toast.success('模板下发完成')
+            else toast.error('模板下发失败')
             void load()
           }
         } catch {
-          /* 状态未就绪，继续轮询 */
+          /* 继续轮询 */
         }
       }, 5000)
     } catch (e) {
       toast.error((e as Error)?.message || '下发失败')
     } finally {
-      setSubmitting(false)
+      setDeploying(false)
     }
   }
 
-  const doDelete = async () => {
-    if (!envToDelete) return
-    setDeleting(true)
-    try {
-      await apiClient.delete(`/environments/${encodeURIComponent(envToDelete.name)}`)
-      toast.success(`已删除环境「${envToDelete.name}」`)
-      setEnvToDelete(null)
-      void load()
-    } catch (e) {
-      toast.error((e as Error)?.message || '删除失败')
-    } finally {
-      setDeleting(false)
-    }
-  }
-
-  const removeTemplate = (t: TemplateDef) => {
-    if (!window.confirm(`确定删除模板「${t.name}」？（仅从列表移除，可恢复默认）`)) return
-    saveOverrides({ ...overrides, [t.id]: { ...overrides[t.id], removed: true } })
-    toast.success(`已删除模板「${t.name}」`)
-  }
-
-  const restoreTemplates = () => {
-    saveOverrides({})
-    toast.success('已恢复默认模板')
-  }
-
-  const startEdit = (t: TemplateDef) => {
-    setEditing(t)
-    setEditName(t.name)
-    setEditDesc(t.description)
-  }
-
-  const saveEdit = () => {
-    if (!editing) return
-    saveOverrides({
-      ...overrides,
-      [editing.id]: { ...overrides[editing.id], name: editName, description: editDesc },
-    })
-    setEditing(null)
-    toast.success('模板已更新')
+  const updateStep = (i: number, patch: Partial<TemplateStep>) => {
+    setSteps((prev) => prev.map((s, idx) => (idx === i ? { ...s, ...patch } : s)))
   }
 
   return (
@@ -233,88 +208,84 @@ export function EnvironmentPage() {
         <div>
           <h2 className="text-lg font-semibold">环境模板</h2>
           <p className="text-sm text-muted-foreground">
-            固定模板，一键下发到目标集群；下发后可选择删除已部署环境。
+            模板 = 有序步骤（Helm 部署 / 脚本 / SQL），可编辑、可创建、一键下发到任意集群。
           </p>
         </div>
         <div className="flex gap-2">
-          <Button variant="outline" size="sm" onClick={restoreTemplates}>
-            <RefreshCw className="mr-1 size-3.5" />
-            恢复默认模板
-          </Button>
-        </div>
-      </div>
-
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        {templates.map((t) => (
-          <div key={t.id} className="flex flex-col rounded-lg border bg-card p-4">
-            <div className="flex items-start gap-2">
-              <Layers className="mt-0.5 size-4 text-muted-foreground" />
-              <div className="min-w-0">
-                <div className="font-medium">{t.name}</div>
-                <div className="font-mono text-xs text-muted-foreground">{t.ns}</div>
-              </div>
-            </div>
-            <p className="mt-2 flex-1 text-sm text-muted-foreground">{t.description}</p>
-            <div className="mt-4 flex items-center gap-2">
-              <Button size="sm" onClick={() => openDeploy(t)}>
-                <Plus className="mr-1 size-3.5" />
-                下发
-              </Button>
-              <Button size="sm" variant="outline" onClick={() => startEdit(t)}>
-                <Pencil className="mr-1 size-3.5" />
-                编辑
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => removeTemplate(t)}>
-                <Trash2 className="mr-1 size-3.5" />
-                删除
-              </Button>
-            </div>
-          </div>
-        ))}
-      </div>
-
-      <div className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold">已下发环境</h3>
-          <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
+          <Button variant="outline" size="sm" onClick={() => void load()}>
             <RefreshCw className="mr-1 size-3.5" />
             刷新
           </Button>
+          <Button size="sm" onClick={openCreate}>
+            <Plus className="mr-1 size-3.5" />
+            新建模板
+          </Button>
         </div>
-        {error ? (
-          <p className="text-sm text-destructive">{error}</p>
-        ) : loading ? (
-          <p className="py-6 text-center text-sm text-muted-foreground">加载环境…</p>
-        ) : envs.length === 0 ? (
-          <p className="py-6 text-center text-sm text-muted-foreground">
-            当前集群暂无已下发环境
-          </p>
-        ) : (
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {envs.map((e) => (
-              <div key={e.namespace} className="rounded-lg border bg-card p-4">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="font-medium">{e.name}</div>
-                    <div className="font-mono text-xs text-muted-foreground">{e.namespace}</div>
+      </div>
+
+      {error ? (
+        <p className="text-sm text-destructive">{error}</p>
+      ) : loading ? (
+        <p className="py-8 text-center text-sm text-muted-foreground">加载模板…</p>
+      ) : templates.length === 0 ? (
+        <p className="py-8 text-center text-sm text-muted-foreground">
+          还没有模板，点击「新建模板」创建一个。
+        </p>
+      ) : (
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {templates.map((t) => (
+            <div key={t.id} className="flex flex-col rounded-lg border bg-card p-4">
+              <div className="flex items-start gap-2">
+                <Layers className="mt-0.5 size-4 text-muted-foreground" />
+                <div className="min-w-0">
+                  <div className="font-medium">{t.name}</div>
+                  <div className="text-xs text-muted-foreground">
+                    {t.steps.length} 个步骤
                   </div>
-                  <span
-                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs ${
-                      e.healthy ? 'bg-green-100 text-green-700' : 'bg-amber-100 text-amber-700'
-                    }`}
-                  >
-                    <span className={`size-1.5 rounded-full ${e.healthy ? 'bg-green-500' : 'bg-amber-500'}`} />
-                    {e.healthy ? '健康' : '未就绪'}
-                  </span>
                 </div>
-                <div className="mt-3 text-sm text-muted-foreground">
-                  Pod 就绪 {e.ready} / {e.total}
-                </div>
-                <div className="mt-3">
-                  <Button variant="ghost" size="sm" onClick={() => setEnvToDelete(e)}>
-                    <Trash2 className="mr-1 size-3.5" />
-                    删除环境
-                  </Button>
+              </div>
+              <p className="mt-2 flex-1 text-sm text-muted-foreground line-clamp-2">
+                {t.description || '—'}
+              </p>
+              <ol className="mt-2 space-y-0.5 text-xs text-muted-foreground">
+                {t.steps.slice(0, 4).map((s, i) => (
+                  <li key={i} className="truncate">
+                    {i + 1}. [{s.type}] {s.name || s.chart || s.script.slice(0, 20)}
+                  </li>
+                ))}
+                {t.steps.length > 4 ? <li>… 共 {t.steps.length} 步</li> : null}
+              </ol>
+              <div className="mt-4 flex items-center gap-2">
+                <Button size="sm" onClick={() => openDeploy(t)}>
+                  <Plus className="mr-1 size-3.5" />
+                  下发
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => openEdit(t)}>
+                  <Pencil className="mr-1 size-3.5" />
+                  编辑
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => setTemplateToDelete(t)}>
+                  <Trash2 className="mr-1 size-3.5" />
+                  删除
+                </Button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="space-y-3">
+        <h3 className="text-sm font-semibold">已下发环境（当前集群）</h3>
+        {envs.length === 0 ? (
+          <p className="py-4 text-center text-sm text-muted-foreground">暂无</p>
+        ) : (
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {envs.map((e) => (
+              <div key={e.namespace} className="rounded-lg border bg-card p-3 text-sm">
+                <div className="font-medium">{e.name}</div>
+                <div className="font-mono text-xs text-muted-foreground">{e.namespace}</div>
+                <div className="mt-1 text-xs">
+                  {e.healthy ? '健康' : '未就绪'} · {e.ready}/{e.total}
                 </div>
               </div>
             ))}
@@ -322,11 +293,110 @@ export function EnvironmentPage() {
         )}
       </div>
 
+      {/* 模板编辑器 */}
+      <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
+        <DialogContent className="max-h-[80vh] max-w-3xl overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>{editing ? '编辑模板' : '新建模板'}</DialogTitle>
+            <DialogDescription>
+              配置模板的步骤。helm 步骤选择项目/图表；script/sql 填写脚本内容。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2">
+            <Label>模板名</Label>
+            <Input value={name} onChange={(e) => setName(e.target.value)} />
+          </div>
+          <div className="space-y-2">
+            <Label>描述</Label>
+            <Input value={description} onChange={(e) => setDescription(e.target.value)} />
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <Label>步骤</Label>
+              <div className="flex gap-1">
+                <Button size="sm" variant="outline" onClick={() => setSteps([...steps, newStep('helm')])}>
+                  + Helm
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => setSteps([...steps, newStep('script')])}>
+                  + 脚本
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => setSteps([...steps, newStep('sql')])}>
+                  + SQL
+                </Button>
+              </div>
+            </div>
+            {steps.map((s, i) => (
+              <div key={i} className="space-y-2 rounded-md border p-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium">第 {i + 1} 步 · {s.type}</span>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setSteps(steps.filter((_, idx) => idx !== i))}
+                  >
+                    <Trash2 className="size-3.5" />
+                  </Button>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <Input
+                    placeholder="步骤名称"
+                    value={s.name}
+                    onChange={(e) => updateStep(i, { name: e.target.value })}
+                  />
+                  {s.type === 'helm' ? (
+                    <Input
+                      placeholder="项目 (如 pess)"
+                      value={s.project}
+                      onChange={(e) => updateStep(i, { project: e.target.value })}
+                    />
+                  ) : (
+                    <div />
+                  )}
+                  {s.type === 'helm' ? (
+                    <Input
+                      placeholder="图表名 (如 auth)"
+                      value={s.chart}
+                      onChange={(e) => updateStep(i, { chart: e.target.value })}
+                    />
+                  ) : null}
+                  {s.type === 'helm' ? (
+                    <Input
+                      placeholder="命名空间(留空用下发ns)"
+                      value={s.namespace}
+                      onChange={(e) => updateStep(i, { namespace: e.target.value })}
+                    />
+                  ) : null}
+                </div>
+                {s.type !== 'helm' ? (
+                  <textarea
+                    className="h-24 w-full rounded-md border border-input bg-background p-2 font-mono text-xs"
+                    placeholder={s.type === 'sql' ? 'SQL 语句' : 'Shell 脚本'}
+                    value={s.script}
+                    onChange={(e) => updateStep(i, { script: e.target.value })}
+                  />
+                ) : null}
+              </div>
+            ))}
+          </div>
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditorOpen(false)} disabled={saving}>
+              取消
+            </Button>
+            <Button onClick={() => void save()} disabled={saving}>
+              {saving ? '保存中…' : '保存'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 下发对话框 */}
       <Dialog open={!!deployTemplate} onOpenChange={(o) => !o && setDeployTemplate(null)}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>下发「{deployTemplate?.name}」</DialogTitle>
-            <DialogDescription>{deployTemplate?.description}</DialogDescription>
+            <DialogDescription>选择目标集群和命名空间开始执行模板步骤。</DialogDescription>
           </DialogHeader>
           <div className="space-y-2">
             <Label>目标集群</Label>
@@ -338,77 +408,43 @@ export function EnvironmentPage() {
               {clusters.map((c) => (
                 <option key={c.name} value={c.name}>
                   {c.name}
-                  {c.version ? ` (v${c.version})` : ''}
                 </option>
               ))}
             </select>
           </div>
-          {deployTemplate?.needsName ? (
-            <div className="space-y-2">
-              <Label htmlFor="env-name">环境名（小写字母 / 数字 / 连字符）</Label>
-              <Input
-                id="env-name"
-                value={envName}
-                onChange={(e) => setEnvName(e.target.value)}
-                placeholder="例如 demo1"
-                autoFocus
-              />
-            </div>
-          ) : (
-            <p className="text-sm text-muted-foreground">
-              原版形态命名空间固定为 <code className="font-mono">pess</code> /{' '}
-              <code className="font-mono">tbos</code>，无需环境名。
-            </p>
-          )}
+          <div className="space-y-2">
+            <Label>目标命名空间</Label>
+            <Input
+              value={targetNS}
+              onChange={(e) => setTargetNS(e.target.value)}
+              placeholder="例如 pess-demo1"
+              autoFocus
+            />
+          </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setDeployTemplate(null)} disabled={submitting}>
+            <Button variant="outline" onClick={() => setDeployTemplate(null)} disabled={deploying}>
               取消
             </Button>
-            <Button onClick={() => void provision()} disabled={submitting}>
-              {submitting ? '提交中…' : '下发'}
+            <Button onClick={() => void provision()} disabled={deploying}>
+              {deploying ? '提交中…' : '下发'}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
-      <Dialog open={!!editing} onOpenChange={(o) => !o && setEditing(null)}>
+      {/* 删除确认 */}
+      <Dialog open={!!templateToDelete} onOpenChange={(o) => !o && setTemplateToDelete(null)}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>编辑模板</DialogTitle>
-            <DialogDescription>修改模板名称与描述（不影响已下发环境）。</DialogDescription>
-          </DialogHeader>
-          <div className="space-y-2">
-            <Label htmlFor="tpl-name">名称</Label>
-            <Input id="tpl-name" value={editName} onChange={(e) => setEditName(e.target.value)} />
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="tpl-desc">描述</Label>
-            <Input id="tpl-desc" value={editDesc} onChange={(e) => setEditDesc(e.target.value)} />
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setEditing(null)}>
-              取消
-            </Button>
-            <Button onClick={saveEdit}>保存</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={!!envToDelete} onOpenChange={(o) => !o && setEnvToDelete(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>删除环境</DialogTitle>
-            <DialogDescription>
-              将删除命名空间 <code className="font-mono">{envToDelete?.namespace}</code>{' '}
-              及其全部资源，不可恢复。
-            </DialogDescription>
+            <DialogTitle>删除模板</DialogTitle>
+            <DialogDescription>确定删除「{templateToDelete?.name}」？不可恢复。</DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setEnvToDelete(null)} disabled={deleting}>
+            <Button variant="outline" onClick={() => setTemplateToDelete(null)}>
               取消
             </Button>
-            <Button variant="destructive" onClick={() => void doDelete()} disabled={deleting}>
-              {deleting ? '删除中…' : '确认删除'}
+            <Button variant="destructive" onClick={() => void removeTemplate()}>
+              删除
             </Button>
           </DialogFooter>
         </DialogContent>
