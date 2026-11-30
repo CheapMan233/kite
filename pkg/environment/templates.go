@@ -12,6 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/remotecommand"
 )
@@ -373,6 +374,86 @@ func initMySQL(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Wri
 	return nil
 }
 
+// initDatabases 创建 PESS/TBOS 所需的 13 个数据库 + yjtbos 用户。
+func initDatabases(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
+	cmd := `mysql -h127.0.0.1 -uroot -pcnit -e "
+CREATE DATABASE IF NOT EXISTS alarm CHARACTER SET utf8mb4;
+CREATE DATABASE IF NOT EXISTS asset CHARACTER SET utf8mb4;
+CREATE DATABASE IF NOT EXISTS base CHARACTER SET utf8mb4;
+CREATE DATABASE IF NOT EXISTS cloudPESS CHARACTER SET utf8mb4;
+CREATE DATABASE IF NOT EXISTS cnit CHARACTER SET utf8mb4;
+CREATE DATABASE IF NOT EXISTS dutyManager CHARACTER SET utf8mb4;
+CREATE DATABASE IF NOT EXISTS gateway CHARACTER SET utf8mb4;
+CREATE DATABASE IF NOT EXISTS message CHARACTER SET utf8mb4;
+CREATE DATABASE IF NOT EXISTS personalHub CHARACTER SET utf8mb4;
+CREATE DATABASE IF NOT EXISTS report CHARACTER SET utf8mb4;
+CREATE DATABASE IF NOT EXISTS tbos CHARACTER SET utf8mb4;
+CREATE DATABASE IF NOT EXISTS wiki CHARACTER SET utf8mb4;
+CREATE DATABASE IF NOT EXISTS workOrder CHARACTER SET utf8mb4;
+CREATE USER IF NOT EXISTS 'yjtbos'@'%' IDENTIFIED BY 'Tencent123';
+GRANT ALL PRIVILEGES ON tbos.* TO 'yjtbos'@'%';
+FLUSH PRIVILEGES;"`
+	if err := execInPod(ctx, cs, ns, "mysql-mysql-0", "mysql", cmd); err != nil {
+		return fmt.Errorf("建库失败: %w", err)
+	}
+	logf(log, "  13 个数据库 + yjtbos 用户已创建")
+	return nil
+}
+
+// exposeServices 暴露 web-client / web(TBOS) / mediamtx 服务（NodePort）。
+func exposeServices(ctx context.Context, cs *cluster.ClientSet, ns, env string, log io.Writer) {
+	cli := cs.K8sClient.ClientSet
+	_ = env
+	// web-client 与 web 若已存在则改为 NodePort，让 K8s 自动分配端口
+	for _, svc := range []string{"web-client", "web"} {
+		s, err := cli.CoreV1().Services(ns).Get(ctx, svc, metav1.GetOptions{})
+		if err != nil || s == nil {
+			continue
+		}
+		if s.Spec.Type == corev1.ServiceTypeNodePort {
+			continue
+		}
+		s.Spec.Type = corev1.ServiceTypeNodePort
+		if _, err := cli.CoreV1().Services(ns).Update(ctx, s, metav1.UpdateOptions{}); err != nil {
+			logf(log, "  %s 改 NodePort 失败: %v", svc, err)
+		}
+	}
+	// mediamtx Service（chart 可能只建了 Deployment）
+	if _, err := cli.CoreV1().Services(ns).Get(ctx, "mediamtx", metav1.GetOptions{}); err != nil {
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "mediamtx", Namespace: ns},
+			Spec: corev1.ServiceSpec{
+				Selector: map[string]string{"app.kubernetes.io/name": "mediamtx"},
+				Ports: []corev1.ServicePort{
+					{Name: "rtsp", Port: 8554, TargetPort: intstr.FromInt(8554)},
+					{Name: "rtmp", Port: 1935, TargetPort: intstr.FromInt(1935)},
+				},
+			},
+		}
+		if _, err := cli.CoreV1().Services(ns).Create(ctx, svc, metav1.CreateOptions{}); err != nil {
+			logf(log, "  创建 mediamtx Service 失败: %v", err)
+		}
+	}
+	logf(log, "  web-client / web / mediamtx 端口已处理")
+}
+
+// restartDeployments 滚动重启所有 Deployment，让 hostAliases / 配置生效。
+func restartDeployments(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) {
+	cli := cs.K8sClient.ClientSet
+	deps, err := cli.AppsV1().Deployments(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return
+	}
+	ts := time.Now().Format(time.RFC3339)
+	for _, d := range deps.Items {
+		patch := fmt.Sprintf(`{"spec":{"template":{"metadata":{"annotations":{"clusterone/restartedAt":%q}}}}}`, ts)
+		if _, err := cli.AppsV1().Deployments(ns).Patch(ctx, d.Name, types.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil {
+			logf(log, "  重启 %s 失败: %v", d.Name, err)
+		}
+	}
+	logf(log, "  已触发 %d 个 Deployment 滚动重启", len(deps.Items))
+}
+
 // injectHostAliases 把中间件/共享域名以 hostAliases 注入所有 Deployment。
 func injectHostAliases(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
 	cli := cs.K8sClient.ClientSet
@@ -423,16 +504,34 @@ func injectHostAliases(ctx context.Context, cs *cluster.ClientSet, ns string, lo
 	return nil
 }
 
-// createKafkaTopics 单 broker 环境预建 RF=1 topic（alarm 等避免自动按 RF=3 建）。
-// 通过 kafka pod 内 kafka-topics.sh 执行；容器未就绪时跳过（后续可重跑）。
+// createKafkaTopics 单 broker 环境预建全部 topic（RF=1 + min.insync.replicas=1），
+// 覆盖 PESS 与 TBOS 所需，避免服务自动按 RF=3 建失败。
 func createKafkaTopics(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) {
-	for _, topic := range []string{"alarm", "ASSET_SPACE_DELETE"} {
-		cmd := fmt.Sprintf("kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic %s --partitions 10 --replication-factor 1", topic)
-		if err := execInPod(ctx, cs, ns, "kafka-kafka-combine-0", "kafka", cmd); err != nil {
-			logf(log, "  预建 Kafka topic %s 跳过: %v", topic, err)
-		}
+	base := []struct{ topic string; partitions int }{
+		{"alarm", 10},
+		{"gateway_log", 10},
+		{"ASSET_SPACE_DELETE", 1},
+		{"agent_points", 10},
+		{"CAPACITY_LOG", 10},
+		{"DATA_COLLECTION_OPERATION_LOG", 10},
+		{"MESSAGE_EMAIL", 10},
+		{"MESSAGE_NORMAL", 10},
+		{"STORAGE_RULE_POINT_TOPIC", 10},
+		{"SUBSYSTEM_OPERATION_LOG", 10},
+		{"TBOSADAPTER_OPERATION_LOG", 10},
 	}
-	logf(log, "  Kafka topic 预建完成")
+	for _, t := range base {
+		cmd := fmt.Sprintf("kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic %s --partitions %d --replication-factor 1", t.topic, t.partitions)
+		if err := execInPod(ctx, cs, ns, "kafka-kafka-combine-0", "kafka", cmd); err != nil {
+			logf(log, "  预建 Kafka topic %s 跳过: %v", t.topic, err)
+			continue
+		}
+		insync := fmt.Sprintf("kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type topics --entity-name %s --add-config min.insync.replicas=1", t.topic)
+		_ = execInPod(ctx, cs, ns, "kafka-kafka-combine-0", "kafka", insync)
+	}
+	offsets := "kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic __consumer_offsets --partitions 50 --replication-factor 1 --config cleanup.policy=compact --config segment.bytes=104857600"
+	_ = execInPod(ctx, cs, ns, "kafka-kafka-combine-0", "kafka", offsets)
+	logf(log, "  Kafka topic 预建完成（%d 个）", len(base)+1)
 }
 
 // hostAliasesJSON 用字符串拼 JSON（hostAliases 数量少，可控）。

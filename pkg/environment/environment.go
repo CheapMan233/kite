@@ -105,6 +105,11 @@ func ProvisionEnvironment(ctx context.Context, cs *cluster.ClientSet, env string
 		logf(log, "  警告: MySQL 初始化失败: %v", err)
 	}
 
+	logf(log, "[1.6/4] 初始化数据库（13 个库 + yjtbos 用户）")
+	if err := initDatabases(ctx, cs, ns, log); err != nil {
+		logf(log, "  警告: 数据库初始化失败: %v", err)
+	}
+
 	logf(log, "[2/4] 安装 PESS 服务")
 	for _, c := range pessCharts {
 		if err := installChart(ctx, cs, ns, c.release, c.project, c.chart, c.imageRepo, log); err != nil {
@@ -119,7 +124,7 @@ func ProvisionEnvironment(ctx context.Context, cs *cluster.ClientSet, env string
 		}
 	}
 
-	logf(log, "[4/4] 收尾（RBAC / hostAliases / Kafka topic）")
+	logf(log, "[4/4] 收尾（RBAC / hostAliases / Kafka topic / 端口）")
 	if err := applyManifests(ctx, cs, ns, rbacManifests(ns)); err != nil {
 		logf(log, "  警告: RBAC 应用失败: %v", err)
 	}
@@ -127,6 +132,8 @@ func ProvisionEnvironment(ctx context.Context, cs *cluster.ClientSet, env string
 		logf(log, "  警告: hostAliases 注入失败: %v", err)
 	}
 	createKafkaTopics(ctx, cs, ns, log)
+	exposeServices(ctx, cs, ns, env, log)
+	restartDeployments(ctx, cs, ns, log)
 
 	logf(log, "== 隔离环境 %s 下发完成 ==", ns)
 	return nil
@@ -245,9 +252,12 @@ func rewriteChartRefs(c *chart.Chart, ns string) {
 var datedTagRe = regexp.MustCompile(`20\d{6}T\d{6}`)
 
 func rewriteManifest(s, ns string) string {
+	env := strings.TrimPrefix(ns, "pess-")
 	s = strings.ReplaceAll(s, "registry.cnit.local:5000", CentralRegistry)
 	s = strings.ReplaceAll(s, "registry.cnit.local", CentralRegistry)
 	s = strings.ReplaceAll(s, "pess-bob", ns)
+	s = strings.ReplaceAll(s, "alice-", env+"-")
+	s = strings.ReplaceAll(s, "kf0102-", env+"-")
 	s = datedTagRe.ReplaceAllString(s, "latest")
 	return s
 }
