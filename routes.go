@@ -154,6 +154,9 @@ func registerAdminRoutes(r *gin.RouterGroup, authHandler *auth.AuthHandler, cm *
 
 func registerProtectedRoutes(r *gin.RouterGroup, authHandler *auth.AuthHandler, cm *cluster.ClusterManager, helmChartsHandler *helm.HelmChartHandler) {
 	api := r.Group("/api/v1")
+	// 审计：所有变更操作（含镜像上传/删除、模板与脚本增删改、下发服务）都记一条，
+	// 与 admin 组共用同一套中间件，RequireAuth 在其内部执行，user 已就位。
+	api.Use(audit.Middleware())
 	api.GET("/clusters", authHandler.RequireAuth(), cm.GetClusters)
 	// 环境管理页按集群分页：跨集群聚合（不依赖当前选中的集群）
 	api.GET("/envs", authHandler.RequireAuth(), environment.ListAllEnvironmentsHandler(cm))

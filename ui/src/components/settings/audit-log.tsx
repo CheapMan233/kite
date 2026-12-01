@@ -100,8 +100,10 @@ export function AuditLog() {
       case 'update':
         return 'secondary'
       case 'delete':
+      case 'uninstall':
         return 'destructive'
       case 'apply':
+      case 'provision':
         return 'outline'
       default:
         return 'secondary'
@@ -119,6 +121,20 @@ export function AuditLog() {
           return t('common.actions.delete')
         case 'apply':
           return t('common.actions.apply')
+        case 'provision':
+          return '下发'
+        case 'import':
+          return '导入'
+        case 'lock':
+          return '锁定/解锁'
+        case 'uninstall':
+          return '卸载'
+        case 'ssh':
+          return 'SSH 纳管'
+        case 'sync':
+          return '同步'
+        case 'restart':
+          return '重启'
         default:
           return operationType
       }
@@ -346,6 +362,10 @@ export function AuditLog() {
                 <SelectItem value="apply">
                   {t('common.actions.apply')}
                 </SelectItem>
+                <SelectItem value="provision">下发</SelectItem>
+                <SelectItem value="import">导入</SelectItem>
+                <SelectItem value="uninstall">卸载</SelectItem>
+                <SelectItem value="lock">锁定/解锁</SelectItem>
                 <SelectItem value="patch">
                   {t('common.actions.patch')}
                 </SelectItem>
