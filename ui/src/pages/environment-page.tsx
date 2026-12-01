@@ -82,8 +82,22 @@ interface ClusterEnvironments {
   error?: string
 }
 
-/** 下发前资源预估结果 */
-interface PlanResult {
+/** 离线交付包导出清单 */
+interface ExportManifest {
+  template: string
+  charts: { project: string; chart: string; version: string; ref: string }[]
+  images: {
+    source: string
+    localRef: string
+    digest?: string
+    found: boolean
+    err?: string
+  }[]
+  missing: string[]
+  ok: boolean
+}
+
+/** 下发前资源预估结果 */interface PlanResult {
   namespace: string
   steps: {
     name: string
@@ -201,6 +215,8 @@ export function EnvironmentPage() {
   const [savingMeta, setSavingMeta] = useState(false)
   const [plan, setPlan] = useState<PlanResult | null>(null)
   const [planning, setPlanning] = useState(false)
+  const [manifest, setManifest] = useState<ExportManifest | null>(null)
+  const [loadingManifest, setLoadingManifest] = useState(false)
   const [templateToDelete, setTemplateToDelete] = useState<Template | null>(null)
   const [logTask, setLogTask] = useState<DeployTask | null>(null)
   const [envPods, setEnvPods] = useState<{ env: EnvironmentInfo; pods: EnvironmentPod[] } | null>(null)
@@ -404,6 +420,26 @@ export function EnvironmentPage() {
       toast.error((e as Error)?.message || '资源预估失败')
     } finally {
       setPlanning(false)
+    }
+  }
+
+  const loadManifest = async () => {
+    if (!deployTemplate) return
+    const cl = targetCluster || currentCluster
+    if (!cl) {
+      toast.error('请选择目标集群')
+      return
+    }
+    setLoadingManifest(true)
+    try {
+      const r = await apiClient.get<ExportManifest>(
+        `/_clusters/${encodeURIComponent(cl)}/env-templates/${deployTemplate.id}/export-manifest`
+      )
+      setManifest(r)
+    } catch (e) {
+      toast.error((e as Error)?.message || '导出清单失败')
+    } finally {
+      setLoadingManifest(false)
     }
   }
 
@@ -1760,6 +1796,9 @@ export function EnvironmentPage() {
             <Button variant="outline" onClick={() => void runPlan()} disabled={planning}>
               {planning ? '预估中…' : '资源预估'}
             </Button>
+            <Button variant="outline" onClick={() => void loadManifest()} disabled={loadingManifest}>
+              {loadingManifest ? '解析中…' : '导出清单'}
+            </Button>
             <div className="flex gap-2">
               <Button variant="outline" onClick={() => setDeployTemplate(null)} disabled={deploying}>
                 取消
@@ -1769,6 +1808,35 @@ export function EnvironmentPage() {
               </Button>
             </div>
           </DialogFooter>
+
+          {manifest && (
+            <div className="space-y-2 rounded-md border p-3 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-medium">离线交付包清单</span>
+                <span className={manifest.ok ? 'text-green-600' : 'text-destructive'}>
+                  {manifest.ok
+                    ? '依赖完整'
+                    : `缺 ${manifest.missing.length} 项`}
+                </span>
+              </div>
+              <div>
+                Chart {manifest.charts.length} 个：
+                <span className="font-mono">
+                  {manifest.charts.map((c) => c.chart + ':' + c.version).join(', ') || '—'}
+                </span>
+              </div>
+              <div>镜像 {manifest.images.length} 个（全部指向节点本地仓库 registry.cnit.local:5000）</div>
+              {manifest.missing.length > 0 && (
+                <ul className="max-h-24 list-disc overflow-auto pl-4 text-destructive">
+                  {manifest.missing.slice(0, 8).map((m, i) => (
+                    <li key={i} className="truncate" title={m}>
+                      {m}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
 
           {plan && (
             <div className="space-y-2 rounded-md border p-3 text-xs">
