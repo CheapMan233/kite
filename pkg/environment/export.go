@@ -49,19 +49,45 @@ type ExportManifest struct {
 	OK       bool          `json:"ok"`
 }
 
-var imageRefRe = regexp.MustCompile(`(?m)^\s*image:\s*["']?([A-Za-z0-9._/@:-]+)`)
+var (
+	imageRefRe  = regexp.MustCompile(`(?m)^\s*image:\s*["']?([A-Za-z0-9._/@:-]+)`)
+	baseImageRe = regexp.MustCompile(`(?m)^\s*baseImage:\s*["']?([A-Za-z0-9._/@:-]+)`)
+	versionRe   = regexp.MustCompile(`(?m)^\s*version:\s*["']?([A-Za-z0-9._-]+)`)
+)
 
 // scanImages 从渲染结果里提取所有镜像引用（含 initContainers）。
+// tidb 这类 CR 用的是 baseImage + version 两段式，这里拼成完整引用。
 func scanImages(manifest string) []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, m := range imageRefRe.FindAllStringSubmatch(manifest, -1) {
-		ref := strings.TrimSpace(m[1])
+	add := func(ref string) {
+		ref = strings.TrimSpace(ref)
 		if ref == "" || seen[ref] {
-			continue
+			return
 		}
 		seen[ref] = true
 		out = append(out, ref)
+	}
+	for _, m := range imageRefRe.FindAllStringSubmatch(manifest, -1) {
+		add(m[1])
+	}
+	// tidb 这类 CR：一份文档里有一个 cluster 级 version，所有 baseImage 共用它
+	for _, doc := range splitDocs(manifest) {
+		bases := baseImageRe.FindAllStringSubmatch(doc, -1)
+		if len(bases) == 0 {
+			continue
+		}
+		tag := ""
+		if v := versionRe.FindStringSubmatch(doc); len(v) == 2 {
+			tag = v[1]
+		}
+		for _, b := range bases {
+			if tag != "" {
+				add(strings.TrimSpace(b[1]) + ":" + tag)
+			} else {
+				add(strings.TrimSpace(b[1]))
+			}
+		}
 	}
 	return out
 }

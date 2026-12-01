@@ -534,6 +534,13 @@ func renderChart(ctx context.Context, cs *cluster.ClientSet, ns, release, projec
 		"nodeSelector": map[string]interface{}{},
 		"affinity":     map[string]interface{}{},
 	}
+	// tidb chart 必须由 placement 渲染出 nodeAffinity（pd/tikv 的 local PV），
+	// 否则模板里 AC-19 护栏会硬失败；这里按当前集群 Ready 节点生成。
+	if project == "middleware" && chartName == "tidb" {
+		if aff := tidbNodeAffinity(ctx, cs); len(aff) > 0 {
+			values["nodeAffinity"] = aff
+		}
+	}
 	// 有的 chart（如 tidb）把 replicas 定义成 map（replicas.pd/tikv/tidb），
 	// 统一塞 replicas: 1 会让模板渲染直接失败，这种情况不覆盖。
 	if _, isMap := loaded.Values["replicas"].(map[string]interface{}); !isMap {
@@ -607,6 +614,38 @@ func rewriteManifest(s, ns string) string {
 	s = strings.ReplaceAll(s, "kf0102-", env+"-")
 	s = datedTagRe.ReplaceAllString(s, "latest")
 	return s
+}
+
+// tidbNodeAffinity 生成 tidb chart 需要的 placement 列表：
+// 每个 Ready 节点一份，pd/tikv 各用一个 local PV，路径按节点名区分。
+func tidbNodeAffinity(ctx context.Context, cs *cluster.ClientSet) []map[string]string {
+	nodes, err := cs.K8sClient.ClientSet.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil
+	}
+	out := make([]map[string]string, 0, len(nodes.Items))
+	for _, n := range nodes.Items {
+		ready := false
+		for _, c := range n.Status.Conditions {
+			if c.Type == corev1.NodeReady && c.Status == corev1.ConditionTrue {
+				ready = true
+			}
+		}
+		if !ready || n.Spec.Unschedulable {
+			continue
+		}
+		h := n.Name
+		out = append(out, map[string]string{
+			"hostname":      h,
+			"pdPvName":      "tidb-pd-" + h,
+			"pdClaimName":   "tidb-pd-" + h,
+			"pdPath":        "/data/tidb/pd/" + h,
+			"tikvPvName":    "tidb-tikv-" + h,
+			"tikvClaimName": "tidb-tikv-" + h,
+			"tikvPath":      "/data/tidb/tikv/" + h,
+		})
+	}
+	return out
 }
 
 // resolveImageVersion 从中心仓解析镜像的真实版本 tag（排除 latest）。
