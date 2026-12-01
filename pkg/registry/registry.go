@@ -654,6 +654,20 @@ func (r *Registry) DeleteRepository(ctx context.Context, project, name string) e
 	return nil
 }
 
+// ResolveImageDigest 按 tag 解析镜像 digest（导出离线包时用来固化版本，防止 tag 漂移）。
+func (r *Registry) ResolveImageDigest(ctx context.Context, project, repo, tag string) (string, error) {
+	path := "/api/v2.0/projects/" + url.PathEscape(project) +
+		"/repositories/" + harborRepoPath(repo) + "/artifacts/" + url.PathEscape(tag)
+	var art harborArtifact
+	if err := r.get(ctx, path, &art); err != nil {
+		return "", fmt.Errorf("解析 %s/%s:%s 失败: %w", project, repo, tag, err)
+	}
+	if art.Digest == "" {
+		return "", fmt.Errorf("%s/%s:%s 未取到 digest", project, repo, tag)
+	}
+	return art.Digest, nil
+}
+
 // DeleteTag 删除某个仓库下的指定 tag。删完如果该制品已经没有 tag，就连同制品一起删掉，释放空间。
 func (r *Registry) DeleteTag(ctx context.Context, project, repo, tag string) error {
 	artsPath := "/api/v2.0/projects/" + url.PathEscape(project) +

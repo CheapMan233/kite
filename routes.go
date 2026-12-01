@@ -192,6 +192,7 @@ func registerClusterProtectedRoutes(api *gin.RouterGroup, helmChartsHandler *hel
 	api.DELETE("/environments/:name", environment.DeleteEnvironmentHandler)
 	api.PUT("/environments/:name/meta", environment.UpdateEnvMetaHandler)
 	api.POST("/env-templates/:id/plan", environment.PlanTemplateHandler)
+	api.GET("/env-templates/:id/export-manifest", environment.ExportManifestHandler)
 	api.POST("/environments/clone", environment.CloneEnvironmentHandler)
 	api.GET("/environments/:name/pods", environment.GetEnvironmentPodsHandler)
 

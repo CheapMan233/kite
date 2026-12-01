@@ -1,0 +1,216 @@
+package environment
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/zxh326/kite/pkg/cluster"
+	"github.com/zxh326/kite/pkg/model"
+	kregistry "github.com/zxh326/kite/pkg/registry"
+)
+
+// LocalRegistry 离线交付包里节点本地仓库的地址。离线分发时镜像从这里拉，不依赖中心仓。
+const LocalRegistry = "registry.cnit.local:5000"
+
+// ExportImage 交付包里需要的一个镜像。
+type ExportImage struct {
+	// Source 是当前验证环境里实际使用的引用（中心仓）
+	Source string `json:"source"`
+	// LocalRef 是搬到离线包后在节点本地仓库里的引用
+	LocalRef string `json:"localRef"`
+	Digest   string `json:"digest,omitempty"`
+	Found    bool   `json:"found"`
+	Err      string `json:"err,omitempty"`
+}
+
+// ExportChart 交付包里需要的一个 chart。
+type ExportChart struct {
+	Project string `json:"project"`
+	Chart   string `json:"chart"`
+	Version string `json:"version"`
+	Ref     string `json:"ref"`
+}
+
+// ExportManifest 模板的导出清单：交付包里需要哪些 chart 和镜像。
+type ExportManifest struct {
+	Template string        `json:"template"`
+	Charts   []ExportChart `json:"charts"`
+	Images   []ExportImage `json:"images"`
+	Missing  []string      `json:"missing"`
+	OK       bool          `json:"ok"`
+}
+
+var imageRefRe = regexp.MustCompile(`(?m)^\s*image:\s*["']?([A-Za-z0-9._/@:-]+)`)
+
+// scanImages 从渲染结果里提取所有镜像引用（含 initContainers）。
+func scanImages(manifest string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range imageRefRe.FindAllStringSubmatch(manifest, -1) {
+		ref := strings.TrimSpace(m[1])
+		if ref == "" || seen[ref] {
+			continue
+		}
+		seen[ref] = true
+		out = append(out, ref)
+	}
+	return out
+}
+
+// splitImageRef 拆分 host/ns/name:tag 为 (project, repo, tag)。
+// 中心仓只支持一层 project，所以 project 取路径第一段，其余作为 repo。
+func splitImageRef(ref string) (project, repo, tag string, ok bool) {
+	ref = strings.TrimPrefix(ref, CentralRegistry+"/")
+	ref = strings.TrimPrefix(ref, LocalRegistry+"/")
+	tag = "latest"
+	if i := strings.LastIndex(ref, ":"); i > strings.LastIndex(ref, "/") {
+		tag = ref[i+1:]
+		ref = ref[:i]
+	}
+	parts := strings.SplitN(ref, "/", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", "", false
+	}
+	return parts[0], parts[1], tag, true
+}
+
+// ExportManifestHandler GET /api/v1/_clusters/:cluster/env-templates/:id/export-manifest
+// 把模板解析成「离线交付包需要什么」：chart 清单 + 镜像清单（带 digest 固化）。
+// 只读，不拉取任何产物，用在下发前判断交付包是否完整。
+func ExportManifestHandler(c *gin.Context) {
+	cs := c.MustGet("cluster").(*cluster.ClientSet)
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	var tpl model.EnvironmentTemplate
+	if err := model.DB.First(&tpl, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "template not found"})
+		return
+	}
+	var steps []model.TemplateStep
+	if err := json.Unmarshal([]byte(tpl.Steps), &steps); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	ns := strings.TrimSpace(c.Query("namespace"))
+	if ns == "" {
+		ns = "pess-export-preview"
+	}
+	res := buildExportManifest(c.Request.Context(), cs, tpl.Name, steps, ns)
+	c.JSON(http.StatusOK, res)
+}
+
+// buildExportManifest 遍历模板步骤，收集 chart 与镜像并校验存在性。
+func buildExportManifest(ctx context.Context, cs *cluster.ClientSet, tplName string, steps []model.TemplateStep, ns string) ExportManifest {
+	res := ExportManifest{Template: tplName, Charts: []ExportChart{}, Images: []ExportImage{}, Missing: []string{}}
+	reg := kregistry.NewRegistry()
+
+	chartSeen := map[string]bool{}
+	imageSeen := map[string]bool{}
+
+	addImages := func(manifest string) {
+		for _, ref := range scanImages(manifest) {
+			if imageSeen[ref] {
+				continue
+			}
+			imageSeen[ref] = true
+			img := ExportImage{Source: ref, LocalRef: strings.Replace(ref, CentralRegistry, LocalRegistry, 1)}
+			project, repo, tag, ok := splitImageRef(ref)
+			if !ok {
+				img.Err = "无法解析镜像引用"
+				res.Missing = append(res.Missing, ref)
+				res.Images = append(res.Images, img)
+				continue
+			}
+			dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			digest, derr := reg.ResolveImageDigest(dctx, project, repo, tag)
+			cancel()
+			if derr != nil {
+				img.Err = derr.Error()
+				res.Missing = append(res.Missing, ref)
+			} else {
+				img.Digest = digest
+				img.Found = true
+			}
+			res.Images = append(res.Images, img)
+		}
+	}
+
+	for _, s := range steps {
+		targetNS := s.Namespace
+		if targetNS == "" {
+			targetNS = ns
+		}
+		switch s.Type {
+		case "helm":
+			version := s.Version
+			if version == "" {
+				version = "0.1.0"
+			}
+			key := s.Project + "/" + s.Chart + ":" + version
+			if !chartSeen[key] {
+				chartSeen[key] = true
+				res.Charts = append(res.Charts, ExportChart{
+					Project: s.Project, Chart: s.Chart, Version: version,
+					Ref: "oci://" + CentralRegistry + "/" + s.Project + "/" + s.Chart + ":" + version,
+				})
+			}
+			manifest, err := renderChart(ctx, cs, targetNS, s.Name, s.Project, s.Chart, s.Version, "", "", io.Discard)
+			if err != nil {
+				res.Missing = append(res.Missing, fmt.Sprintf("chart %s/%s 渲染失败: %v", s.Project, s.Chart, err))
+				continue
+			}
+			addImages(manifest)
+		case "builtin":
+			// 数据库选 TiDB 时走的是 chart 安装，不是清单切片，要单独展开
+			if s.Builtin == "middleware-mysql" && strings.ToLower(strings.TrimSpace(s.Params["db"])) == "tidb" {
+				for _, ch := range []struct{ chart, version string }{
+					{"tidb-operator", "v1-canary"},
+					{"tidb", "0.1.0"},
+				} {
+					key := "middleware/" + ch.chart + ":" + ch.version
+					if !chartSeen[key] {
+						chartSeen[key] = true
+						res.Charts = append(res.Charts, ExportChart{
+							Project: "middleware", Chart: ch.chart, Version: ch.version,
+							Ref: "oci://" + CentralRegistry + "/middleware/" + ch.chart + ":" + ch.version,
+						})
+					}
+					manifest, err := renderChart(ctx, cs, targetNS, ch.chart, "middleware", ch.chart, ch.version, "", "", io.Discard)
+					if err != nil {
+						res.Missing = append(res.Missing, fmt.Sprintf("chart middleware/%s 渲染失败: %v", ch.chart, err))
+						continue
+					}
+					addImages(manifest)
+				}
+				continue
+			}
+			if comp, ok := middlewareComponentByKey(s.Builtin); ok {
+				addImages(selectDocs(middlewareManifests(targetNS), comp.Objects))
+			} else if s.Builtin == "middleware" {
+				addImages(middlewareManifests(targetNS))
+			}
+		}
+	}
+
+	sort.Slice(res.Charts, func(i, j int) bool {
+		if res.Charts[i].Project != res.Charts[j].Project {
+			return res.Charts[i].Project < res.Charts[j].Project
+		}
+		return res.Charts[i].Chart < res.Charts[j].Chart
+	})
+	sort.Slice(res.Images, func(i, j int) bool { return res.Images[i].Source < res.Images[j].Source })
+	res.OK = len(res.Missing) == 0
+	return res
+}

@@ -530,10 +530,14 @@ func renderChart(ctx context.Context, cs *cluster.ClientSet, ns, release, projec
 		"service": map[string]interface{}{"type": "ClusterIP"},
 		// 目标环境要求所有服务单副本
 		"replicaCount": 1,
-		"replicas":     1,
 		// chart 里绑死了 k8s-node1 这类 selector，目标集群节点名不同会导致 Pending，统一清空
 		"nodeSelector": map[string]interface{}{},
 		"affinity":     map[string]interface{}{},
+	}
+	// 有的 chart（如 tidb）把 replicas 定义成 map（replicas.pd/tikv/tidb），
+	// 统一塞 replicas: 1 会让模板渲染直接失败，这种情况不覆盖。
+	if _, isMap := loaded.Values["replicas"].(map[string]interface{}); !isMap {
+		values["replicas"] = 1
 	}
 	imageValues := map[string]interface{}{}
 	// administration chart 的默认镜像仓库是宿主机本地 registry.cnit.local（不可用），
