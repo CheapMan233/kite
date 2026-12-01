@@ -51,6 +51,10 @@ func builtinStep(key string) model.TemplateStep {
 	return model.TemplateStep{Type: "builtin", Builtin: key, Name: builtinStepNames[key]}
 }
 
+// isolatedTemplateName 只有「PESS 隔离环境」会自动带上内置动作；
+// 其它模板（PESS 独立 / 原版独立 / TBOS 独立）保持纯 Helm 步骤。
+const isolatedTemplateName = "PESS 隔离环境"
+
 func builtinPreSteps() []model.TemplateStep {
 	out := make([]model.TemplateStep, 0, len(builtinPreKeys))
 	for _, k := range builtinPreKeys {
@@ -101,91 +105,34 @@ func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, 
 	}
 }
 
-// reorderSteps 把内置步骤归位：前置动作放到最前、后置动作放到最后，业务步骤保持相对顺序。
-// 只重排模板里「已经存在」的内置动作，用户删掉的不会被重新加回来。
-func reorderSteps(steps []model.TemplateStep) []model.TemplateStep {
-	present := map[string]bool{}
-	for _, s := range steps {
-		if s.Type == "builtin" && s.Builtin != "" {
-			present[s.Builtin] = true
-		}
-	}
-	if len(present) == 0 {
-		return steps
-	}
-	out := make([]model.TemplateStep, 0, len(steps)+len(builtinPreKeys)+len(builtinPostKeys))
-	for _, k := range builtinPreKeys {
-		if present[k] {
-			out = append(out, builtinStep(k))
-		}
-	}
-	for _, s := range steps {
-		if s.Type == "builtin" {
-			continue
-		}
-		out = append(out, s)
-	}
-	for _, k := range builtinPostKeys {
-		if present[k] {
-			out = append(out, builtinStep(k))
-		}
-	}
-	return out
-}
-
-// isolatedTemplateName 只有「PESS 隔离环境」需要内置的前置/后置动作；
-// 其它模板（PESS 独立 / 原版独立 / TBOS 独立）保持纯 Helm 步骤。
-const isolatedTemplateName = "PESS 隔离环境"
-
-// ensureBuiltinSteps 维护内置步骤：
-//   - 「PESS 隔离环境」：补齐 + 归位（前置放最前、后置放最后）；
-//   - 其它模板：移除内置步骤（它们不走隔离环境那套中间件/建库流程）。
-//
-// 幂等：结果与库里一致时不写。
+// ensureBuiltinSteps 只在「PESS 隔离环境」还没有内置步骤时补齐一次：
+// 前置放最前、后置放最后。补齐之后不再干预顺序，用户可以随意拖动/删除（模板不做前置后置限制）。
 func ensureBuiltinSteps() {
 	var list []model.EnvironmentTemplate
 	if err := model.DB.Find(&list).Error; err != nil {
 		return
 	}
 	for _, t := range list {
+		if t.Name != isolatedTemplateName {
+			continue
+		}
 		var steps []model.TemplateStep
 		if err := json.Unmarshal([]byte(t.Steps), &steps); err != nil {
 			continue
 		}
-		var next []model.TemplateStep
-		if t.Name == isolatedTemplateName {
-			hasBuiltin := false
-			for _, s := range steps {
-				if s.Type == "builtin" {
-					hasBuiltin = true
-					break
-				}
-			}
-			if !hasBuiltin {
-				next = append(append(builtinPreSteps(), steps...), builtinPostSteps()...)
-			} else {
-				next = reorderSteps(steps)
-			}
-		} else {
-			// 非隔离环境模板：剔除内置步骤
-			next = make([]model.TemplateStep, 0, len(steps))
-			removed := false
-			for _, s := range steps {
-				if s.Type == "builtin" {
-					removed = true
-					continue
-				}
-				next = append(next, s)
-			}
-			if !removed {
-				continue
+		hasBuiltin := false
+		for _, s := range steps {
+			if s.Type == "builtin" {
+				hasBuiltin = true
+				break
 			}
 		}
-		b, err := json.Marshal(next)
-		if err != nil {
+		if hasBuiltin {
 			continue
 		}
-		if string(b) == t.Steps {
+		next := append(append(builtinPreSteps(), steps...), builtinPostSteps()...)
+		b, err := json.Marshal(next)
+		if err != nil {
 			continue
 		}
 		model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", t.ID).Update("steps", string(b))

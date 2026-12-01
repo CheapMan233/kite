@@ -193,25 +193,16 @@ kubectl -n "$NS" get svc web-client web`,
 	}
 }
 
-// SeedScripts 把内置脚本写入脚本库（按名字幂等 upsert，不覆盖用户自建脚本）。
+// SeedScripts 只在脚本库里还没有内置脚本时初始化一次。
+// 之后完全交给用户：改名、改内容都不会被重启覆盖，也不会因为改名而重新插一条。
 func SeedScripts() {
+	var count int64
+	model.DB.Model(&model.EnvScript{}).Where("builtin = ?", true).Count(&count)
+	if count > 0 {
+		return
+	}
 	for _, s := range builtinScripts() {
-		var existing model.EnvScript
-		err := model.DB.Where("name = ?", s.Name).First(&existing).Error
-		if err != nil {
-			_ = model.DB.Create(&s).Error
-			continue
-		}
-		if !existing.Builtin {
-			// 同名但用户自建：不覆盖
-			continue
-		}
-		// 内置脚本内容随代码演进，每次都刷新
-		existing.Kind = s.Kind
-		existing.Phase = s.Phase
-		existing.Description = s.Description
-		existing.Content = s.Content
-		_ = model.DB.Save(&existing).Error
+		_ = model.DB.Create(&s).Error
 	}
 }
 
@@ -302,7 +293,7 @@ func normalizeScript(req *scriptRequest) string {
 	if req.Kind != "script" && req.Kind != "sql" {
 		req.Kind = "script"
 	}
-	req.Phase = strings.TrimSpace(req.Phase)
+	// 不再限制前置/后置：脚本可被放在流程任意位置，phase 仅保留为默认值
 	if req.Phase != "pre" && req.Phase != "post" {
 		req.Phase = "post"
 	}
@@ -347,10 +338,6 @@ func UpdateScriptHandler(c *gin.Context) {
 	var s model.EnvScript
 	if err := model.DB.First(&s, id).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
-		return
-	}
-	if s.Builtin {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "内置脚本只读，不能修改"})
 		return
 	}
 	var req scriptRequest

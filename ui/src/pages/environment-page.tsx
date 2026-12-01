@@ -648,7 +648,7 @@ export function EnvironmentPage() {
               : envSection === 'envs'
                 ? '已下发的环境：按集群分页查看就绪状态、Pod 明细和访问地址，可删除环境。'
                 : envSection === 'scripts'
-                  ? '脚本库：一次下发实际执行的前置脚本、后置脚本和初始化 SQL；自建脚本可被模板直接引用。'
+                  ? '脚本库：一次下发实际执行的脚本与初始化 SQL；脚本可插在模板任意位置，也可声明参数。'
                   : '下发工单：每次下发的执行状态与完整日志。'}
           </p>
         </div>
@@ -918,7 +918,6 @@ export function EnvironmentPage() {
                 <tr>
                   <th className="px-3 py-2 text-left">名称</th>
                   <th className="w-[80px] px-3 py-2 text-left">类型</th>
-                  <th className="w-[80px] px-3 py-2 text-left">阶段</th>
                   <th className="px-3 py-2 text-left">说明</th>
                   <th className="w-[90px] px-3 py-2 text-left">来源</th>
                   <th className="w-[200px] px-3 py-2 text-right">操作</th>
@@ -933,7 +932,6 @@ export function EnvironmentPage() {
                         {s.kind === 'sql' ? 'SQL' : '脚本'}
                       </span>
                     </td>
-                    <td className="px-3 py-2 text-xs">{s.phase === 'pre' ? '前置' : '后置'}</td>
                     <td className="px-3 py-2 text-xs text-muted-foreground">{s.description || '—'}</td>
                     <td className="px-3 py-2 text-xs">
                       {s.builtin ? (
@@ -949,7 +947,6 @@ export function EnvironmentPage() {
                       <Button
                         size="sm"
                         variant="ghost"
-                        disabled={s.builtin}
                         onClick={() => openEditScript(s)}
                       >
                         编辑
@@ -959,6 +956,7 @@ export function EnvironmentPage() {
                         variant="ghost"
                         className="text-destructive"
                         disabled={s.builtin}
+                        title={s.builtin ? '内置脚本不可删除（重启会重新补回）' : undefined}
                         onClick={() => void deleteScript(s)}
                       >
                         删除
@@ -978,9 +976,8 @@ export function EnvironmentPage() {
           <DialogHeader>
             <DialogTitle>{scriptView?.name}</DialogTitle>
             <DialogDescription>
-              {scriptView?.kind === 'sql' ? 'SQL' : '脚本'} ·{' '}
-              {scriptView?.phase === 'pre' ? '前置' : '后置'}
-              {scriptView?.builtin ? ' · 内置只读（由服务端下发时自动执行）' : ' · 自建'}
+              {scriptView?.kind === 'sql' ? 'SQL' : '脚本'}
+              {scriptView?.builtin ? ' · 内置脚本（可改名/改内容）' : ' · 自建'}
             </DialogDescription>
           </DialogHeader>
           {scriptView?.description && (
@@ -1023,33 +1020,18 @@ export function EnvironmentPage() {
               onChange={(e) => setScriptForm((f) => ({ ...f, name: e.target.value }))}
               placeholder="例如 清理过期数据"
             />
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-2">
-                <Label>类型</Label>
-                <select
-                  className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
-                  value={scriptForm.kind}
-                  onChange={(e) =>
-                    setScriptForm((f) => ({ ...f, kind: e.target.value as 'script' | 'sql' }))
-                  }
-                >
-                  <option value="script">脚本（shell）</option>
-                  <option value="sql">SQL</option>
-                </select>
-              </div>
-              <div className="space-y-2">
-                <Label>阶段</Label>
-                <select
-                  className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
-                  value={scriptForm.phase}
-                  onChange={(e) =>
-                    setScriptForm((f) => ({ ...f, phase: e.target.value as 'pre' | 'post' }))
-                  }
-                >
-                  <option value="pre">前置</option>
-                  <option value="post">后置</option>
-                </select>
-              </div>
+            <div className="space-y-2">
+              <Label>类型</Label>
+              <select
+                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                value={scriptForm.kind}
+                onChange={(e) =>
+                  setScriptForm((f) => ({ ...f, kind: e.target.value as 'script' | 'sql' }))
+                }
+              >
+                <option value="script">脚本（shell）</option>
+                <option value="sql">SQL</option>
+              </select>
             </div>
             <Label>说明</Label>
             <Input
@@ -1387,11 +1369,20 @@ export function EnvironmentPage() {
                 </div>
 
                 {s.type === 'builtin' ? (
-                  <p className="rounded-md bg-muted/40 p-2 text-xs text-muted-foreground">
-                    由服务端执行，具体命令与 SQL 可在「脚本管理」里查看（
-                    <span className="font-mono">{s.builtin}</span>
-                    ）。删除此步骤即跳过该动作。
-                  </p>
+                  <div className="space-y-2">
+                    <div className="space-y-1">
+                      <span className="text-xs text-muted-foreground">步骤名称（可改，仅影响显示）</span>
+                      <Input
+                        value={s.name}
+                        onChange={(e) => updateStep(i, { name: e.target.value })}
+                      />
+                    </div>
+                    <p className="rounded-md bg-muted/40 p-2 text-xs text-muted-foreground">
+                      由服务端执行，具体命令与 SQL 可在「脚本管理」里查看（
+                      <span className="font-mono">{s.builtin}</span>
+                      ）。删除此步骤即跳过该动作，位置可任意调整。
+                    </p>
+                  </div>
                 ) : s.type === 'helm' ? (
                   <div className="space-y-2">
                     <div className="space-y-1">
