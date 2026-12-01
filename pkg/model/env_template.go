@@ -18,9 +18,11 @@ type EnvironmentTemplate struct {
 
 // TemplateStep 是模板中的一步。
 type TemplateStep struct {
-	// Type: helm | script | sql
+	// Type: helm | script | sql | builtin
 	Type string `json:"type"`
-	Name string `json:"name"`
+	// Builtin 是内置动作的 key（Type=builtin 时使用），由服务端执行，内容见「脚本管理」
+	Builtin string `json:"builtin"`
+	Name    string `json:"name"`
 	// helm 字段
 	Project   string `json:"project"`
 	Chart     string `json:"chart"`

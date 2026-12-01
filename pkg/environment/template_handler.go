@@ -214,6 +214,15 @@ func ProvisionTemplateHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "模板没有任何步骤"})
 		return
 	}
+	// 未显式指定命名空间时，退回到第一个步骤的命名空间（内置动作/收尾步骤都依赖它）
+	if ns == "" {
+		for _, s := range steps {
+			if s.Namespace != "" {
+				ns = s.Namespace
+				break
+			}
+		}
+	}
 	if ns != "" && !isSafeEnvName(ns) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "命名空间名不合法"})
 		return
@@ -338,24 +347,53 @@ func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []
 			} else {
 				okCount++
 			}
+		case "builtin":
+			if step.Builtin == "" {
+				logf(log, "  跳过：缺少内置动作 key")
+				continue
+			}
+			targetNS := step.Namespace
+			if targetNS == "" {
+				targetNS = ns
+			}
+			if targetNS == "" {
+				failures++
+				logf(log, "  失败: 未指定命名空间")
+				continue
+			}
+			if err := runBuiltinStep(ctx, cs, targetNS, step.Builtin, log); err != nil {
+				failures++
+				logf(log, "  失败: 内置动作执行失败: %v", err)
+			} else {
+				okCount++
+			}
 		default:
 			failures++
 			logf(log, "  未知步骤类型: %s", step.Type)
 		}
 	}
-	// 隔离环境：补齐中间件、业务库、RBAC、hostAliases、Kafka topic、端口等收尾
-	helmNS := ""
+	// 模板里已有 builtin 步骤时，收尾动作由步骤本身驱动，不再重复执行旧的隐式收尾
+	hasBuiltinStep := false
 	for _, s := range steps {
-		if s.Type == "helm" && s.Namespace != "" {
-			helmNS = s.Namespace
+		if s.Type == "builtin" {
+			hasBuiltinStep = true
 			break
 		}
 	}
-	if helmNS == "" {
-		helmNS = ns
-	}
-	if helmNS != "" {
-		provisionEnvironmentAfterInstall(ctx, cs, helmNS, log)
+	if !hasBuiltinStep {
+		helmNS := ""
+		for _, s := range steps {
+			if s.Type == "helm" && s.Namespace != "" {
+				helmNS = s.Namespace
+				break
+			}
+		}
+		if helmNS == "" {
+			helmNS = ns
+		}
+		if helmNS != "" {
+			provisionEnvironmentAfterInstall(ctx, cs, helmNS, log)
+		}
 	}
 	logf(log, "== 模板执行完成：成功 %d 步，失败 %d 步 ==", okCount, failures)
 	if failures > 0 {
@@ -410,7 +448,9 @@ func sanitizeName(s string) string {
 }
 
 // SeedTemplates 首次运行时为两种内置形态各创建一个模板（不覆盖已有数据）。
+// 之后每次启动都会把内置步骤补齐到还没有内置步骤的模板里。
 func SeedTemplates() {
+	defer ensureBuiltinSteps()
 	var count int64
 	if err := model.DB.Model(&model.EnvironmentTemplate{}).Count(&count).Error; err != nil || count > 0 {
 		return

@@ -19,13 +19,15 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 
 interface TemplateStep {
-  type: 'helm' | 'script' | 'sql'
+  type: 'helm' | 'script' | 'sql' | 'builtin'
   name: string
   project: string
   chart: string
   version: string
   namespace: string
   script: string
+  /** type=builtin 时的内置动作 key，由服务端执行 */
+  builtin?: string
 }
 
 interface Template {
@@ -171,13 +173,9 @@ export function EnvironmentPage() {
     if (!silent) setLoading(true)
     setError('')
     try {
-      const [tpls, grouped, chs, imgs, tks, scrs] = await Promise.all([
+      const [tpls, grouped, tks, scrs] = await Promise.all([
         apiClient.get<Template[]>('/env-templates'),
         apiClient.get<ClusterEnvironments[]>('/envs').catch(() => [] as ClusterEnvironments[]),
-        apiClient
-          .get<{ items: RegistryChart[] }>('/charts/registry')
-          .catch(() => ({ items: [] })),
-        apiClient.get<RepoInfo[]>('/registry/repositories').catch(() => []),
         apiClient.get<DeployTask[]>('/deploy-tasks').catch(() => []),
         apiClient.get<ScriptInfo[]>('/env-scripts').catch(() => [] as ScriptInfo[]),
       ])
@@ -186,8 +184,6 @@ export function EnvironmentPage() {
       setEnvs(groups.flatMap((g) => g.environments))
       setScripts(scrs || [])
       setTemplates(tpls || [])
-      setCharts(chs.items || [])
-      setImages(imgs || [])
       setTasks(tks || [])
     } catch (e) {
       setError((e as Error)?.message || '加载失败')
@@ -196,8 +192,26 @@ export function EnvironmentPage() {
     }
   }
 
+  // 镜像仓数据（chart 列表 / 镜像 tag）只在下发时用得到，放到后台加载，不阻塞页面首屏
+  const loadRegistry = async () => {
+    try {
+      const [chs, imgs] = await Promise.all([
+        apiClient
+          .get<{ items: RegistryChart[] }>('/charts/registry')
+          .catch(() => ({ items: [] })),
+        apiClient.get<RepoInfo[]>('/registry/repositories').catch(() => []),
+      ])
+      setCharts(chs.items || [])
+      setImages(imgs || [])
+    } catch {
+      /* 镜像仓不可用时不影响其它功能 */
+    }
+  }
+
   useEffect(() => {
     void load()
+    // 镜像仓数据后台加载，不阻塞首屏
+    void loadRegistry()
   }, [])
 
   // 环境分页取自数据本身：某集群新增一套环境后，刷新即自动出现对应分页
@@ -1214,7 +1228,16 @@ export function EnvironmentPage() {
             {steps.map((s, i) => (
               <div key={i} className="space-y-2 rounded-md border p-3">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium">第 {i + 1} 步 · {s.type}</span>
+                  <span className="text-xs font-medium">
+                    第 {i + 1} 步 ·{' '}
+                    {s.type === 'builtin'
+                      ? `内置动作（${s.name || s.builtin}）`
+                      : s.type === 'helm'
+                        ? 'Helm 部署'
+                        : s.type === 'sql'
+                          ? 'SQL'
+                          : '脚本'}
+                  </span>
                   <Button
                     size="sm"
                     variant="ghost"
@@ -1224,7 +1247,13 @@ export function EnvironmentPage() {
                   </Button>
                 </div>
 
-                {s.type === 'helm' ? (
+                {s.type === 'builtin' ? (
+                  <p className="rounded-md bg-muted/40 p-2 text-xs text-muted-foreground">
+                    由服务端执行，具体命令与 SQL 可在「脚本管理」里查看（
+                    <span className="font-mono">{s.builtin}</span>
+                    ）。删除此步骤即跳过该动作。
+                  </p>
+                ) : s.type === 'helm' ? (
                   <div className="space-y-2">
                     <div className="space-y-1">
                       <span className="text-xs text-muted-foreground">模块（部署什么）</span>

@@ -51,28 +51,43 @@ func ListAllEnvironmentsHandler(cm *cluster.ClusterManager) gin.HandlerFunc {
 			return
 		}
 		out := make([]ClusterEnvironments, 0, len(clusters))
-		for _, cl := range clusters {
+		// 各集群并行拉取：离线集群最多拖 4s，不会串行累加
+		type result struct {
+			idx  int
+			item ClusterEnvironments
+			ok   bool
+		}
+		results := make([]result, len(clusters))
+		var wg sync.WaitGroup
+		for i, cl := range clusters {
 			if !cl.Enable {
 				continue
 			}
-			item := ClusterEnvironments{Cluster: cl.Name, Environments: []EnvironmentInfo{}}
-			cs, cerr := cm.GetClientSet(cl.Name)
-			if cerr != nil {
-				// 连不上的集群跳过，避免一个离线集群拖垮整页
-				continue
+			wg.Add(1)
+			go func(i int, name string) {
+				defer wg.Done()
+				cs, cerr := cm.GetClientSet(name)
+				if cerr != nil {
+					return
+				}
+				ctx, cancel := context.WithTimeout(c.Request.Context(), 4*time.Second)
+				defer cancel()
+				envs, lerr := ListEnvironments(ctx, cs)
+				if lerr != nil || len(envs) == 0 {
+					return
+				}
+				results[i] = result{
+					idx:  i,
+					item: ClusterEnvironments{Cluster: name, Environments: envs},
+					ok:   true,
+				}
+			}(i, cl.Name)
+		}
+		wg.Wait()
+		for _, r := range results {
+			if r.ok {
+				out = append(out, r.item)
 			}
-			// 每个集群单独设上限，离线集群不会让整个请求超时
-			ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
-			envs, lerr := ListEnvironments(ctx, cs)
-			cancel()
-			if lerr != nil {
-				continue
-			}
-			if len(envs) == 0 {
-				continue
-			}
-			item.Environments = envs
-			out = append(out, item)
 		}
 		c.JSON(http.StatusOK, out)
 	}

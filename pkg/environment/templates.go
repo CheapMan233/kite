@@ -761,6 +761,7 @@ func injectHostAliases(ctx context.Context, cs *cluster.ClientSet, ns string, lo
 	}
 
 	if len(aliases) == 0 {
+		logf(log, "  跳过 hostAliases：命名空间 %s 里没有可用的中间件 Service", ns)
 		return nil
 	}
 
