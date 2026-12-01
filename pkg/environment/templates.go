@@ -458,13 +458,21 @@ func exposeServices(ctx context.Context, cs *cluster.ClientSet, ns, env string, 
 			logf(log, "  已创建 web-client NodePort Service (http:80/https:443)")
 		}
 	}
-	// web(TBOS) 若已存在则改 NodePort
-	if s, err := cli.CoreV1().Services(ns).Get(ctx, "web", metav1.GetOptions{}); err == nil && s != nil {
-		if s.Spec.Type != corev1.ServiceTypeNodePort {
-			s.Spec.Type = corev1.ServiceTypeNodePort
-			if _, err := cli.CoreV1().Services(ns).Update(ctx, s, metav1.UpdateOptions{}); err != nil {
-				logf(log, "  web 改 NodePort 失败: %v", err)
-			}
+	// chart 渲染出来的 Service 统一是 ClusterIP（nodePort 被剔除），这里把对外入口逐个改成 NodePort：
+	// PESS web -> web-client，TBOS web -> web
+	for _, name := range []string{"web-client", "web"} {
+		s, err := cli.CoreV1().Services(ns).Get(ctx, name, metav1.GetOptions{})
+		if err != nil || s == nil {
+			continue
+		}
+		if s.Spec.Type == corev1.ServiceTypeNodePort {
+			continue
+		}
+		s.Spec.Type = corev1.ServiceTypeNodePort
+		if _, err := cli.CoreV1().Services(ns).Update(ctx, s, metav1.UpdateOptions{}); err != nil {
+			logf(log, "  %s 改 NodePort 失败: %v", name, err)
+		} else {
+			logf(log, "  %s 已改为 NodePort", name)
 		}
 	}
 	// mediamtx Service（chart 可能只建了 Deployment）：用 Deployment 自身的 selector

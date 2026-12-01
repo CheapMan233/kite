@@ -43,6 +43,50 @@ type EnvironmentInfo struct {
 	Ready     int    `json:"ready"`
 	Total     int    `json:"total"`
 	Healthy   bool   `json:"healthy"`
+	// 对外访问地址（NodePort + 节点 IP），PESS web 走 web-client，TBOS web 走 web
+	WebURL  string `json:"webUrl,omitempty"`
+	TbosURL string `json:"tbosUrl,omitempty"`
+}
+
+// clusterNodeIP 取一个可直接访问的节点 IP：优先与集群标识一致的节点，否则取第一个 Ready 节点。
+func clusterNodeIP(ctx context.Context, cs *cluster.ClientSet) string {
+	nodes, err := cs.K8sClient.ClientSet.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return ""
+	}
+	fallback := ""
+	for _, n := range nodes.Items {
+		for _, a := range n.Status.Addresses {
+			if a.Type != corev1.NodeInternalIP {
+				continue
+			}
+			if a.Address == cs.Name {
+				return a.Address
+			}
+			if fallback == "" {
+				fallback = a.Address
+			}
+		}
+	}
+	return fallback
+}
+
+// serviceNodePortURL 返回 NodePort Service 第一个可用端口的对外地址（非 NodePort 或未分配端口则返回空）。
+func serviceNodePortURL(ctx context.Context, cs *cluster.ClientSet, ns, svc, scheme, nodeIP string) string {
+	if nodeIP == "" {
+		return ""
+	}
+	s, err := cs.K8sClient.ClientSet.CoreV1().Services(ns).Get(ctx, svc, metav1.GetOptions{})
+	if err != nil || s.Spec.Type != corev1.ServiceTypeNodePort {
+		return ""
+	}
+	for _, p := range s.Spec.Ports {
+		if p.NodePort == 0 {
+			continue
+		}
+		return fmt.Sprintf("%s://%s:%d", scheme, nodeIP, p.NodePort)
+	}
+	return ""
 }
 
 // EnvironmentPod 是环境里单个 Pod 的就绪/异常信息。
@@ -104,6 +148,7 @@ func ListEnvironments(ctx context.Context, cs *cluster.ClientSet) ([]Environment
 		return nil, err
 	}
 	var out []EnvironmentInfo
+	nodeIP := clusterNodeIP(ctx, cs)
 	for _, ns := range nsList.Items {
 		if !strings.HasPrefix(ns.Name, "pess-") {
 			continue
@@ -132,6 +177,8 @@ func ListEnvironments(ctx context.Context, cs *cluster.ClientSet) ([]Environment
 			Ready:     ready,
 			Total:     total,
 			Healthy:   total > 0 && ready == total,
+			WebURL:    serviceNodePortURL(ctx, cs, ns.Name, "web-client", "http", nodeIP),
+			TbosURL:   serviceNodePortURL(ctx, cs, ns.Name, "web", "http", nodeIP),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Namespace < out[j].Namespace })

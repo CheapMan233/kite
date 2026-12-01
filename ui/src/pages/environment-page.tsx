@@ -55,6 +55,10 @@ interface EnvironmentInfo {
   ready: number
   total: number
   healthy: boolean
+  /** PESS web 对外地址（web-client NodePort） */
+  webUrl?: string
+  /** TBOS web 对外地址（web NodePort） */
+  tbosUrl?: string
 }
 
 interface EnvironmentPod {
@@ -562,6 +566,7 @@ export function EnvironmentPage() {
                   <th className="px-3 py-2 text-left">集群</th>
                   <th className="px-3 py-2 text-left">命名空间</th>
                   <th className="px-3 py-2 text-left">就绪</th>
+                  <th className="px-3 py-2 text-left">访问地址</th>
                   <th className="px-3 py-2 text-right">操作</th>
                 </tr>
               </thead>
@@ -581,6 +586,40 @@ export function EnvironmentPage() {
                       >
                         {e.ready}/{e.total}
                       </span>
+                    </td>
+                    <td className="px-3 py-2">
+                      <div className="flex flex-col gap-0.5 text-xs">
+                        {e.webUrl ? (
+                          <a
+                            href={e.webUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex w-fit items-center gap-1 font-mono text-primary hover:underline"
+                          >
+                            <span className="rounded bg-muted px-1 py-0.5 text-[10px] font-sans text-muted-foreground">
+                              PESS
+                            </span>
+                            {e.webUrl}
+                          </a>
+                        ) : (
+                          <span className="text-muted-foreground">PESS —</span>
+                        )}
+                        {e.tbosUrl ? (
+                          <a
+                            href={e.tbosUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex w-fit items-center gap-1 font-mono text-primary hover:underline"
+                          >
+                            <span className="rounded bg-muted px-1 py-0.5 text-[10px] font-sans text-muted-foreground">
+                              TBOS
+                            </span>
+                            {e.tbosUrl}
+                          </a>
+                        ) : (
+                          <span className="text-muted-foreground">TBOS —</span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-3 py-2 text-right">
                       <Button size="sm" variant="ghost" onClick={() => void openEnvPods(e)}>
