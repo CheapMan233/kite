@@ -1,6 +1,7 @@
 package environment
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -367,8 +368,23 @@ func initMySQL(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Wri
 	}
 	rootPwd := string(secret.Data["password"])
 	cmd := fmt.Sprintf(`mysql -h127.0.0.1 -uroot -p%s -e "ALTER USER 'root'@'%%' IDENTIFIED BY 'cnit'; FLUSH PRIVILEGES;"`, rootPwd)
-	if err := execInPod(ctx, cs, ns, "mysql-mysql-0", "mysql", cmd); err != nil {
-		return fmt.Errorf("重置 MySQL root 密码失败: %w", err)
+	// Pod 4/4 Ready 不等于 3306 已经监听，需要重试等待
+	var lastErr error
+	for i := 0; i < 36; i++ {
+		if err := execInPod(ctx, cs, ns, "mysql-mysql-0", "mysql", cmd); err == nil {
+			lastErr = nil
+			break
+		} else {
+			lastErr = err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
+	if lastErr != nil {
+		return fmt.Errorf("重置 MySQL root 密码失败: %w", lastErr)
 	}
 	logf(log, "  MySQL root 密码已重置为 cnit")
 	return nil
@@ -393,8 +409,22 @@ CREATE DATABASE IF NOT EXISTS workOrder CHARACTER SET utf8mb4;
 CREATE USER IF NOT EXISTS 'yjtbos'@'%' IDENTIFIED BY 'Tencent123';
 GRANT ALL PRIVILEGES ON tbos.* TO 'yjtbos'@'%';
 FLUSH PRIVILEGES;"`
-	if err := execInPod(ctx, cs, ns, "mysql-mysql-0", "mysql", cmd); err != nil {
-		return fmt.Errorf("建库失败: %w", err)
+	var lastErr error
+	for i := 0; i < 36; i++ {
+		if err := execInPod(ctx, cs, ns, "mysql-mysql-0", "mysql", cmd); err == nil {
+			lastErr = nil
+			break
+		} else {
+			lastErr = err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
+	if lastErr != nil {
+		return fmt.Errorf("建库失败: %w", lastErr)
 	}
 	logf(log, "  13 个数据库 + yjtbos 用户已创建")
 	return nil
@@ -555,6 +585,24 @@ func injectHostAliases(ctx context.Context, cs *cluster.ClientSet, ns string, lo
 // createKafkaTopics 单 broker 环境预建全部 topic（RF=1 + min.insync.replicas=1），
 // 覆盖 PESS 与 TBOS 所需，避免服务自动按 RF=3 建失败。
 func createKafkaTopics(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) {
+	// 等 Kafka 真正可连（Pod Running 不代表 9092 已监听），否则所有 topic 都会被跳过
+	ready := false
+	for i := 0; i < 36; i++ {
+		probe := "env -u JMX_PORT kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"
+		if err := execInPod(ctx, cs, ns, "kafka-kafka-combine-0", "kafka", probe); err == nil {
+			ready = true
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+	}
+	if !ready {
+		logf(log, "  警告: Kafka 未就绪，跳过 topic 预建")
+		return
+	}
 	base := []struct{ topic string; partitions int }{
 		{"alarm", 10},
 		{"gateway_log", 10},
@@ -568,18 +616,25 @@ func createKafkaTopics(ctx context.Context, cs *cluster.ClientSet, ns string, lo
 		{"SUBSYSTEM_OPERATION_LOG", 10},
 		{"TBOSADAPTER_OPERATION_LOG", 10},
 	}
+	ok := 0
 	for _, t := range base {
-		cmd := fmt.Sprintf("kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic %s --partitions %d --replication-factor 1", t.topic, t.partitions)
+		// 必须清掉 JMX_PORT，否则 kafka-topics.sh 会去连 JMX(5555) 而不是 9092
+		cmd := fmt.Sprintf("env -u JMX_PORT kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic %s --partitions %d --replication-factor 1", t.topic, t.partitions)
 		if err := execInPod(ctx, cs, ns, "kafka-kafka-combine-0", "kafka", cmd); err != nil {
 			logf(log, "  预建 Kafka topic %s 跳过: %v", t.topic, err)
 			continue
 		}
-		insync := fmt.Sprintf("kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type topics --entity-name %s --add-config min.insync.replicas=1", t.topic)
+		insync := fmt.Sprintf("env -u JMX_PORT kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type topics --entity-name %s --add-config min.insync.replicas=1", t.topic)
 		_ = execInPod(ctx, cs, ns, "kafka-kafka-combine-0", "kafka", insync)
+		ok++
 	}
-	offsets := "kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic __consumer_offsets --partitions 50 --replication-factor 1 --config cleanup.policy=compact --config segment.bytes=104857600"
-	_ = execInPod(ctx, cs, ns, "kafka-kafka-combine-0", "kafka", offsets)
-	logf(log, "  Kafka topic 预建完成（%d 个）", len(base)+1)
+	offsets := "env -u JMX_PORT kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic __consumer_offsets --partitions 50 --replication-factor 1 --config cleanup.policy=compact --config segment.bytes=104857600"
+	if err := execInPod(ctx, cs, ns, "kafka-kafka-combine-0", "kafka", offsets); err == nil {
+		_ = execInPod(ctx, cs, ns, "kafka-kafka-combine-0", "kafka",
+			"env -u JMX_PORT kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type topics --entity-name __consumer_offsets --add-config min.insync.replicas=1")
+		ok++
+	}
+	logf(log, "  Kafka topic 预建完成（%d 个成功，共 %d 个）", ok, len(base)+1)
 }
 
 // hostAliasesJSON 用字符串拼 JSON（hostAliases 数量少，可控）。
@@ -611,7 +666,19 @@ func execInPod(ctx context.Context, cs *cluster.ClientSet, ns, pod, container, c
 	if err != nil {
 		return err
 	}
-	return exec.StreamWithContext(ctx, remotecommand.StreamOptions{})
+	// 每条命令单独超时并挂 stdout/stderr，避免客户端因输出无法写出而挂死整个工单
+	cmdCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	var buf bytes.Buffer
+	err = exec.StreamWithContext(cmdCtx, remotecommand.StreamOptions{Stdout: &buf, Stderr: &buf})
+	if err != nil {
+		out := strings.TrimSpace(buf.String())
+		if out != "" {
+			return fmt.Errorf("%w: %s", err, out)
+		}
+		return err
+	}
+	return nil
 }
 
 // execSQL 在 MySQL pod 里执行一段 SQL（通过 stdin 传入，用于 tbos ddl 等模板初始化）。
