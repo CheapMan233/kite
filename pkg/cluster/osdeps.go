@@ -166,7 +166,8 @@ for deb in *.deb; do
     dpkg -i "$deb" >/dev/null 2>&1 || true
   fi
 done
-apt-get install -f -y >/dev/null 2>&1 || true
+# 离线机器上没有外网，apt 的重试会把这里拖很久：给足超时并禁止重试，装不上就交给下面的验收
+apt-get install -f -y -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 -o Acquire::Retries=0 >/dev/null 2>&1 || true
 for b in containerd docker haproxy keepalived chronyc; do
   if ! command -v "$b" >/dev/null 2>&1; then
     echo "警告: 缺少 $b"

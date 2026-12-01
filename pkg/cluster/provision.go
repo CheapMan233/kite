@@ -137,12 +137,18 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes [
 	_ = os.RemoveAll(kkWorkdir)
 	_ = os.MkdirAll(kkWorkdir, 0o755)
 	if bundle := findOfflineBundle(packageDir); bundle != "" {
-		fmt.Fprintf(logFile, "[clusterone] 解压离线二进制 %s\n", bundle)
+		fmt.Fprintf(logFile, "[clusterone] 解压离线二进制+系统镜像 %s\n", bundle)
+		// images/ 必须一起解：否则 kk 会去仓库拉 pause / kube-apiserver 等系统镜像（且走 https 而失败）
 		extract := exec.Command("tar", "xzf", bundle, "-C", kkWorkdir,
-			"cni", "containerd", "cri-dockerd", "crictl", "docker", "etcd", "helm", "kube", "registry", "runc")
+			"cni", "containerd", "cri-dockerd", "crictl", "docker", "etcd", "helm", "images", "kube", "registry", "runc")
 		extract.Stdout = logFile
 		extract.Stderr = logFile
-		_ = extract.Run()
+		if err := extract.Run(); err != nil {
+			fmt.Fprintf(logFile, "[clusterone] 解压离线包失败: %v\n", err)
+		}
+		if out, err := exec.Command("sh", "-c", fmt.Sprintf("ls -1 %s | tr '\\n' ' '", kkWorkdir)).CombinedOutput(); err == nil {
+			fmt.Fprintf(logFile, "[clusterone] 离线包内容: %s\n", strings.TrimSpace(string(out)))
+		}
 	} else {
 		fmt.Fprintf(logFile, "[clusterone] 未找到离线二进制包，kk 将尝试联网下载\n")
 	}
@@ -372,16 +378,6 @@ OOMScoreAdjust=-999
 [Install]
 WantedBy=multi-user.target
 UNIT
-mkdir -p /etc/containerd/certs.d/192.168.173.21
-# 交付包用节点本地仓库 registry.cnit.local:5000；config_path 指向 certs.d 后，
-# 新增仓库只需加 hosts.toml，不必再重启 containerd。
-mkdir -p /etc/containerd/certs.d/registry.cnit.local:5000
-cat > /etc/containerd/certs.d/registry.cnit.local:5000/hosts.toml <<'LOCALHOSTS'
-server = "http://registry.cnit.local:5000"
-[host."http://registry.cnit.local:5000"]
-  capabilities = ["pull", "resolve"]
-  skip_verify = true
-LOCALHOSTS
 cat > /etc/containerd/config.toml <<'CONFIG'
 version = 2
 [plugins]
@@ -396,20 +392,22 @@ version = 2
           [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
             SystemdCgroup = true
     [plugins."io.containerd.grpc.v1.cri".registry]
-      config_path = "/etc/containerd/certs.d"
       [plugins."io.containerd.grpc.v1.cri".registry.mirrors]
         [plugins."io.containerd.grpc.v1.cri".registry.mirrors."192.168.173.21"]
           endpoint = ["http://192.168.173.21"]
+        # 节点本地仓库（离线交付包用）：走明文 http，域名由 /etc/hosts 解析
+        [plugins."io.containerd.grpc.v1.cri".registry.mirrors."registry.cnit.local"]
+          endpoint = ["http://registry.cnit.local:5000"]
+        [plugins."io.containerd.grpc.v1.cri".registry.mirrors."registry.cnit.local:5000"]
+          endpoint = ["http://registry.cnit.local:5000"]
       [plugins."io.containerd.grpc.v1.cri".registry.configs]
         [plugins."io.containerd.grpc.v1.cri".registry.configs."192.168.173.21".tls]
           insecure_skip_verify = true
+        [plugins."io.containerd.grpc.v1.cri".registry.configs."registry.cnit.local".tls]
+          insecure_skip_verify = true
+        [plugins."io.containerd.grpc.v1.cri".registry.configs."registry.cnit.local:5000".tls]
+          insecure_skip_verify = true
 CONFIG
-cat > /etc/containerd/certs.d/192.168.173.21/hosts.toml <<'HOSTS'
-server = "http://192.168.173.21"
-[host."http://192.168.173.21"]
-  capabilities = ["pull", "resolve"]
-  skip_verify = true
-HOSTS
 systemctl daemon-reload
 systemctl enable --now containerd
 sleep 3
