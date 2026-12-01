@@ -15,6 +15,9 @@ type EnvScript struct {
 	Phase       string `gorm:"size:16;index" json:"phase"`
 	Description string `json:"description"`
 	Content     string `gorm:"type:longtext" json:"content"`
+	// Params 声明脚本参数：JSON 数组 [{"key","label","default","required"}]。
+	// 内容里用 {{key}} 占位，下发时由模板步骤填值替换。
+	Params string `gorm:"type:text" json:"-"`
 	// Builtin=true 只读：由服务端内置执行，不可编辑/删除
 	Builtin   bool      `gorm:"index" json:"builtin"`
 	CreatedAt time.Time `json:"createdAt"`

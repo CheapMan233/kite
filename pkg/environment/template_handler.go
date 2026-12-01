@@ -302,6 +302,30 @@ func GetDeployTaskHandler(c *gin.Context) {
 }
 
 // runTemplate 按顺序执行模板步骤。helm 部署、sql 在 MySQL 里执行、script 用 Job 执行。
+// renderStepBody 把脚本/SQL 里的 {{key}} 替换成步骤参数值（未提供的保持原样）。
+func renderStepBody(body string, params map[string]string) string {
+	if len(params) == 0 || !strings.Contains(body, "{{") {
+		return body
+	}
+	for k, v := range params {
+		body = strings.ReplaceAll(body, "{{"+k+"}}", v)
+	}
+	return body
+}
+
+// unresolvedPlaceholder 返回第一个没被替换掉的 {{...}}（诊断用），没有则返回空串。
+func unresolvedPlaceholder(body string) string {
+	i := strings.Index(body, "{{")
+	if i < 0 {
+		return ""
+	}
+	j := strings.Index(body[i:], "}}")
+	if j < 0 {
+		return ""
+	}
+	return body[i : i+j+2]
+}
+
 func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []model.TemplateStep, log io.Writer) error {
 	failures := 0
 	okCount := 0
@@ -337,7 +361,11 @@ func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []
 			if strings.TrimSpace(step.Script) == "" {
 				continue
 			}
-			if err := execSQL(ctx, cs, ns, step.Script, log); err != nil {
+			body := renderStepBody(step.Script, step.Params)
+			if left := unresolvedPlaceholder(body); left != "" {
+				logf(log, "  警告: 占位符 %s 未填值", left)
+			}
+			if err := execSQL(ctx, cs, ns, body, log); err != nil {
 				failures++
 				logf(log, "  失败: SQL 执行失败: %v", err)
 			} else {
@@ -347,7 +375,11 @@ func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []
 			if strings.TrimSpace(step.Script) == "" {
 				continue
 			}
-			if err := runShellJob(ctx, cs, ns, step.Name, step.Script); err != nil {
+			body := renderStepBody(step.Script, step.Params)
+			if left := unresolvedPlaceholder(body); left != "" {
+				logf(log, "  警告: 占位符 %s 未填值", left)
+			}
+			if err := runShellJob(ctx, cs, ns, step.Name, body); err != nil {
 				failures++
 				logf(log, "  失败: 脚本作业创建失败: %v", err)
 			} else {

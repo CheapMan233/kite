@@ -1,13 +1,45 @@
 package environment
 
 import (
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/zxh326/kite/pkg/model"
 )
+
+// normalizeParams 去掉空 key、去重，并校验 key 只能是字母数字下划线（才能作为 {{key}} 占位符）。
+func normalizeParams(in []scriptParam) []scriptParam {
+	out := make([]scriptParam, 0, len(in))
+	seen := map[string]bool{}
+	for _, p := range in {
+		k := strings.TrimSpace(p.Key)
+		if k == "" || seen[k] {
+			continue
+		}
+		ok := true
+		for _, r := range k {
+			if r == '_' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+				continue
+			}
+			ok = false
+			break
+		}
+		if !ok {
+			continue
+		}
+		seen[k] = true
+		p.Key = k
+		if strings.TrimSpace(p.Label) == "" {
+			p.Label = k
+		}
+		out = append(out, p)
+	}
+	return out
+}
 
 // 内置脚本的内容：与 provisionEnvironmentAfterInstall 里实际执行的动作保持一致，
 // 目的是让「脚本管理」页面能看见一次下发到底跑了哪些前置/后置脚本和 SQL。
@@ -184,11 +216,48 @@ func SeedScripts() {
 }
 
 type scriptRequest struct {
-	Name        string `json:"name"`
-	Kind        string `json:"kind"`
-	Phase       string `json:"phase"`
-	Description string `json:"description"`
-	Content     string `json:"content"`
+	Name        string        `json:"name"`
+	Kind        string        `json:"kind"`
+	Phase       string        `json:"phase"`
+	Description string        `json:"description"`
+	Content     string        `json:"content"`
+	Params      []scriptParam `json:"params"`
+}
+
+type scriptParam struct {
+	Key      string `json:"key"`
+	Label    string `json:"label"`
+	Default  string `json:"default"`
+	Required bool   `json:"required"`
+}
+
+// scriptResponse 把 Params 从 JSON 字符串还原成数组返回给前端。
+type scriptResponse struct {
+	ID          uint          `json:"id"`
+	Name        string        `json:"name"`
+	Kind        string        `json:"kind"`
+	Phase       string        `json:"phase"`
+	Description string        `json:"description"`
+	Content     string        `json:"content"`
+	Params      []scriptParam `json:"params"`
+	Builtin     bool          `json:"builtin"`
+	CreatedAt   time.Time     `json:"createdAt"`
+	UpdatedAt   time.Time     `json:"updatedAt"`
+}
+
+func toScriptResponse(s model.EnvScript) scriptResponse {
+	params := []scriptParam{}
+	if strings.TrimSpace(s.Params) != "" {
+		_ = json.Unmarshal([]byte(s.Params), &params)
+	}
+	if params == nil {
+		params = []scriptParam{}
+	}
+	return scriptResponse{
+		ID: s.ID, Name: s.Name, Kind: s.Kind, Phase: s.Phase,
+		Description: s.Description, Content: s.Content, Params: params,
+		Builtin: s.Builtin, CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt,
+	}
 }
 
 // ListScriptsHandler GET /env-scripts
@@ -202,7 +271,11 @@ func ListScriptsHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, list)
+	out := make([]scriptResponse, 0, len(list))
+	for _, s := range list {
+		out = append(out, toScriptResponse(s))
+	}
+	c.JSON(http.StatusOK, out)
 }
 
 // GetScriptHandler GET /env-scripts/:id
@@ -217,7 +290,7 @@ func GetScriptHandler(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, s)
+	c.JSON(http.StatusOK, toScriptResponse(s))
 }
 
 func normalizeScript(req *scriptRequest) string {
@@ -254,11 +327,14 @@ func CreateScriptHandler(c *gin.Context) {
 		Name: req.Name, Kind: req.Kind, Phase: req.Phase,
 		Description: req.Description, Content: req.Content,
 	}
+	if b, err := json.Marshal(normalizeParams(req.Params)); err == nil {
+		s.Params = string(b)
+	}
 	if err := model.DB.Create(&s).Error; err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "创建失败（脚本名可能已存在）: " + err.Error()})
 		return
 	}
-	c.JSON(http.StatusCreated, s)
+	c.JSON(http.StatusCreated, toScriptResponse(s))
 }
 
 // UpdateScriptHandler PUT /env-scripts/:id
@@ -288,11 +364,14 @@ func UpdateScriptHandler(c *gin.Context) {
 	}
 	s.Name, s.Kind, s.Phase = req.Name, req.Kind, req.Phase
 	s.Description, s.Content = req.Description, req.Content
+	if b, err := json.Marshal(normalizeParams(req.Params)); err == nil {
+		s.Params = string(b)
+	}
 	if err := model.DB.Save(&s).Error; err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, s)
+	c.JSON(http.StatusOK, toScriptResponse(s))
 }
 
 // DeleteScriptHandler DELETE /env-scripts/:id

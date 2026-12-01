@@ -28,6 +28,8 @@ interface TemplateStep {
   script: string
   /** type=builtin 时的内置动作 key，由服务端执行 */
   builtin?: string
+  /** script/sql 步骤的占位符取值（{{key}} 会被替换） */
+  params?: Record<string, string>
 }
 
 interface Template {
@@ -72,6 +74,14 @@ interface ClusterEnvironments {
   error?: string
 }
 
+/** 脚本参数声明 */
+interface ScriptParam {
+  key: string
+  label: string
+  default: string
+  required: boolean
+}
+
 /** 脚本库中的一条脚本/SQL */
 interface ScriptInfo {
   id: number
@@ -80,6 +90,7 @@ interface ScriptInfo {
   phase: 'pre' | 'post'
   description: string
   content: string
+  params: ScriptParam[]
   builtin: boolean
 }
 
@@ -130,6 +141,7 @@ export function EnvironmentPage() {
     phase: 'post' as 'pre' | 'post',
     description: '',
     content: '',
+    params: [] as ScriptParam[],
   })
   const [savingScript, setSavingScript] = useState(false)
   const [tasks, setTasks] = useState<DeployTask[]>([])
@@ -383,7 +395,14 @@ export function EnvironmentPage() {
   }
 
   const openCreateScript = () => {
-    setScriptForm({ name: '', kind: 'script', phase: 'post', description: '', content: '' })
+    setScriptForm({
+      name: '',
+      kind: 'script',
+      phase: 'post',
+      description: '',
+      content: '',
+      params: [],
+    })
     setScriptEdit({
       id: 0,
       name: '',
@@ -391,6 +410,7 @@ export function EnvironmentPage() {
       phase: 'post',
       description: '',
       content: '',
+      params: [],
       builtin: false,
     })
   }
@@ -402,6 +422,7 @@ export function EnvironmentPage() {
       phase: s.phase,
       description: s.description,
       content: s.content,
+      params: s.params || [],
     })
     setScriptEdit(s)
   }
@@ -939,6 +960,22 @@ export function EnvironmentPage() {
           {scriptView?.description && (
             <p className="text-sm text-muted-foreground">{scriptView.description}</p>
           )}
+          {scriptView && scriptView.params && scriptView.params.length > 0 && (
+            <div className="rounded-md border p-2 text-xs">
+              <div className="mb-1 text-muted-foreground">参数（内容里用 {'{{key}}'} 占位）</div>
+              <div className="flex flex-wrap gap-x-4 gap-y-1">
+                {scriptView.params.map((p) => (
+                  <span key={p.key} className="font-mono">
+                    {`{{${p.key}}}`}
+                    <span className="ml-1 font-sans text-muted-foreground">
+                      {p.label}
+                      {p.default ? `（默认 ${p.default}）` : ''}
+                    </span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
           <pre className="max-h-[55vh] overflow-auto rounded-md border bg-muted/40 p-3 text-xs leading-relaxed">
             {scriptView?.content}
           </pre>
@@ -994,6 +1031,82 @@ export function EnvironmentPage() {
               onChange={(e) => setScriptForm((f) => ({ ...f, description: e.target.value }))}
               placeholder="一句话说明这条脚本做什么"
             />
+            <div className="flex items-center justify-between">
+              <Label>参数（内容里用 {'{{key}}'} 占位）</Label>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  setScriptForm((f) => ({
+                    ...f,
+                    params: [...f.params, { key: '', label: '', default: '', required: false }],
+                  }))
+                }
+              >
+                <Plus className="mr-1 size-3.5" />
+                加参数
+              </Button>
+            </div>
+            {scriptForm.params.length === 0 ? (
+              <p className="text-xs text-muted-foreground">
+                没有参数。加参数后可在插入模板步骤时填值。
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {scriptForm.params.map((p, pi) => (
+                  <div key={pi} className="grid grid-cols-[1fr_1fr_1fr_auto] items-center gap-2">
+                    <Input
+                      placeholder="key，如 NS"
+                      value={p.key}
+                      onChange={(e) =>
+                        setScriptForm((f) => ({
+                          ...f,
+                          params: f.params.map((x, i) =>
+                            i === pi ? { ...x, key: e.target.value } : x
+                          ),
+                        }))
+                      }
+                    />
+                    <Input
+                      placeholder="显示名"
+                      value={p.label}
+                      onChange={(e) =>
+                        setScriptForm((f) => ({
+                          ...f,
+                          params: f.params.map((x, i) =>
+                            i === pi ? { ...x, label: e.target.value } : x
+                          ),
+                        }))
+                      }
+                    />
+                    <Input
+                      placeholder="默认值"
+                      value={p.default}
+                      onChange={(e) =>
+                        setScriptForm((f) => ({
+                          ...f,
+                          params: f.params.map((x, i) =>
+                            i === pi ? { ...x, default: e.target.value } : x
+                          ),
+                        }))
+                      }
+                    />
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() =>
+                        setScriptForm((f) => ({
+                          ...f,
+                          params: f.params.filter((_, i) => i !== pi),
+                        }))
+                      }
+                    >
+                      <Trash2 className="size-3.5" />
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
             <Label>内容</Label>
             <textarea
               className="h-64 w-full rounded-md border border-input bg-background p-3 font-mono text-xs"
@@ -1329,7 +1442,11 @@ export function EnvironmentPage() {
                         onChange={(e) => {
                           const picked = scripts.find((x) => String(x.id) === e.target.value)
                           if (!picked) return
-                          updateStep(i, { script: picked.content })
+                          const params: Record<string, string> = {}
+                          for (const p of picked.params || []) {
+                            params[p.key] = p.default || ''
+                          }
+                          updateStep(i, { script: picked.content, params })
                         }}
                       >
                         <option value="">从脚本库插入…</option>
@@ -1349,6 +1466,30 @@ export function EnvironmentPage() {
                       value={s.script}
                       onChange={(e) => updateStep(i, { script: e.target.value })}
                     />
+                    {s.params && Object.keys(s.params).length > 0 && (
+                      <div className="rounded-md border bg-muted/30 p-2">
+                        <div className="mb-1 text-xs text-muted-foreground">
+                          参数取值（替换内容里的 {'{{key}}'}）
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          {Object.entries(s.params).map(([k, v]) => (
+                            <div key={k} className="space-y-1">
+                              <span className="font-mono text-xs text-muted-foreground">
+                                {`{{${k}}}`}
+                              </span>
+                              <Input
+                                value={v}
+                                onChange={(e) =>
+                                  updateStep(i, {
+                                    params: { ...(s.params || {}), [k]: e.target.value },
+                                  })
+                                }
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

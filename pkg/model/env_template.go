@@ -30,6 +30,8 @@ type TemplateStep struct {
 	Namespace string `json:"namespace"`
 	// script / sql 字段
 	Script string `json:"script"`
+	// Params 是 script/sql 步骤的占位符取值：内容里的 {{key}} 会被替换成对应值
+	Params map[string]string `json:"params,omitempty"`
 }
 
 // DeployTask 是一次模板下发工单：记录目标集群、命名空间、状态、日志。
