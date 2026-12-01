@@ -459,7 +459,32 @@ func exposeServices(ctx context.Context, cs *cluster.ClientSet, ns, env string, 
 	logf(log, "  web-client / web / mediamtx 端口已处理")
 }
 
-// restartDeployments 滚动重启所有 Deployment，让 hostAliases / 配置生效。
+// provisionEnvironmentAfterInstall 补齐隔离环境的全套收尾，与参考下发脚本保持一致：
+// 中间件（MySQL/ES/Kafka/TDengine/Redis）-> 11 个业务库 -> RBAC -> hostAliases -> Kafka topic -> 端口。
+func provisionEnvironmentAfterInstall(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) {
+	// 收尾阶段可能涉及中间件就绪等待，给整体加超时，避免 exec 卡死导致工单悬住
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Minute)
+	defer cancel()
+	logf(log, "[中间件] %s", ns)
+	if err := applyManifests(ctx, cs, ns, middlewareManifests(ns)); err != nil {
+		logf(log, "  警告: 中间件下发失败: %v", err)
+	} else {
+		if err := initMySQL(ctx, cs, ns, log); err != nil {
+			logf(log, "  警告: MySQL 初始化失败: %v", err)
+		}
+		if err := initDatabases(ctx, cs, ns, log); err != nil {
+			logf(log, "  警告: 业务库初始化失败: %v", err)
+		}
+	}
+	logf(log, "[收尾] RBAC / hostAliases / Kafka / 端口")
+	_ = applyManifests(ctx, cs, ns, rbacManifests(ns))
+	_ = injectHostAliases(ctx, cs, ns, log)
+	createKafkaTopics(ctx, cs, ns, log)
+	exposeServices(ctx, cs, ns, "", log)
+	restartDeployments(ctx, cs, ns, log)
+}
+
+
 func restartDeployments(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) {
 	cli := cs.K8sClient.ClientSet
 	deps, err := cli.AppsV1().Deployments(ns).List(ctx, metav1.ListOptions{})

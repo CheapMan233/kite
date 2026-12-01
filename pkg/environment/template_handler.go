@@ -301,6 +301,17 @@ func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []
 			logf(log, "  未知步骤类型: %s", step.Type)
 		}
 	}
+	// 隔离环境：补齐中间件、业务库、RBAC、hostAliases、Kafka topic、端口等收尾
+	helmNS := ""
+	for _, s := range steps {
+		if s.Type == "helm" && s.Namespace != "" {
+			helmNS = s.Namespace
+			break
+		}
+	}
+	if helmNS != "" {
+		provisionEnvironmentAfterInstall(ctx, cs, helmNS, log)
+	}
 	logf(log, "== 模板执行完成：成功 %d 步，失败 %d 步 ==", okCount, failures)
 	if failures > 0 {
 		return fmt.Errorf("模板执行有 %d 步失败（成功 %d 步）", failures, okCount)
