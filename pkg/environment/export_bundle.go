@@ -230,12 +230,35 @@ else
 fi
 
 echo "==> 3/3 安装 chart 到命名空间 $NAMESPACE"
+# 仓库地址不是默认值时，chart 内的引用也要跟着改，否则 pod 仍会去拉 registry.cnit.local
+CHART_DIR="$DIR/charts"
+if [ "$REGISTRY" != "registry.cnit.local:5000" ]; then
+  echo "    改写 chart 内的仓库地址为 $REGISTRY"
+  CHART_DIR="$DIR/.charts-$REGISTRY"
+  rm -rf "$CHART_DIR"; mkdir -p "$CHART_DIR"
+  for tgz in "$DIR"/charts/*.tgz; do
+    tmp="$(mktemp -d)"
+    tar xzf "$tgz" -C "$tmp"
+    grep -rl "registry.cnit.local:5000" "$tmp" 2>/dev/null | while read -r f; do
+      sed -i "s|registry.cnit.local:5000|$REGISTRY|g" "$f"
+    done
+    ( cd "$tmp" && tar czf "$CHART_DIR/$(basename "$tgz")" * )
+    rm -rf "$tmp"
+  done
+fi
+HELM_EXTRA=()
+install_chart() {  # $1=release  $2=chart 文件
+  if [ "${HELM_DRY_RUN:-0}" = "1" ]; then
+    helm template "$1" "$CHART_DIR/$2" -n "$NAMESPACE" --set namespace="$NAMESPACE" >/dev/null \
+      && echo "    [dry-run] $1 渲染通过"
+  else
+    helm upgrade --install "$1" "$CHART_DIR/$2" -n "$NAMESPACE" --create-namespace --set namespace="$NAMESPACE"
+  fi
+}
 `)
 	for _, c := range charts {
-		sh.WriteString(fmt.Sprintf(
-			`helm upgrade --install %s "$DIR/charts/%s" -n "$NAMESPACE" --create-namespace --set namespace="$NAMESPACE"
-`,
-			c.Chart, c.File))
+		sh.WriteString(fmt.Sprintf(`install_chart %s %s
+`, c.Chart, c.File))
 	}
 	sh.WriteString(`echo "==> 完成"
 `)
