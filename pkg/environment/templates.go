@@ -482,6 +482,7 @@ func provisionEnvironmentAfterInstall(ctx context.Context, cs *cluster.ClientSet
 	createKafkaTopics(ctx, cs, ns, log)
 	exposeServices(ctx, cs, ns, "", log)
 	restartDeployments(ctx, cs, ns, log)
+	syncMenus(ctx, cs, ns, log)
 }
 
 
