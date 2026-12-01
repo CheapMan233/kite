@@ -68,6 +68,17 @@ interface ClusterEnvironments {
   error?: string
 }
 
+/** 脚本库中的一条脚本/SQL */
+interface ScriptInfo {
+  id: number
+  name: string
+  kind: 'script' | 'sql'
+  phase: 'pre' | 'post'
+  description: string
+  content: string
+  builtin: boolean
+}
+
 interface EnvironmentPod {
   name: string
   phase: string
@@ -106,6 +117,17 @@ export function EnvironmentPage() {
   const [clusterEnvs, setClusterEnvs] = useState<ClusterEnvironments[]>([])
   /** 环境管理页当前查看的集群（有环境的集群才会出现分页） */
   const [envCluster, setEnvCluster] = useState('')
+  const [scripts, setScripts] = useState<ScriptInfo[]>([])
+  const [scriptView, setScriptView] = useState<ScriptInfo | null>(null)
+  const [scriptEdit, setScriptEdit] = useState<ScriptInfo | null>(null)
+  const [scriptForm, setScriptForm] = useState({
+    name: '',
+    kind: 'script' as 'script' | 'sql',
+    phase: 'post' as 'pre' | 'post',
+    description: '',
+    content: '',
+  })
+  const [savingScript, setSavingScript] = useState(false)
   const [tasks, setTasks] = useState<DeployTask[]>([])
   const [charts, setCharts] = useState<RegistryChart[]>([])
   const [images, setImages] = useState<RepoInfo[]>([])
@@ -136,8 +158,10 @@ export function EnvironmentPage() {
   const [cloning, setCloning] = useState(false)
   const [searchParams] = useSearchParams()
   const sectionParam = searchParams.get('section')
-  const envSection: 'templates' | 'envs' | 'tasks' =
-    sectionParam === 'envs' || sectionParam === 'tasks' ? sectionParam : 'templates'
+  const envSection: 'templates' | 'envs' | 'tasks' | 'scripts' =
+    sectionParam === 'envs' || sectionParam === 'tasks' || sectionParam === 'scripts'
+      ? sectionParam
+      : 'templates'
 
   const chartKey = (project: string, chart: string) => `${project}/${chart}`
 
@@ -145,7 +169,7 @@ export function EnvironmentPage() {
     if (!silent) setLoading(true)
     setError('')
     try {
-      const [tpls, grouped, chs, imgs, tks] = await Promise.all([
+      const [tpls, grouped, chs, imgs, tks, scrs] = await Promise.all([
         apiClient.get<Template[]>('/env-templates'),
         apiClient.get<ClusterEnvironments[]>('/envs').catch(() => [] as ClusterEnvironments[]),
         apiClient
@@ -153,10 +177,12 @@ export function EnvironmentPage() {
           .catch(() => ({ items: [] })),
         apiClient.get<RepoInfo[]>('/registry/repositories').catch(() => []),
         apiClient.get<DeployTask[]>('/deploy-tasks').catch(() => []),
+        apiClient.get<ScriptInfo[]>('/env-scripts').catch(() => [] as ScriptInfo[]),
       ])
       const groups = (grouped || []).filter((g) => (g.environments || []).length > 0)
       setClusterEnvs(groups)
       setEnvs(groups.flatMap((g) => g.environments))
+      setScripts(scrs || [])
       setTemplates(tpls || [])
       setCharts(chs.items || [])
       setImages(imgs || [])
@@ -329,6 +355,63 @@ export function EnvironmentPage() {
     }
   }
 
+  const openCreateScript = () => {
+    setScriptForm({ name: '', kind: 'script', phase: 'post', description: '', content: '' })
+    setScriptEdit({
+      id: 0,
+      name: '',
+      kind: 'script',
+      phase: 'post',
+      description: '',
+      content: '',
+      builtin: false,
+    })
+  }
+
+  const openEditScript = (s: ScriptInfo) => {
+    setScriptForm({
+      name: s.name,
+      kind: s.kind,
+      phase: s.phase,
+      description: s.description,
+      content: s.content,
+    })
+    setScriptEdit(s)
+  }
+
+  const saveScript = async () => {
+    if (!scriptEdit) return
+    if (!scriptForm.name.trim() || !scriptForm.content.trim()) {
+      toast.error('脚本名和内容都不能为空')
+      return
+    }
+    setSavingScript(true)
+    try {
+      if (scriptEdit.id > 0) {
+        await apiClient.put(`/env-scripts/${scriptEdit.id}`, scriptForm)
+      } else {
+        await apiClient.post('/env-scripts', scriptForm)
+      }
+      toast.success('已保存')
+      setScriptEdit(null)
+      void load(true)
+    } catch (err) {
+      toast.error((err as Error)?.message || '保存失败')
+    } finally {
+      setSavingScript(false)
+    }
+  }
+
+  const deleteScript = async (s: ScriptInfo) => {
+    try {
+      await apiClient.delete(`/env-scripts/${s.id}`)
+      toast.success('已删除脚本')
+      void load(true)
+    } catch (err) {
+      toast.error((err as Error)?.message || '删除失败')
+    }
+  }
+
   const openEnvPods = async (e: EnvironmentInfo) => {
     setEnvPods({ env: e, pods: [] })
     try {
@@ -489,14 +572,18 @@ export function EnvironmentPage() {
               ? '模板管理'
               : envSection === 'envs'
                 ? '环境管理'
-                : '工单管理'}
+                : envSection === 'scripts'
+                  ? '脚本管理'
+                  : '工单管理'}
           </h2>
           <p className="text-sm text-muted-foreground">
             {envSection === 'templates'
               ? '模板 = 有序步骤（Helm 部署 / 脚本 / SQL），可编辑、可复制、一键下发。'
               : envSection === 'envs'
                 ? '已下发的环境：按集群分页查看就绪状态、Pod 明细和访问地址，可删除环境。'
-                : '下发工单：每次下发的执行状态与完整日志。'}
+                : envSection === 'scripts'
+                  ? '脚本库：一次下发实际执行的前置脚本、后置脚本和初始化 SQL；自建脚本可被模板直接引用。'
+                  : '下发工单：每次下发的执行状态与完整日志。'}
           </p>
         </div>
         <div className="flex gap-2">
@@ -508,6 +595,12 @@ export function EnvironmentPage() {
             <Button size="sm" onClick={openCreate}>
               <Plus className="mr-1 size-3.5" />
               新建模板
+            </Button>
+          )}
+          {envSection === 'scripts' && (
+            <Button size="sm" onClick={openCreateScript}>
+              <Plus className="mr-1 size-3.5" />
+              新建脚本
             </Button>
           )}
           {envSection === 'envs' && (
@@ -703,6 +796,159 @@ export function EnvironmentPage() {
         )}
       </div>
       )}
+
+      {envSection === 'scripts' && (
+      <div className="space-y-3">
+        {scripts.length === 0 ? (
+          <p className="py-4 text-center text-sm text-muted-foreground">暂无</p>
+        ) : (
+          <div className="overflow-hidden rounded-lg border">
+            <table className="w-full text-sm">
+              <thead className="bg-muted/50 text-xs text-muted-foreground">
+                <tr>
+                  <th className="px-3 py-2 text-left">名称</th>
+                  <th className="w-[80px] px-3 py-2 text-left">类型</th>
+                  <th className="w-[80px] px-3 py-2 text-left">阶段</th>
+                  <th className="px-3 py-2 text-left">说明</th>
+                  <th className="w-[90px] px-3 py-2 text-left">来源</th>
+                  <th className="w-[200px] px-3 py-2 text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {scripts.map((s) => (
+                  <tr key={s.id} className="border-t">
+                    <td className="min-w-[180px] px-3 py-2 font-medium">{s.name}</td>
+                    <td className="px-3 py-2">
+                      <span className="rounded bg-muted px-1.5 py-0.5 text-xs">
+                        {s.kind === 'sql' ? 'SQL' : '脚本'}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 text-xs">{s.phase === 'pre' ? '前置' : '后置'}</td>
+                    <td className="px-3 py-2 text-xs text-muted-foreground">{s.description || '—'}</td>
+                    <td className="px-3 py-2 text-xs">
+                      {s.builtin ? (
+                        <span className="text-muted-foreground">内置只读</span>
+                      ) : (
+                        <span className="text-primary">自建</span>
+                      )}
+                    </td>
+                    <td className="whitespace-nowrap px-3 py-2 text-right">
+                      <Button size="sm" variant="ghost" onClick={() => setScriptView(s)}>
+                        查看
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={s.builtin}
+                        onClick={() => openEditScript(s)}
+                      >
+                        编辑
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="text-destructive"
+                        disabled={s.builtin}
+                        onClick={() => void deleteScript(s)}
+                      >
+                        删除
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+      )}
+
+      <Dialog open={!!scriptView} onOpenChange={(o) => !o && setScriptView(null)}>
+        <DialogContent className="sm:max-w-4xl">
+          <DialogHeader>
+            <DialogTitle>{scriptView?.name}</DialogTitle>
+            <DialogDescription>
+              {scriptView?.kind === 'sql' ? 'SQL' : '脚本'} ·{' '}
+              {scriptView?.phase === 'pre' ? '前置' : '后置'}
+              {scriptView?.builtin ? ' · 内置只读（由服务端下发时自动执行）' : ' · 自建'}
+            </DialogDescription>
+          </DialogHeader>
+          {scriptView?.description && (
+            <p className="text-sm text-muted-foreground">{scriptView.description}</p>
+          )}
+          <pre className="max-h-[55vh] overflow-auto rounded-md border bg-muted/40 p-3 text-xs leading-relaxed">
+            {scriptView?.content}
+          </pre>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!scriptEdit} onOpenChange={(o) => !o && setScriptEdit(null)}>
+        <DialogContent className="sm:max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>{scriptEdit && scriptEdit.id > 0 ? '编辑脚本' : '新建脚本'}</DialogTitle>
+            <DialogDescription>
+              自建脚本可保存到脚本库，并在模板的「脚本 / SQL」步骤里直接引用。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2">
+            <Label>名称</Label>
+            <Input
+              value={scriptForm.name}
+              onChange={(e) => setScriptForm((f) => ({ ...f, name: e.target.value }))}
+              placeholder="例如 清理过期数据"
+            />
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-2">
+                <Label>类型</Label>
+                <select
+                  className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                  value={scriptForm.kind}
+                  onChange={(e) =>
+                    setScriptForm((f) => ({ ...f, kind: e.target.value as 'script' | 'sql' }))
+                  }
+                >
+                  <option value="script">脚本（shell）</option>
+                  <option value="sql">SQL</option>
+                </select>
+              </div>
+              <div className="space-y-2">
+                <Label>阶段</Label>
+                <select
+                  className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                  value={scriptForm.phase}
+                  onChange={(e) =>
+                    setScriptForm((f) => ({ ...f, phase: e.target.value as 'pre' | 'post' }))
+                  }
+                >
+                  <option value="pre">前置</option>
+                  <option value="post">后置</option>
+                </select>
+              </div>
+            </div>
+            <Label>说明</Label>
+            <Input
+              value={scriptForm.description}
+              onChange={(e) => setScriptForm((f) => ({ ...f, description: e.target.value }))}
+              placeholder="一句话说明这条脚本做什么"
+            />
+            <Label>内容</Label>
+            <textarea
+              className="h-64 w-full rounded-md border border-input bg-background p-3 font-mono text-xs"
+              value={scriptForm.content}
+              onChange={(e) => setScriptForm((f) => ({ ...f, content: e.target.value }))}
+              placeholder="shell 命令或 SQL 语句"
+            />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setScriptEdit(null)}>
+              取消
+            </Button>
+            <Button disabled={savingScript} onClick={() => void saveScript()}>
+              {savingScript ? '保存中…' : '保存'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={!!envPods} onOpenChange={(o) => !o && setEnvPods(null)}>
         <DialogContent className="sm:max-w-4xl">
@@ -995,9 +1241,30 @@ export function EnvironmentPage() {
                   </div>
                 ) : (
                   <div className="space-y-1">
-                    <span className="text-xs text-muted-foreground">
-                      {s.type === 'sql' ? 'SQL 语句' : 'Shell 脚本'}
-                    </span>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs text-muted-foreground">
+                        {s.type === 'sql' ? 'SQL 语句' : 'Shell 脚本'}
+                      </span>
+                      <select
+                        className="h-7 max-w-[260px] rounded-md border border-input bg-background px-2 text-xs"
+                        value=""
+                        onChange={(e) => {
+                          const picked = scripts.find((x) => String(x.id) === e.target.value)
+                          if (!picked) return
+                          updateStep(i, { script: picked.content })
+                        }}
+                      >
+                        <option value="">从脚本库插入…</option>
+                        {scripts
+                          .filter((x) => (s.type === 'sql' ? x.kind === 'sql' : x.kind === 'script'))
+                          .map((x) => (
+                            <option key={x.id} value={x.id}>
+                              {x.name}
+                              {x.builtin ? '（内置）' : ''}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
                     <textarea
                       className="h-24 w-full rounded-md border border-input bg-background p-2 font-mono text-xs"
                       placeholder={s.type === 'sql' ? 'SQL 语句' : 'Shell 脚本'}

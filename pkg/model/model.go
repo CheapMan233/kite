@@ -105,6 +105,7 @@ func InitDB() {
 		HelmRepository{},
 		ScheduledTask{},
 		EnvironmentTemplate{},
+		EnvScript{},
 		DeployTask{},
 		RegistrySnapshot{},
 	}

@@ -5,7 +5,7 @@ import { useSidebarConfig } from '@/contexts/sidebar-config-context'
 import { CollapsibleContent } from '@radix-ui/react-collapsible'
 import { IconLayoutDashboard } from '@tabler/icons-react'
 import { CustomResourceDefinition } from 'kubernetes-types/apiextensions/v1'
-import { ChevronDown, ChevronRight, ClipboardList, Layers, Server } from 'lucide-react'
+import { ChevronDown, ChevronRight, ClipboardList, FileCode2, Layers, Server } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { Link, useLocation } from 'react-router-dom'
 
@@ -302,6 +302,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
               {[
                 { url: '/environments?section=templates', label: '模板管理', Icon: Layers },
                 { url: '/environments?section=envs', label: '环境管理', Icon: Server },
+                { url: '/environments?section=scripts', label: '脚本管理', Icon: FileCode2 },
                 { url: '/environments?section=tasks', label: '工单管理', Icon: ClipboardList },
               ].map(({ url, label, Icon }) => (
                 <SidebarMenuItem key={url}>

@@ -36,6 +36,7 @@ func setupAPIRouter(r *gin.RouterGroup, cm *cluster.ClusterManager) {
 
 	// 首次运行时种子环境模板
 	environment.SeedTemplates()
+	environment.SeedScripts()
 	// 后台预热镜像仓缓存，避免首次进镜像仓/Helm 模板页等待
 	registry.WarmCache()
 
@@ -156,6 +157,12 @@ func registerProtectedRoutes(r *gin.RouterGroup, authHandler *auth.AuthHandler, 
 	api.GET("/clusters", authHandler.RequireAuth(), cm.GetClusters)
 	// 环境管理页按集群分页：跨集群聚合（不依赖当前选中的集群）
 	api.GET("/envs", authHandler.RequireAuth(), environment.ListAllEnvironmentsHandler(cm))
+	// 脚本管理：脚本库是全局的，不绑集群
+	api.GET("/env-scripts", authHandler.RequireAuth(), environment.ListScriptsHandler)
+	api.POST("/env-scripts", authHandler.RequireAuth(), environment.CreateScriptHandler)
+	api.GET("/env-scripts/:id", authHandler.RequireAuth(), environment.GetScriptHandler)
+	api.PUT("/env-scripts/:id", authHandler.RequireAuth(), environment.UpdateScriptHandler)
+	api.DELETE("/env-scripts/:id", authHandler.RequireAuth(), environment.DeleteScriptHandler)
 
 	registryClient := registry.NewRegistry()
 	api.GET("/registry/repositories", authHandler.RequireAuth(), registryClient.ListRepositoriesHandler)
