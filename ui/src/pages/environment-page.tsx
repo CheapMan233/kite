@@ -654,6 +654,7 @@ export function EnvironmentPage() {
                             href={e.webUrl}
                             target="_blank"
                             rel="noreferrer"
+                            title="PESS 用自签名证书；浏览器提示不安全时选择「继续前往」即可"
                             className="inline-flex w-fit items-center gap-1 font-mono text-primary hover:underline"
                           >
                             <span className="rounded bg-muted px-1 py-0.5 text-[10px] font-sans text-muted-foreground">

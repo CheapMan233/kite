@@ -71,8 +71,9 @@ func clusterNodeIP(ctx context.Context, cs *cluster.ClientSet) string {
 	return fallback
 }
 
-// serviceNodePortURL 返回 NodePort Service 第一个可用端口的对外地址（非 NodePort 或未分配端口则返回空）。
-func serviceNodePortURL(ctx context.Context, cs *cluster.ClientSet, ns, svc, scheme, nodeIP string) string {
+// serviceNodePortURL 返回 NodePort Service 指定端口名的对外地址（非 NodePort 或未分配端口则返回空）。
+// portName 为空时取第一个已分配 NodePort 的端口；指定端口名不存在时同样回退到第一个。
+func serviceNodePortURL(ctx context.Context, cs *cluster.ClientSet, ns, svc, portName, scheme, nodeIP string) string {
 	if nodeIP == "" {
 		return ""
 	}
@@ -80,11 +81,20 @@ func serviceNodePortURL(ctx context.Context, cs *cluster.ClientSet, ns, svc, sch
 	if err != nil || s.Spec.Type != corev1.ServiceTypeNodePort {
 		return ""
 	}
+	format := func(port int32) string { return fmt.Sprintf("%s://%s:%d", scheme, nodeIP, port) }
 	for _, p := range s.Spec.Ports {
+		if portName != "" && p.Name != portName {
+			continue
+		}
 		if p.NodePort == 0 {
 			continue
 		}
-		return fmt.Sprintf("%s://%s:%d", scheme, nodeIP, p.NodePort)
+		return format(p.NodePort)
+	}
+	for _, p := range s.Spec.Ports {
+		if p.NodePort != 0 {
+			return format(p.NodePort)
+		}
 	}
 	return ""
 }
@@ -177,8 +187,10 @@ func ListEnvironments(ctx context.Context, cs *cluster.ClientSet) ([]Environment
 			Ready:     ready,
 			Total:     total,
 			Healthy:   total > 0 && ready == total,
-			WebURL:    serviceNodePortURL(ctx, cs, ns.Name, "web-client", "http", nodeIP),
-			TbosURL:   serviceNodePortURL(ctx, cs, ns.Name, "web", "http", nodeIP),
+			// PESS 的 nginx 在 80 端口无条件 301 到 https://$host/（丢端口），
+			// 所以对外只能给 https 的 NodePort，http 的 NodePort 点进去会连到不存在的 443
+			WebURL:  serviceNodePortURL(ctx, cs, ns.Name, "web-client", "https", "https", nodeIP),
+			TbosURL: serviceNodePortURL(ctx, cs, ns.Name, "web", "http", "http", nodeIP),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Namespace < out[j].Namespace })
