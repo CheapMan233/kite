@@ -16,7 +16,7 @@ var builtinStepNames = map[string]string{
 	"middleware":          "下发中间件（MySQL/ES/Kafka/Redis/TDengine）",
 	"middleware-mysql":          "MySQL（KubeBlocks）",
 	"middleware-kafka":          "Kafka（KubeBlocks）",
-	"middleware-redis":          "Redis 单实例",
+	"middleware-redis":          "Redis 单实例 + 哨兵",
 	"middleware-elasticsearch":  "Elasticsearch",
 	"middleware-tdengine":       "TDengine",
 	"mysql-root-password": "重置 MySQL root 密码",

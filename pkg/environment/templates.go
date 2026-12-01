@@ -150,10 +150,12 @@ type middlewareComponent struct {
 var middlewareComponents = []middlewareComponent{
 	{"middleware-mysql", "MySQL（KubeBlocks）", [][2]string{{"Cluster", "mysql"}}},
 	{"middleware-kafka", "Kafka（KubeBlocks）", [][2]string{{"Cluster", "kafka"}, {"Service", "kafka"}}},
-	// 隔离环境用单实例 Redis（Deployment + Service redis，不带哨兵）；
-	// 独立中间件模板用中心仓 middleware/redis chart（bitnami 1 master + 2 replica）。
-	{"middleware-redis", "Redis 单实例", [][2]string{
+	// 隔离环境用「单实例 Redis + 哨兵」：Redis 本身单实例，但 TBOS 的 tRPC 配置通过
+	// redis-sentinel:26379 做服务发现（REDIS_SENTINEL_ADDRS），所以哨兵必须保留。
+	{"middleware-redis", "Redis 单实例 + 哨兵", [][2]string{
 		{"Deployment", "redis"}, {"Service", "redis"},
+		{"ConfigMap", "redis-sentinel-config"},
+		{"Deployment", "redis-sentinel"}, {"Service", "redis-sentinel"},
 	}},
 	{"middleware-elasticsearch", "Elasticsearch", [][2]string{
 		{"Service", "elasticsearch"}, {"StatefulSet", "elasticsearch"},
@@ -297,6 +299,48 @@ metadata: {name: redis, namespace: __NS__}
 spec:
   selector: {app: redis}
   ports: [{port: 6379, targetPort: 6379}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: redis-sentinel-config, namespace: __NS__}
+data:
+  sentinel.conf: |
+    port 26379
+    sentinel resolve-hostnames yes
+    sentinel announce-hostnames yes
+    sentinel monitor mymaster redis.__NS__.svc.cluster.local 6379 1
+    sentinel auth-pass mymaster cnit
+    sentinel down-after-milliseconds mymaster 5000
+    sentinel failover-timeout mymaster 10000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: redis-sentinel, namespace: __NS__, labels: {app: redis-sentinel}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: redis-sentinel}}
+  template:
+    metadata: {labels: {app: redis-sentinel}}
+    spec:
+      containers:
+      - name: sentinel
+        image: registry.cnit.local:5000/bitnamilegacy/redis-sentinel:7.2.4-debian-12-r7
+        command: ["sh", "-c", "cp /etc/redis/sentinel.conf /tmp/sentinel.conf && exec redis-sentinel /tmp/sentinel.conf"]
+        ports: [{name: sentinel, containerPort: 26379}]
+        resources:
+          requests: {cpu: 100m, memory: 128Mi}
+          limits: {cpu: 200m, memory: 256Mi}
+        volumeMounts: [{name: config, mountPath: /etc/redis}]
+      volumes:
+      - name: config
+        configMap: {name: redis-sentinel-config}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: redis-sentinel, namespace: __NS__}
+spec:
+  selector: {app: redis-sentinel}
+  ports: [{name: sentinel, port: 26379, targetPort: 26379}]
 ---
 apiVersion: v1
 kind: Service
