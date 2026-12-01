@@ -309,6 +309,9 @@ func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []
 			break
 		}
 	}
+	if helmNS == "" {
+		helmNS = ns
+	}
 	if helmNS != "" {
 		provisionEnvironmentAfterInstall(ctx, cs, helmNS, log)
 	}

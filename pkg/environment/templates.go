@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/remotecommand"
+	"sigs.k8s.io/yaml"
 )
 
 // chartSpec 描述一个待下发 chart：release 名 + 中心仓项目 + chart 名。
@@ -489,6 +490,109 @@ func exposeServices(ctx context.Context, cs *cluster.ClientSet, ns, env string, 
 	logf(log, "  web-client / web / mediamtx 端口已处理")
 }
 
+// stripNodePorts 用结构化 YAML 剔除与目标集群不兼容的字段（不依赖缩进猜测，避免误删）：
+//   - Service.spec.ports[].nodePort：chart 写死的端口（80/6080/27481…）非法
+//   - Pod 模板的 nodeSelector / affinity：chart 绑死 k8s-node1，目标集群节点名不同
+//   - Pod 模板里 docker-binary 的 volume / volumeMount：containerd 节点没有 /usr/bin/docker
+func stripNodePorts(manifest string) string {
+	docs := strings.Split(manifest, "\n---\n")
+	out := make([]string, 0, len(docs))
+	for _, doc := range docs {
+		if strings.TrimSpace(doc) == "" {
+			continue
+		}
+		var obj map[string]interface{}
+		if err := yaml.Unmarshal([]byte(doc), &obj); err != nil {
+			out = append(out, doc)
+			continue
+		}
+		stripObj(obj)
+		b, err := yaml.Marshal(obj)
+		if err != nil {
+			out = append(out, doc)
+			continue
+		}
+		out = append(out, string(b))
+	}
+	return strings.Join(out, "\n---\n")
+}
+
+func stripObj(obj map[string]interface{}) {
+	kind, _ := obj["kind"].(string)
+	spec, _ := obj["spec"].(map[string]interface{})
+	if spec == nil {
+		return
+	}
+	switch kind {
+	case "Service":
+		ports, _ := spec["ports"].([]interface{})
+		for _, p := range ports {
+			if pm, ok := p.(map[string]interface{}); ok {
+				delete(pm, "nodePort")
+			}
+		}
+	case "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob":
+		tmpl, _ := spec["template"].(map[string]interface{})
+		pspec, _ := tmpl["spec"].(map[string]interface{})
+		if pspec == nil {
+			return
+		}
+		delete(pspec, "nodeSelector")
+		delete(pspec, "affinity")
+		stripDockerBinary(pspec)
+	}
+}
+
+// stripDockerBinary 移除 docker-binary 卷及其挂载引用（整卷移除，不留空 hostPath）
+func stripDockerBinary(pspec map[string]interface{}) {
+	vols, _ := pspec["volumes"].([]interface{})
+	if len(vols) > 0 {
+		kept := make([]interface{}, 0, len(vols))
+		for _, v := range vols {
+			vm, ok := v.(map[string]interface{})
+			if !ok {
+				kept = append(kept, v)
+				continue
+			}
+			if name, _ := vm["name"].(string); name == "docker-binary" {
+				continue
+			}
+			if hp, ok := vm["hostPath"].(map[string]interface{}); ok {
+				if p, _ := hp["path"].(string); strings.Contains(p, "/usr/bin/docker") {
+					continue
+				}
+			}
+			kept = append(kept, v)
+		}
+		pspec["volumes"] = kept
+	}
+	containers, _ := pspec["containers"].([]interface{})
+	for _, c := range containers {
+		cm, ok := c.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		mounts, _ := cm["volumeMounts"].([]interface{})
+		if len(mounts) == 0 {
+			continue
+		}
+		kept := make([]interface{}, 0, len(mounts))
+		for _, m := range mounts {
+			mm, ok := m.(map[string]interface{})
+			if ok {
+				if name, _ := mm["name"].(string); name == "docker-binary" {
+					continue
+				}
+				if mp, _ := mm["mountPath"].(string); strings.Contains(mp, "/usr/bin/docker") {
+					continue
+				}
+			}
+			kept = append(kept, m)
+		}
+		cm["volumeMounts"] = kept
+	}
+}
+
 // provisionEnvironmentAfterInstall 补齐隔离环境的全套收尾，与参考下发脚本保持一致：
 // 中间件（MySQL/ES/Kafka/TDengine/Redis）-> 11 个业务库 -> RBAC -> hostAliases -> Kafka topic -> 端口。
 func provisionEnvironmentAfterInstall(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) {
@@ -569,11 +673,38 @@ func injectHostAliases(ctx context.Context, cs *cluster.ClientSet, ns string, lo
 		return err
 	}
 	for _, d := range deps.Items {
-		hostAliases := append([]corev1.HostAlias{}, d.Spec.Template.Spec.HostAliases...)
-		for _, a := range aliases {
-			hostAliases = append(hostAliases, corev1.HostAlias{IP: a.ip, Hostnames: a.hosts})
+		// 按 IP 归并 hostAliases：API Server 不允许同一 IP 出现多条，重复 patch 也不能累积
+		byIP := map[string][]string{}
+		order := make([]string, 0, len(aliases))
+		add := func(ip string, hosts ...string) {
+			if ip == "" {
+				return
+			}
+			if _, ok := byIP[ip]; !ok {
+				order = append(order, ip)
+			}
+			byIP[ip] = append(byIP[ip], hosts...)
 		}
-		patch := fmt.Sprintf(`{"spec":{"template":{"spec":{"hostAliases":%s}}}}`, hostAliasesJSON(hostAliases))
+		for _, ha := range d.Spec.Template.Spec.HostAliases {
+			add(ha.IP, ha.Hostnames...)
+		}
+		for _, a := range aliases {
+			add(a.ip, a.hosts...)
+		}
+		merged := make([]corev1.HostAlias, 0, len(order))
+		for _, ip := range order {
+			seenH := map[string]bool{}
+			hosts := make([]string, 0, len(byIP[ip]))
+			for _, h := range byIP[ip] {
+				if seenH[h] {
+					continue
+				}
+				seenH[h] = true
+				hosts = append(hosts, h)
+			}
+			merged = append(merged, corev1.HostAlias{IP: ip, Hostnames: hosts})
+		}
+		patch := fmt.Sprintf(`{"spec":{"template":{"spec":{"hostAliases":%s}}}}`, hostAliasesJSON(merged))
 		if _, err := cli.AppsV1().Deployments(ns).Patch(ctx, d.Name, types.MergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil {
 			logf(log, "  hostAliases 注入 %s 失败: %v", d.Name, err)
 		}
@@ -640,9 +771,20 @@ func createKafkaTopics(ctx context.Context, cs *cluster.ClientSet, ns string, lo
 // hostAliasesJSON 用字符串拼 JSON（hostAliases 数量少，可控）。
 func hostAliasesJSON(list []corev1.HostAlias) string {
 	parts := make([]string, 0, len(list))
+	seenIP := map[string]bool{}
 	for _, h := range list {
+		// API Server 不允许同一 IP 重复出现，这里再兜一层去重
+		if h.IP == "" || seenIP[h.IP] {
+			continue
+		}
+		seenIP[h.IP] = true
 		hosts := make([]string, 0, len(h.Hostnames))
+		seenH := map[string]bool{}
 		for _, hh := range h.Hostnames {
+			if hh == "" || seenH[hh] {
+				continue
+			}
+			seenH[hh] = true
 			hosts = append(hosts, `"`+hh+`"`)
 		}
 		parts = append(parts, fmt.Sprintf(`{"ip":%q,"hostnames":[%s]}`, h.IP, strings.Join(hosts, ",")))

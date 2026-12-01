@@ -329,7 +329,18 @@ func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, proje
 	if err != nil {
 		return err
 	}
-	values := map[string]interface{}{"namespace": ns}
+	values := map[string]interface{}{
+		"namespace": ns,
+		// 部分 chart 的 Service 写死了非法 nodePort（web-client:80、collector-remote:27481、web-remote:6080 等），
+		// 统一改成 ClusterIP，对外端口由 exposeServices 按 K8s 合法区间分配
+		"service": map[string]interface{}{"type": "ClusterIP"},
+		// 目标环境要求所有服务单副本
+		"replicaCount": 1,
+		"replicas":     1,
+		// chart 里绑死了 k8s-node1 这类 selector，目标集群节点名不同会导致 Pending，统一清空
+		"nodeSelector": map[string]interface{}{},
+		"affinity":     map[string]interface{}{},
+	}
 	imageValues := map[string]interface{}{}
 	// administration chart 的镜像仓库是 admin-cluster（与 chart 名不同），且需要 middleware 命名空间（其内建 Role）
 	if imageRepo == "" && chartName == "administration" {
@@ -355,26 +366,19 @@ func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, proje
 	if len(imageValues) > 0 {
 		values["image"] = imageValues
 	}
-	// release 已存在则升级，否则全新安装（重复下发同一环境不会因“name in use”失败）
-	if existing, _ := helmutil.GetRelease(cfg, release); existing != nil {
-		if _, err := helmutil.UpgradeRelease(ctx, cfg, release, loaded, values, helmutil.UpgradeReleaseOptions{
-			Namespace:      ns,
-			Wait:           false,
-			ForceConflicts: true,
-		}); err != nil {
-			return fmt.Errorf("helm upgrade %s 失败: %w", release, err)
-		}
-		logf(log, "  ok %s/%s (upgraded)", project, chartName)
-		return nil
-	}
-	if _, err := helmutil.InstallRelease(ctx, cfg, loaded, values, helmutil.InstallReleaseOptions{
+	// 统一用 helm template 渲染、剔除 nodePort 行后再 apply：
+	// chart 里写死的 nodePort（80/6080/27481…）与 ClusterIP 类型冲突或超出合法区间，不能直接提交给 API Server
+	rel, err := helmutil.InstallRelease(ctx, cfg, loaded, values, helmutil.InstallReleaseOptions{
 		ReleaseName:     release,
 		Namespace:       ns,
 		CreateNamespace: false,
-		Wait:            false,
-		TakeOwnership:   true,
-	}); err != nil {
-		return fmt.Errorf("helm install %s 失败: %w", release, err)
+		DryRun:          true,
+	})
+	if err != nil || rel == nil || rel.Manifest == "" {
+		return fmt.Errorf("渲染 %s 失败: %v", release, err)
+	}
+	if err := applyManifests(ctx, cs, ns, stripNodePorts(rel.Manifest)); err != nil {
+		return fmt.Errorf("apply %s 失败: %w", release, err)
 	}
 	logf(log, "  ok %s/%s", project, chartName)
 	return nil
