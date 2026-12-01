@@ -33,6 +33,7 @@ type Registry struct {
 	mu         sync.Mutex
 	reposCache []RepoInfo
 	reposAt    time.Time
+	refreshing bool
 }
 
 const cacheTTL = 5 * time.Minute
@@ -45,13 +46,102 @@ func harborRepoPath(name string) string {
 	return strings.ReplaceAll(escaped, "%2f", "%252f")
 }
 
+// refreshInBackground 后台刷新缓存（单飞：同一时刻只跑一个），失败保留旧数据。
+func (r *Registry) refreshInBackground() {
+	r.mu.Lock()
+	if r.refreshing {
+		r.mu.Unlock()
+		return
+	}
+	r.refreshing = true
+	r.mu.Unlock()
+
+	go func() {
+		defer func() {
+			r.mu.Lock()
+			r.refreshing = false
+			r.mu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		repos, err := r.fetchRepositories(ctx)
+		if err != nil || len(repos) == 0 {
+			return
+		}
+		r.mu.Lock()
+		r.reposCache = repos
+		r.reposAt = time.Now()
+		r.mu.Unlock()
+		r.saveSnapshot(repos)
+	}()
+}
+
 // invalidateCache 丢掉仓库列表缓存，让下一次 ListRepositories 重新从 Harbor 拉取。
-// 导入/删除制品后必须调用，否则页面最多要等一个 cacheTTL 才看得到变化。
+// 仅在无法增量更新时使用：全量重拉要为每个仓库单独查一次制品，对用户感知很慢。
 func (r *Registry) invalidateCache() {
 	r.mu.Lock()
 	r.reposCache = nil
 	r.reposAt = time.Time{}
 	r.mu.Unlock()
+}
+
+// dropRepoFromCache 从缓存的仓库列表里摘掉一个仓库（删除后立即生效，不用全量重拉）。
+// 返回 false 表示当前没有可用缓存，调用方需要自行失效。
+func (r *Registry) dropRepoFromCache(project, name string) bool {
+	name = strings.TrimPrefix(name, project+"/")
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.reposCache == nil {
+		return false
+	}
+	out := make([]RepoInfo, 0, len(r.reposCache))
+	for _, x := range r.reposCache {
+		if x.Project == project && x.Name == name {
+			continue
+		}
+		out = append(out, x)
+	}
+	r.reposCache = out
+	return true
+}
+
+// upsertRepoIntoCache 把单个仓库的最新信息合并进缓存（导入后立即生效，不用全量重拉）。
+// 返回 false 表示没有缓存或查询失败，调用方需要自行失效。
+func (r *Registry) upsertRepoIntoCache(ctx context.Context, project, name string) bool {
+	name = strings.TrimPrefix(name, project+"/")
+	r.mu.Lock()
+	hasCache := r.reposCache != nil
+	r.mu.Unlock()
+	if !hasCache {
+		return false
+	}
+	infos := r.buildRepoInfos(ctx, project, harborRepo{Name: project + "/" + name})
+	typed := false
+	for _, i := range infos {
+		if i.Type != "unknown" {
+			typed = true
+			break
+		}
+	}
+	if !typed {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.reposCache == nil {
+		return false
+	}
+	out := make([]RepoInfo, 0, len(r.reposCache)+len(infos))
+	for _, x := range r.reposCache {
+		if x.Project == project && x.Name == name {
+			continue
+		}
+		out = append(out, x)
+	}
+	out = append(out, infos...)
+	r.reposCache = out
+	r.reposAt = time.Now()
+	return true
 }
 
 // WarmCache 在后台预取仓库列表，避免用户首次访问时等待。带重试，避开 Harbor 刚启动的抖动。
@@ -152,16 +242,24 @@ func (r *Registry) DeleteRepositoryHandler(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
-	r.invalidateCache()
+	// 增量从缓存里摘掉，避免下一次列表请求全量重拉（那会很慢）
+	if !r.dropRepoFromCache(c.Param("project"), c.Param("name")) {
+		r.invalidateCache()
+	}
 	c.JSON(http.StatusOK, gin.H{"deleted": true})
 }
 
 // ListRepositories 返回全部仓库。
+// 有缓存时永远立刻返回：即使超过 TTL 也先给旧数据，再在后台刷新（全量拉取实测约 10s，不能挡在请求里）。
 func (r *Registry) ListRepositories(ctx context.Context) ([]RepoInfo, error) {
 	r.mu.Lock()
-	if r.reposCache != nil && time.Since(r.reposAt) < cacheTTL {
+	if r.reposCache != nil {
 		out := r.reposCache
+		stale := time.Since(r.reposAt) >= cacheTTL
 		r.mu.Unlock()
+		if stale {
+			r.refreshInBackground()
+		}
 		return out, nil
 	}
 	r.mu.Unlock()

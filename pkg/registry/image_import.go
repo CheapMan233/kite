@@ -4,12 +4,14 @@ import (
 	"archive/tar"
 	"bufio"
 	"compress/gzip"
+	"context"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -76,6 +78,7 @@ func (r *Registry) ImportImageHandler(c *gin.Context) {
 	}
 
 	pushed := make([]string, 0, len(sources))
+	repoNames := make([]string, 0, len(sources))
 	for _, srcFile := range sources {
 		out, err := exec.Command("docker", "load", "-i", srcFile).CombinedOutput()
 		if err != nil {
@@ -108,14 +111,29 @@ func (r *Registry) ImportImageHandler(c *gin.Context) {
 			return
 		}
 		pushed = append(pushed, dst)
+		repoName := base
+		if i := strings.LastIndex(repoName, ":"); i >= 0 {
+			repoName = repoName[:i]
+		}
+		repoNames = append(repoNames, repoName)
 	}
 
 	resp := gin.H{"images": pushed}
 	if len(pushed) == 1 {
 		resp["image"] = pushed[0]
 	}
-	// 新仓库要立刻在页面上出现，不能等 5 分钟的列表缓存过期
-	r.invalidateCache()
+	// 增量把新仓库合进缓存；拿不到缓存/查询失败时才整表失效（整表重拉很慢）
+	updated := false
+	if len(repoNames) > 0 {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
+		for _, rn := range repoNames {
+			updated = r.upsertRepoIntoCache(ctx, project, rn) || updated
+		}
+		cancel()
+	}
+	if !updated {
+		r.invalidateCache()
+	}
 	c.JSON(http.StatusCreated, resp)
 }
 
