@@ -1477,6 +1477,21 @@ export function EnvironmentPage() {
                         onChange={(e) => updateStep(i, { name: e.target.value })}
                       />
                     </div>
+                    {s.builtin === 'middleware' && (
+                      <div className="space-y-1">
+                        <span className="text-xs text-muted-foreground">数据库类型</span>
+                        <select
+                          className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                          value={s.params?.db || 'mysql'}
+                          onChange={(e) =>
+                            updateStep(i, { params: { ...(s.params || {}), db: e.target.value } })
+                          }
+                        >
+                          <option value="mysql">MySQL（KubeBlocks）</option>
+                          <option value="tidb">TiDB（TiDB Operator）</option>
+                        </select>
+                      </div>
+                    )}
                     <p className="rounded-md bg-muted/40 p-2 text-xs text-muted-foreground">
                       由服务端执行，具体命令与 SQL 可在「脚本管理」里查看（
                       <span className="font-mono">{s.builtin}</span>

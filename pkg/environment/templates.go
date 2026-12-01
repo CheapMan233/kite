@@ -83,6 +83,43 @@ func middlewareManifests(ns string) string {
 	return rewriteManifest(strings.ReplaceAll(middlewareTpl, "__NS__", ns), ns)
 }
 
+// stripDoc 从多文档 YAML 里去掉匹配 kind + name 的那一段（用于按数据库类型取舍 mysql Cluster）。
+func stripDoc(manifest, kind, name string) string {
+	docs := strings.Split(manifest, "\n---")
+	out := make([]string, 0, len(docs))
+	for _, d := range docs {
+		if strings.Contains(d, "kind: "+kind) && strings.Contains(d, "name: "+name) {
+			continue
+		}
+		out = append(out, d)
+	}
+	return strings.Join(out, "\n---")
+}
+
+// applyMiddleware 下发中间件。db=mysql 用 KubeBlocks MySQL Cluster；
+// db=tidb 则去掉 mysql Cluster，改为下发 tidb-operator + tidb（TiDB Operator 纳管）。
+func applyMiddleware(ctx context.Context, cs *cluster.ClientSet, ns, db string, log io.Writer) error {
+	manifests := middlewareManifests(ns)
+	if db == "tidb" {
+		manifests = stripDoc(manifests, "Cluster", "mysql")
+		logf(log, "  数据库类型: TiDB（跳过 KubeBlocks MySQL）")
+	} else {
+		logf(log, "  数据库类型: MySQL（KubeBlocks）")
+	}
+	if err := applyManifests(ctx, cs, ns, manifests); err != nil {
+		return err
+	}
+	if db == "tidb" {
+		if err := installChart(ctx, cs, ns, "tidb-operator", "middleware", "tidb-operator", "v1-canary", "", "", log); err != nil {
+			return fmt.Errorf("下发 tidb-operator 失败: %w", err)
+		}
+		if err := installChart(ctx, cs, ns, "tidb", "middleware", "tidb", "0.1.0", "", "", log); err != nil {
+			return fmt.Errorf("下发 tidb 失败: %w", err)
+		}
+	}
+	return nil
+}
+
 // rbacManifests 返回 administration 的每环境独立 ClusterRole/Binding。
 func rbacManifests(ns string) string {
 	return strings.ReplaceAll(rbacTpl, "__NS__", ns)

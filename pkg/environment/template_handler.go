@@ -434,7 +434,7 @@ func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []
 			if err := createNamespace(ctx, cs, targetNS); err != nil {
 				logf(log, "  警告: 建命名空间失败: %v", err)
 			}
-			if err := runBuiltinStep(ctx, cs, targetNS, step.Builtin, log); err != nil {
+			if err := runBuiltinStep(ctx, cs, targetNS, step.Builtin, step.Params, log); err != nil {
 				failures++
 				logf(log, "  失败: 内置动作执行失败: %v", err)
 			} else {
@@ -522,8 +522,37 @@ func sanitizeName(s string) string {
 
 // SeedTemplates 首次运行时为两种内置形态各创建一个模板（不覆盖已有数据）。
 // 之后每次启动都会把内置步骤补齐到还没有内置步骤的模板里。
+// MiddlewareTemplateName 中间件模板名：只下发中间件，数据库类型用步骤参数 db 选择。
+const MiddlewareTemplateName = "中间件（MySQL/TiDB）"
+
+// seedMiddlewareTemplate 中间件单独成模板，方便只铺中间件/复用到别的环境。
+// 已存在同名模板就不动（用户可以自己改 db 参数）。
+func seedMiddlewareTemplate() {
+	var count int64
+	model.DB.Model(&model.EnvironmentTemplate{}).Where("name = ?", MiddlewareTemplateName).Count(&count)
+	if count > 0 {
+		return
+	}
+	steps := []model.TemplateStep{{
+		Type:    "builtin",
+		Builtin: "middleware",
+		Name:    "下发中间件",
+		Params:  map[string]string{"db": "mysql"},
+	}}
+	b, err := json.Marshal(steps)
+	if err != nil {
+		return
+	}
+	_ = model.DB.Create(&model.EnvironmentTemplate{
+		Name:        MiddlewareTemplateName,
+		Description: "只下发中间件（MySQL 或 TiDB、Redis 哨兵、Kafka、ES、TDengine）。数据库类型在步骤的「数据库」里选。",
+		Steps:       string(b),
+	}).Error
+}
+
 func SeedTemplates() {
 	defer ensureBuiltinSteps()
+	defer seedMiddlewareTemplate()
 	var count int64
 	if err := model.DB.Model(&model.EnvironmentTemplate{}).Count(&count).Error; err != nil || count > 0 {
 		return
