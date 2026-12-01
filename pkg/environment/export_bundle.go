@@ -116,7 +116,8 @@ func runExport(ctx context.Context, cs *cluster.ClientSet, tplName string, steps
 		return fmt.Errorf("依赖不完整（%d 项缺失），拒绝导出：%s", len(m.Missing), strings.Join(m.Missing, "; "))
 	}
 
-	// 1) chart：helm pull 到 charts/
+	// 1) chart：helm pull 到 charts/，并把里面的中心仓地址改回节点本地仓库
+	var chartFiles []bundleChart
 	for _, ch := range m.Charts {
 		logf("拉取 chart %s/%s:%s", ch.Project, ch.Chart, ch.Version)
 		cmd := exec.CommandContext(ctx, "helm", "pull",
@@ -125,6 +126,12 @@ func runExport(ctx context.Context, cs *cluster.ClientSet, tplName string, steps
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("拉取 chart %s 失败: %v %s", ch.Chart, err, strings.TrimSpace(string(out)))
 		}
+		file := fmt.Sprintf("%s-%s.tgz", ch.Chart, ch.Version)
+		tgz := filepath.Join(dir, "charts", file)
+		if err := rewriteChartToLocal(tgz); err != nil {
+			return fmt.Errorf("改写 chart %s 的镜像地址失败: %w", ch.Chart, err)
+		}
+		chartFiles = append(chartFiles, bundleChart{ch.Project, ch.Chart, ch.Version, file})
 	}
 
 	// 2) 镜像：docker pull + docker save 到 images/
@@ -140,12 +147,98 @@ func runExport(ctx context.Context, cs *cluster.ClientSet, tplName string, steps
 	}
 	logf("镜像与 chart 已落地: %s", dir)
 
-	// 3) 写交付清单：images.yaml（与 k8s-deploy 现有格式对齐）+ checksums.txt
+	// 3) 写交付清单：images.yaml + checksums.txt + images.lst + install.sh
 	if err := writeBundleManifests(dir, m); err != nil {
 		return err
 	}
-	logf("已写入 images.yaml / checksums.txt")
+	if err := writeInstallScript(dir, m, chartFiles); err != nil {
+		return err
+	}
+	logf("已写入 images.yaml / images.lst / checksums.txt / install.sh")
 	return nil
+}
+
+// rewriteChartToLocal 把 chart 包里的中心仓地址改回节点本地仓库，否则离线机器会去拉中心仓。
+func rewriteChartToLocal(tgz string) error {
+	tmp, err := os.MkdirTemp("", "chart-rw-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	if out, err := exec.Command("tar", "xzf", tgz, "-C", tmp).CombinedOutput(); err != nil {
+		return fmt.Errorf("解包失败: %v %s", err, strings.TrimSpace(string(out)))
+	}
+	// 目录里所有文本文件做一次替换
+	script := fmt.Sprintf(`grep -rl %q %s 2>/dev/null | while read -r f; do sed -i 's|%s|%s|g' "$f"; done`,
+		CentralRegistry, tmp, CentralRegistry, LocalRegistry)
+	if out, err := exec.Command("sh", "-c", script).CombinedOutput(); err != nil {
+		return fmt.Errorf("替换失败: %v %s", err, strings.TrimSpace(string(out)))
+	}
+	if err := os.Remove(tgz); err != nil {
+		return err
+	}
+	// 重新打包（保持 chart 目录在根）
+	if out, err := exec.Command("sh", "-c", fmt.Sprintf("cd %s && tar czf %s *", tmp, tgz)).CombinedOutput(); err != nil {
+		return fmt.Errorf("重新打包失败: %v %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// bundleChart 交付包里一个已落地的 chart。
+type bundleChart struct {
+	Project, Chart, Version, File string
+}
+
+// writeInstallScript 生成离线安装脚本：校验 → 导入镜像并推到本地仓库 → helm 安装。
+func writeInstallScript(dir string, m ExportManifest, charts []bundleChart) error {
+	var sh strings.Builder
+	sh.WriteString(`#!/bin/bash
+# 离线交付包安装脚本（由 ClusterOne 导出生成）
+# 用法: REGISTRY=registry.cnit.local:5000 NAMESPACE=pess-demo ./install.sh
+set -euo pipefail
+DIR="$(cd "$(dirname "$0")" && pwd)"
+REGISTRY="${REGISTRY:-registry.cnit.local:5000}"
+NAMESPACE="${NAMESPACE:-pess-demo}"
+SKIP_REGISTRY_PUSH="${SKIP_REGISTRY_PUSH:-0}"
+
+echo "==> 1/3 校验完整性"
+(cd "$DIR" && sha256sum -c checksums.txt)
+
+if [ "$SKIP_REGISTRY_PUSH" != "1" ]; then
+  echo "==> 2/3 导入镜像并推送到 $REGISTRY"
+  while IFS='|' read -r file src tgt; do
+    [ -z "$file" ] && continue
+    echo "  load $file"
+    docker load -i "$DIR/$file"
+    # target 里的仓库域名若与 REGISTRY 不同，按 REGISTRY 重写
+    tgt="${tgt/registry.cnit.local:5000/$REGISTRY}"
+    docker tag "$src" "$tgt"
+    docker push "$tgt"
+  done < "$DIR/images.lst"
+else
+  echo "==> 2/3 跳过镜像导入（SKIP_REGISTRY_PUSH=1）"
+fi
+
+echo "==> 3/3 安装 chart 到命名空间 $NAMESPACE"
+`)
+	for _, c := range charts {
+		sh.WriteString(fmt.Sprintf(
+			`helm upgrade --install %s "$DIR/charts/%s" -n "$NAMESPACE" --create-namespace --set namespace="$NAMESPACE"
+`,
+			c.Chart, c.File))
+	}
+	sh.WriteString(`echo "==> 完成"
+`)
+	p := filepath.Join(dir, "install.sh")
+	if err := os.WriteFile(p, []byte(sh.String()), 0o755); err != nil {
+		return err
+	}
+	// images.lst 给 shell 用，避免在 bash 里解析 YAML
+	var lst strings.Builder
+	for _, img := range m.Images {
+		lst.WriteString(fmt.Sprintf("images/%s|%s|%s\n", imageTarName(img.Source), img.Source, img.LocalRef))
+	}
+	return os.WriteFile(filepath.Join(dir, "images.lst"), []byte(lst.String()), 0o644)
 }
 
 // writeBundleManifests 生成交付包的自描述文件。
