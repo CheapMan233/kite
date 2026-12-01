@@ -179,6 +179,9 @@ func runExport(ctx context.Context, cs *cluster.ClientSet, tplName string, steps
 	if err := writeInstallScript(dir, m, chartFiles); err != nil {
 		return err
 	}
+	if err := writeVerifyScript(dir); err != nil {
+		return err
+	}
 	logf("已写入 images.yaml / images.lst / checksums.txt / install.sh")
 	return nil
 }
@@ -235,6 +238,56 @@ func copyBasePackages(dir string, logf func(string, ...any)) error {
 	}
 	// 记录到清单，便于装机时核对
 	return nil
+}
+
+// writeVerifyScript 生成交付包自检脚本：装机前先跑它，确认包没坏、环境就绪。
+func writeVerifyScript(dir string) error {
+	body := `#!/bin/bash
+# 离线交付包自检（由 ClusterOne 导出生成）
+# 用法: REGISTRY=registry.cnit.local:5000 ./verify.sh
+set -uo pipefail
+DIR="$(cd "$(dirname "$0")" && pwd)"
+REGISTRY="${REGISTRY:-registry.cnit.local:5000}"
+PASS=0; FAIL=0
+ok()   { echo "  [ OK ] $1"; PASS=$((PASS+1)); }
+bad()  { echo "  [FAIL] $1"; FAIL=$((FAIL+1)); }
+
+echo "== 1. 校验文件完整性 =="
+if (cd "$DIR" && sha256sum -c checksums.txt >/dev/null 2>&1); then ok "镜像 tar 与清单一致"; else bad "sha256 校验失败"; fi
+
+echo "== 2. 交付内容齐全 =="
+for f in install.sh images.yaml images.lst checksums.txt; do
+  [ -f "$DIR/$f" ] && ok "$f" || bad "缺少 $f"
+done
+[ -d "$DIR/charts" ] && ok "charts/" || bad "缺少 charts/"
+
+echo "== 3. chart 不含中心仓引用 =="
+LEFT="$(grep -rl '192\.168\.173\.21' "$DIR/charts" 2>/dev/null | wc -l | tr -d ' ')"
+[ "$LEFT" = "0" ] && ok "chart 已全部指向本地仓库" || bad "$LEFT 个 chart 仍引用中心仓"
+
+echo "== 4. 本地镜像仓库可达 =="
+if curl -sf -m 5 "http://$REGISTRY/v2/" >/dev/null 2>&1; then
+  ok "http://$REGISTRY/v2/"
+else
+  bad "连不上 $REGISTRY（底座包是否已执行？）"
+fi
+
+echo "== 5. registry.cnit.local 域名可解析 =="
+if getent hosts registry.cnit.local >/dev/null 2>&1; then ok "可解析"; else bad "无法解析 registry.cnit.local"; fi
+
+echo "== 6. 基础包/底座包（可选） =="
+if [ -d "$DIR/base" ]; then
+  for d in "$DIR"/base/*; do [ -e "$d" ] && ok "base/$(basename "$d")"; done
+else
+  echo "  [ -- ] 未包含 base/（导出时 includeBase=false）"
+fi
+
+echo
+echo "== 结果: 通过 $PASS 项，失败 $FAIL 项 =="
+[ "$FAIL" = "0" ] || exit 1
+`
+	p := filepath.Join(dir, "verify.sh")
+	return os.WriteFile(p, []byte(body), 0o755)
 }
 
 // bundleChart 交付包里一个已落地的 chart。
