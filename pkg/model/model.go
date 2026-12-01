@@ -107,6 +107,7 @@ func InitDB() {
 		EnvironmentTemplate{},
 		EnvScript{},
 		DeployTask{},
+		ExportTask{},
 		RegistrySnapshot{},
 	}
 	for _, model := range models {
