@@ -648,7 +648,8 @@ func injectHostAliases(ctx context.Context, cs *cluster.ClientSet, ns string, lo
 		}
 		aliases = append(aliases, alias{ip: s.Spec.ClusterIP, hosts: hosts})
 	}
-	addSvc("mysql-mysql", "mysql", "mysql.middleware")
+	// TBOS 的 chart 默认连 tidb-tidb.middleware（TiDB），本方案用 KubeBlocks MySQL，一并指向 mysql
+	addSvc("mysql-mysql", "mysql", "mysql.middleware", "tidb-tidb.middleware")
 	addSvc("redis", "redis", "redis.middleware")
 	addSvc("redis-sentinel", "redis-sentinel.middleware", "redis-redis-sentinel-redis-sentinel.middleware")
 	addSvc("tdengine-rest", "tdengine-rest.middleware")
