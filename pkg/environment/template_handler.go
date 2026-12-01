@@ -525,29 +525,53 @@ func sanitizeName(s string) string {
 // MiddlewareTemplateName 中间件模板名：只下发中间件，数据库类型用步骤参数 db 选择。
 const MiddlewareTemplateName = "中间件（MySQL/TiDB）"
 
-// seedMiddlewareTemplate 中间件单独成模板，方便只铺中间件/复用到别的环境。
-// 已存在同名模板就不动（用户可以自己改 db 参数）。
-func seedMiddlewareTemplate() {
-	var count int64
-	model.DB.Model(&model.EnvironmentTemplate{}).Where("name = ?", MiddlewareTemplateName).Count(&count)
-	if count > 0 {
-		return
+// middlewareTemplateSteps 中间件模板的步骤：每个组件单独一步，可单独增删/排序。
+func middlewareTemplateSteps(db string) []model.TemplateStep {
+	if db == "" {
+		db = "mysql"
 	}
-	steps := []model.TemplateStep{{
-		Type:    "builtin",
-		Builtin: "middleware",
-		Name:    "下发中间件",
-		Params:  map[string]string{"db": "mysql"},
+	out := []model.TemplateStep{{
+		Type: "builtin", Builtin: "middleware-mysql",
+		Name:   builtinStepNames["middleware-mysql"],
+		Params: map[string]string{"db": db},
 	}}
-	b, err := json.Marshal(steps)
-	if err != nil {
+	for _, k := range []string{
+		"middleware-kafka", "middleware-redis", "middleware-elasticsearch", "middleware-tdengine",
+	} {
+		out = append(out, model.TemplateStep{Type: "builtin", Builtin: k, Name: builtinStepNames[k]})
+	}
+	return out
+}
+
+// seedMiddlewareTemplate 中间件单独成模板，每个组件一步。
+// 已存在的旧版（只有一个合并的「下发中间件」步骤）会被展开成组件步骤。
+func seedMiddlewareTemplate() {
+	var tpl model.EnvironmentTemplate
+	if err := model.DB.Where("name = ?", MiddlewareTemplateName).First(&tpl).Error; err != nil {
+		b, err := json.Marshal(middlewareTemplateSteps("mysql"))
+		if err != nil {
+			return
+		}
+		_ = model.DB.Create(&model.EnvironmentTemplate{
+			Name:        MiddlewareTemplateName,
+			Description: "只下发中间件，每个组件单独一步（MySQL/TiDB、Kafka、Redis 哨兵、ES、TDengine）。",
+			Steps:       string(b),
+		}).Error
 		return
 	}
-	_ = model.DB.Create(&model.EnvironmentTemplate{
-		Name:        MiddlewareTemplateName,
-		Description: "只下发中间件（MySQL 或 TiDB、Redis 哨兵、Kafka、ES、TDengine）。数据库类型在步骤的「数据库」里选。",
-		Steps:       string(b),
-	}).Error
+	var steps []model.TemplateStep
+	if err := json.Unmarshal([]byte(tpl.Steps), &steps); err != nil {
+		return
+	}
+	// 旧版只有一个合并步骤 → 展开
+	if len(steps) == 1 && steps[0].Type == "builtin" && steps[0].Builtin == "middleware" {
+		db := steps[0].Params["db"]
+		b, err := json.Marshal(middlewareTemplateSteps(db))
+		if err != nil {
+			return
+		}
+		model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", tpl.ID).Update("steps", string(b))
+	}
 }
 
 func SeedTemplates() {

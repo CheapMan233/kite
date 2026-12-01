@@ -14,6 +14,11 @@ import (
 // 内置动作的名字（模板步骤展示用）。
 var builtinStepNames = map[string]string{
 	"middleware":          "下发中间件（MySQL/ES/Kafka/Redis/TDengine）",
+	"middleware-mysql":          "MySQL（KubeBlocks）",
+	"middleware-kafka":          "Kafka（KubeBlocks）",
+	"middleware-redis":          "Redis 哨兵（redis + redis-sentinel）",
+	"middleware-elasticsearch":  "Elasticsearch",
+	"middleware-tdengine":       "TDengine",
 	"mysql-root-password": "重置 MySQL root 密码",
 	"init-databases":      "建业务库与 yjtbos 用户",
 	"tbos-ddl":            "TBOS 库表初始化",
@@ -81,6 +86,19 @@ func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, 
 			db = "mysql"
 		}
 		return applyMiddleware(ctx, cs, ns, db, log)
+	case "middleware-mysql", "middleware-kafka", "middleware-redis", "middleware-elasticsearch", "middleware-tdengine":
+		comp, ok := middlewareComponentByKey(key)
+		if !ok {
+			return fmt.Errorf("未知的中间件组件: %s", key)
+		}
+		if key == "middleware-mysql" {
+			db := strings.ToLower(strings.TrimSpace(params["db"]))
+			if db == "tidb" {
+				logf(log, "  数据库类型: TiDB（跳过 KubeBlocks MySQL）")
+				return installTiDB(ctx, cs, ns, log)
+			}
+		}
+		return applyManifests(ctx, cs, ns, selectDocs(middlewareManifests(ns), comp.Objects))
 	case "mysql-root-password":
 		return initMySQL(ctx, cs, ns, log)
 	case "init-databases":

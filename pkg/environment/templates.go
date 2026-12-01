@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"os"
 	"strings"
 	"time"
@@ -85,15 +86,91 @@ func middlewareManifests(ns string) string {
 
 // stripDoc 从多文档 YAML 里去掉匹配 kind + name 的那一段（用于按数据库类型取舍 mysql Cluster）。
 func stripDoc(manifest, kind, name string) string {
-	docs := strings.Split(manifest, "\n---")
-	out := make([]string, 0, len(docs))
-	for _, d := range docs {
-		if strings.Contains(d, "kind: "+kind) && strings.Contains(d, "name: "+name) {
+	out := make([]string, 0)
+	for _, d := range splitDocs(manifest) {
+		if docMatch(d, kind, name) {
 			continue
 		}
 		out = append(out, d)
 	}
 	return strings.Join(out, "\n---")
+}
+
+// selectDocs 只保留 kind + name 命中的文档（中间件按组件拆成独立步骤用）。
+func selectDocs(manifest string, refs [][2]string) string {
+	out := make([]string, 0)
+	for _, d := range splitDocs(manifest) {
+		for _, r := range refs {
+			if docMatch(d, r[0], r[1]) {
+				out = append(out, d)
+				break
+			}
+		}
+	}
+	return strings.Join(out, "\n---")
+}
+
+func splitDocs(manifest string) []string {
+	docs := strings.Split(manifest, "\n---")
+	out := make([]string, 0, len(docs))
+	for _, d := range docs {
+		if strings.TrimSpace(d) != "" {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+var (
+	kindRe = regexp.MustCompile(`(?m)^kind:\s*([A-Za-z0-9._-]+)\s*$`)
+	// metadata 可能写成 `metadata: {name: redis, namespace: x}` 的内联形式，
+	// 所以 name 既可以出现在行首，也可以紧跟 `{` 或 `,`。
+	nameRe = regexp.MustCompile(`(?m)(?:^\s*|[{,]\s*)name:\s*([A-Za-z0-9._-]+)`)
+)
+
+// docMatch 精确比较 kind 与 metadata.name（不能用子串，否则 redis 会命中 redis-sentinel）。
+func docMatch(doc, kind, name string) bool {
+	if m := kindRe.FindStringSubmatch(doc); len(m) != 2 || m[1] != kind {
+		return false
+	}
+	if m := nameRe.FindStringSubmatch(doc); len(m) == 2 {
+		return m[1] == name
+	}
+	return false
+}
+
+// middlewareComponent 中间件的一个可独立步骤：名称 + 由哪些对象组成。
+type middlewareComponent struct {
+	Key     string
+	Label   string
+	Objects [][2]string
+}
+
+// 中间件组件拆分：每个组件的对象与原先合并下发时完全一致，只是变成可单独增删/排序的步骤。
+var middlewareComponents = []middlewareComponent{
+	{"middleware-mysql", "MySQL（KubeBlocks）", [][2]string{{"Cluster", "mysql"}}},
+	{"middleware-kafka", "Kafka（KubeBlocks）", [][2]string{{"Cluster", "kafka"}, {"Service", "kafka"}}},
+	{"middleware-redis", "Redis 哨兵（redis + redis-sentinel）", [][2]string{
+		{"Deployment", "redis"}, {"Service", "redis"},
+		{"ConfigMap", "redis-sentinel-config"},
+		{"Deployment", "redis-sentinel"}, {"Service", "redis-sentinel"},
+	}},
+	{"middleware-elasticsearch", "Elasticsearch", [][2]string{
+		{"Service", "elasticsearch"}, {"StatefulSet", "elasticsearch"},
+	}},
+	{"middleware-tdengine", "TDengine", [][2]string{
+		{"Service", "tdengine"}, {"Service", "tdengine-rest"}, {"StatefulSet", "tdengine"},
+	}},
+}
+
+// middlewareComponentByKey 按 key 找组件定义。
+func middlewareComponentByKey(key string) (middlewareComponent, bool) {
+	for _, c := range middlewareComponents {
+		if c.Key == key {
+			return c, true
+		}
+	}
+	return middlewareComponent{}, false
 }
 
 // applyMiddleware 下发中间件。db=mysql 用 KubeBlocks MySQL Cluster；
@@ -110,12 +187,18 @@ func applyMiddleware(ctx context.Context, cs *cluster.ClientSet, ns, db string, 
 		return err
 	}
 	if db == "tidb" {
-		if err := installChart(ctx, cs, ns, "tidb-operator", "middleware", "tidb-operator", "v1-canary", "", "", log); err != nil {
-			return fmt.Errorf("下发 tidb-operator 失败: %w", err)
-		}
-		if err := installChart(ctx, cs, ns, "tidb", "middleware", "tidb", "0.1.0", "", "", log); err != nil {
-			return fmt.Errorf("下发 tidb 失败: %w", err)
-		}
+		return installTiDB(ctx, cs, ns, log)
+	}
+	return nil
+}
+
+// installTiDB 下发 TiDB Operator 与 TiDB 集群。
+func installTiDB(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
+	if err := installChart(ctx, cs, ns, "tidb-operator", "middleware", "tidb-operator", "v1-canary", "", "", log); err != nil {
+		return fmt.Errorf("下发 tidb-operator 失败: %w", err)
+	}
+	if err := installChart(ctx, cs, ns, "tidb", "middleware", "tidb", "0.1.0", "", "", log); err != nil {
+		return fmt.Errorf("下发 tidb 失败: %w", err)
 	}
 	return nil
 }

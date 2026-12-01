@@ -1477,7 +1477,7 @@ export function EnvironmentPage() {
                         onChange={(e) => updateStep(i, { name: e.target.value })}
                       />
                     </div>
-                    {s.builtin === 'middleware' && (
+                    {(s.builtin === 'middleware' || s.builtin === 'middleware-mysql') && (
                       <div className="space-y-1">
                         <span className="text-xs text-muted-foreground">数据库类型</span>
                         <select
