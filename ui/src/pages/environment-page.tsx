@@ -4,6 +4,7 @@ import { useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 
 import { apiClient } from '@/lib/api-client'
+import { naturalSortBy } from '@/lib/natural-sort'
 import { usePageTitle } from '@/hooks/use-page-title'
 import { useCluster } from '@/hooks/use-cluster'
 import { Button } from '@/components/ui/button'
@@ -61,6 +62,8 @@ interface EnvironmentInfo {
   ready: number
   total: number
   healthy: boolean
+  /** 命名空间状态：Active / Terminating（删除中） */
+  phase?: string
   /** PESS web 对外地址（web-client NodePort） */
   webUrl?: string
   /** TBOS web 对外地址（web NodePort） */
@@ -192,8 +195,8 @@ export function EnvironmentPage() {
         apiClient.get<ScriptInfo[]>('/env-scripts').catch(() => [] as ScriptInfo[]),
       ])
       const groups = (grouped || []).filter((g) => (g.environments || []).length > 0)
-      setClusterEnvs(groups)
-      setEnvs(groups.flatMap((g) => g.environments))
+      setClusterEnvs(naturalSortBy(groups, (g) => g.cluster))
+      setEnvs(naturalSortBy(groups.flatMap((g) => g.environments), (e) => e.namespace))
       setScripts(scrs || [])
       setTemplates(tpls || [])
       setTasks(tks || [])
@@ -238,12 +241,14 @@ export function EnvironmentPage() {
           : envTabClusters[0]
   const envsInTab = envs.filter((e) => e.cluster === activeEnvCluster)
 
-  // 停在环境管理页时定时刷新，别的集群刚下发的环境会自动冒出来
+  // 有环境正在删除时加快轮询，让「删除中 → 消失」更快反映出来
+  const hasTerminating = envs.some((e) => e.phase === 'Terminating')
   useEffect(() => {
     if (envSection !== 'envs') return
-    const timer = window.setInterval(() => void load(true), 15000)
+    const interval = hasTerminating ? 4000 : 15000
+    const timer = window.setInterval(() => void load(true), interval)
     return () => window.clearInterval(timer)
-  }, [envSection])
+  }, [envSection, hasTerminating])
 
   const openCreate = () => {
     setEditing(null)
@@ -475,15 +480,28 @@ export function EnvironmentPage() {
   const deleteEnv = async () => {
     if (!envToDelete) return
     setDeletingEnv(true)
+    const target = envToDelete
+    // 先本地标成删除中，不用等下次轮询
+    setEnvs((prev) =>
+      prev.map((e) =>
+        e.namespace === target.namespace ? { ...e, phase: 'Terminating' } : e
+      )
+    )
     try {
       await apiClient.delete(
-        `/_clusters/${encodeURIComponent(envToDelete.cluster)}/environments/${encodeURIComponent(envToDelete.name)}`
+        `/_clusters/${encodeURIComponent(target.cluster)}/environments/${encodeURIComponent(target.name)}`
       )
-      toast.success('环境已删除')
+      toast.success('删除已提交')
       setEnvToDelete(null)
-      void load()
+      void load(true)
     } catch (err) {
       toast.error((err as Error)?.message || '删除失败')
+      // 失败时回滚状态
+      setEnvs((prev) =>
+        prev.map((e) =>
+          e.namespace === target.namespace ? { ...e, phase: 'Active' } : e
+        )
+      )
     } finally {
       setDeletingEnv(false)
     }
@@ -803,7 +821,7 @@ export function EnvironmentPage() {
                 <tr>
                   <th className="px-3 py-2 text-left">环境</th>
                   <th className="px-3 py-2 text-left">命名空间</th>
-                  <th className="px-3 py-2 text-left">就绪</th>
+                  <th className="px-3 py-2 text-left">状态</th>
                   <th className="px-3 py-2 text-left">访问地址</th>
                   <th className="px-3 py-2 text-right">操作</th>
                 </tr>
@@ -814,15 +832,22 @@ export function EnvironmentPage() {
                     <td className="px-3 py-2 font-medium">{e.name}</td>
                     <td className="px-3 py-2 font-mono text-xs">{e.namespace}</td>
                     <td className="px-3 py-2">
-                      <span
-                        className={`inline-flex rounded-full px-2 py-0.5 text-xs ${
-                          e.healthy
-                            ? 'bg-green-100 text-green-700'
-                            : 'bg-amber-100 text-amber-700'
-                        }`}
-                      >
-                        {e.ready}/{e.total}
-                      </span>
+                      {e.phase === 'Terminating' ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">
+                          <RefreshCw className="size-3 animate-spin" />
+                          删除中
+                        </span>
+                      ) : (
+                        <span
+                          className={`inline-flex rounded-full px-2 py-0.5 text-xs ${
+                            e.healthy
+                              ? 'bg-green-100 text-green-700'
+                              : 'bg-amber-100 text-amber-700'
+                          }`}
+                        >
+                          {e.ready}/{e.total}
+                        </span>
+                      )}
                     </td>
                     <td className="px-3 py-2">
                       <div className="flex flex-col gap-0.5 text-xs">
@@ -867,6 +892,7 @@ export function EnvironmentPage() {
                         size="sm"
                         variant="ghost"
                         className="text-destructive"
+                        disabled={e.phase === 'Terminating'}
                         onClick={() => setEnvToDelete(e)}
                       >
                         删除

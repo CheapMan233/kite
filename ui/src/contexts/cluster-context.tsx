@@ -5,11 +5,15 @@ import { toast } from 'sonner'
 
 import { Cluster } from '@/types/api'
 import { useCurrentClusterList } from '@/lib/api/cluster'
+import { naturalSortBy } from '@/lib/natural-sort'
 import {
   clearCurrentCluster,
   getCurrentCluster,
   setCurrentCluster as persistCurrentCluster,
 } from '@/lib/current-cluster'
+
+/** 集群增删后派发，通知左上角下拉框刷新列表 */
+export const CLUSTERS_CHANGED_EVENT = 'clusterone:clusters-changed'
 
 interface ClusterContextType {
   clusters: Cluster[]
@@ -58,7 +62,8 @@ export const ClusterProvider: React.FC<{ children: React.ReactNode }> = ({
       }
 
       if (result.data) {
-        setClusters(result.data)
+        // 自然排序：192.168.173.8 < 192.168.173.11 < 192.168.173.86
+        setClusters(naturalSortBy(result.data, (c) => c.name))
         setError(null)
       } else {
         setClusters([])
@@ -69,8 +74,13 @@ export const ClusterProvider: React.FC<{ children: React.ReactNode }> = ({
 
     void bootstrap()
 
+    // 集群管理页新增/删除集群后派发该事件，让左上角下拉框立即刷新
+    const handleChanged = () => void bootstrap()
+    window.addEventListener(CLUSTERS_CHANGED_EVENT, handleChanged)
+
     return () => {
       cancelled = true
+      window.removeEventListener(CLUSTERS_CHANGED_EVENT, handleChanged)
     }
   }, [refetchClusters])
 

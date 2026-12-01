@@ -43,6 +43,8 @@ type EnvironmentInfo struct {
 	Ready     int    `json:"ready"`
 	Total     int    `json:"total"`
 	Healthy   bool   `json:"healthy"`
+	// Phase 是命名空间状态：Active / Terminating（删除中）
+	Phase string `json:"phase"`
 	// 对外访问地址（NodePort + 节点 IP），PESS web 走 web-client，TBOS web 走 web
 	WebURL  string `json:"webUrl,omitempty"`
 	TbosURL string `json:"tbosUrl,omitempty"`
@@ -187,6 +189,7 @@ func ListEnvironments(ctx context.Context, cs *cluster.ClientSet) ([]Environment
 			Ready:     ready,
 			Total:     total,
 			Healthy:   total > 0 && ready == total,
+			Phase:     string(ns.Status.Phase),
 			// PESS 的 nginx 在 80 端口无条件 301 到 https://$host/（丢端口），
 			// 所以对外只能给 https 的 NodePort，http 的 NodePort 点进去会连到不存在的 443
 			WebURL:  serviceNodePortURL(ctx, cs, ns.Name, "web-client", "https", "https", nodeIP),

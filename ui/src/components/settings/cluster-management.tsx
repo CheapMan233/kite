@@ -6,6 +6,8 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { Cluster } from '@/types/api'
+import { naturalSortBy } from '@/lib/natural-sort'
+import { CLUSTERS_CHANGED_EVENT } from '@/contexts/cluster-context'
 import {
   ClusterUpdateRequest,
   createCluster,
@@ -34,6 +36,11 @@ export function ClusterManagement() {
   const queryClient = useQueryClient()
 
   const { data: clusters = [], isLoading, error } = useClusterList()
+  // 自然排序：192.168.173.8 < 192.168.173.11 < 192.168.173.86
+  const sortedClusters = useMemo(
+    () => naturalSortBy(clusters, (c) => c.name),
+    [clusters]
+  )
 
   const [showClusterDialog, setShowClusterDialog] = useState(false)
   const [showProvisionDialog, setShowProvisionDialog] = useState(false)
@@ -194,6 +201,7 @@ export function ClusterManagement() {
     mutationFn: createCluster,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['cluster-list'] })
+      window.dispatchEvent(new Event(CLUSTERS_CHANGED_EVENT))
       toast.success(
         t('clusterManagement.messages.created', 'Cluster created successfully')
       )
@@ -214,6 +222,7 @@ export function ClusterManagement() {
     mutationFn: createClusterViaSSH,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['cluster-list'] })
+      window.dispatchEvent(new Event(CLUSTERS_CHANGED_EVENT))
       toast.success('集群纳管成功')
       setShowClusterDialog(false)
     },
@@ -228,6 +237,7 @@ export function ClusterManagement() {
       updateCluster(id, data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['cluster-list'] })
+      window.dispatchEvent(new Event(CLUSTERS_CHANGED_EVENT))
       toast.success(
         t('clusterManagement.messages.updated', 'Cluster updated successfully')
       )
@@ -250,6 +260,7 @@ export function ClusterManagement() {
     mutationFn: deleteCluster,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['cluster-list'] })
+      window.dispatchEvent(new Event(CLUSTERS_CHANGED_EVENT))
       toast.success(
         t('clusterManagement.messages.deleted', 'Cluster deleted successfully')
       )
@@ -342,7 +353,7 @@ export function ClusterManagement() {
           </div>
         </CardHeader>
         <CardContent>
-          <ActionTable data={clusters} columns={columns} actions={actions} />
+          <ActionTable data={sortedClusters} columns={columns} actions={actions} />
           {clusters.length === 0 && (
             <div className="text-center py-8 text-muted-foreground">
               <IconServer className="h-12 w-12 mx-auto mb-4 opacity-50" />
@@ -379,6 +390,7 @@ export function ClusterManagement() {
         onDone={() => {
           setShowProvisionDialog(false)
           queryClient.invalidateQueries({ queryKey: ['cluster-list'] })
+      window.dispatchEvent(new Event(CLUSTERS_CHANGED_EVENT))
         }}
       />
 
@@ -411,6 +423,7 @@ export function ClusterManagement() {
         onDone={() => {
           setUninstallingCluster(null)
           queryClient.invalidateQueries({ queryKey: ['cluster-list'] })
+      window.dispatchEvent(new Event(CLUSTERS_CHANGED_EVENT))
         }}
       />
     </div>
