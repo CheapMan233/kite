@@ -25,20 +25,22 @@ var builtinStepNames = map[string]string{
 	"sync-menus":          "同步菜单到 auth",
 }
 
-// builtinPreKeys 只依赖中间件、不碰业务 Pod/Service 的动作，必须排在业务 Helm 之前：
-// 业务服务启动时库表/license/中间件已经就绪，避免起来就 CrashLoop。
+// builtinPreKeys 只依赖中间件、不碰业务 Pod/Service 的动作，排在业务 Helm 之前：
+// 业务服务启动时库表/中间件已经就绪，避免起来就 CrashLoop。
 var builtinPreKeys = []string{
 	"middleware",
 	"mysql-root-password",
 	"init-databases",
 	"tbos-ddl",
-	"default-license",
 	"rbac",
 	"kafka-topics",
 }
 
 // builtinPostKeys 依赖业务 Deployment/Service/Pod 的动作，只能排在业务 Helm 之后。
+// 注意 default-license：base.license 表是 auth 服务启动时自己建的（init-databases.sh 只建空库，
+// 不含建表），所以必须在 auth 起来之后写，否则会 table doesn't exist。
 var builtinPostKeys = []string{
+	"default-license",
 	"host-aliases",
 	"expose-ports",
 	"restart-deployments",
@@ -131,8 +133,15 @@ func reorderSteps(steps []model.TemplateStep) []model.TemplateStep {
 	return out
 }
 
-// ensureBuiltinSteps 给还没有内置步骤的模板补上，并把已有内置步骤归位（前置到最前、后置到最后）。
-// 幂等：顺序已经是目标顺序时不写库。
+// isolatedTemplateName 只有「PESS 隔离环境」需要内置的前置/后置动作；
+// 其它模板（PESS 独立 / 原版独立 / TBOS 独立）保持纯 Helm 步骤。
+const isolatedTemplateName = "PESS 隔离环境"
+
+// ensureBuiltinSteps 维护内置步骤：
+//   - 「PESS 隔离环境」：补齐 + 归位（前置放最前、后置放最后）；
+//   - 其它模板：移除内置步骤（它们不走隔离环境那套中间件/建库流程）。
+//
+// 幂等：结果与库里一致时不写。
 func ensureBuiltinSteps() {
 	var list []model.EnvironmentTemplate
 	if err := model.DB.Find(&list).Error; err != nil {
@@ -143,20 +152,36 @@ func ensureBuiltinSteps() {
 		if err := json.Unmarshal([]byte(t.Steps), &steps); err != nil {
 			continue
 		}
-		hasBuiltin := false
-		for _, s := range steps {
-			if s.Type == "builtin" {
-				hasBuiltin = true
-				break
+		var next []model.TemplateStep
+		if t.Name == isolatedTemplateName {
+			hasBuiltin := false
+			for _, s := range steps {
+				if s.Type == "builtin" {
+					hasBuiltin = true
+					break
+				}
+			}
+			if !hasBuiltin {
+				next = append(append(builtinPreSteps(), steps...), builtinPostSteps()...)
+			} else {
+				next = reorderSteps(steps)
+			}
+		} else {
+			// 非隔离环境模板：剔除内置步骤
+			next = make([]model.TemplateStep, 0, len(steps))
+			removed := false
+			for _, s := range steps {
+				if s.Type == "builtin" {
+					removed = true
+					continue
+				}
+				next = append(next, s)
+			}
+			if !removed {
+				continue
 			}
 		}
-		if !hasBuiltin {
-			// 老模板：前置放最前 + 业务步骤 + 后置放最后
-			steps = append(append(builtinPreSteps(), steps...), builtinPostSteps()...)
-		} else {
-			steps = reorderSteps(steps)
-		}
-		b, err := json.Marshal(steps)
+		b, err := json.Marshal(next)
 		if err != nil {
 			continue
 		}

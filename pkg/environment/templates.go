@@ -641,13 +641,18 @@ func writeDefaultLicense(ctx context.Context, cs *cluster.ClientSet, ns string, 
 		"WHERE NOT EXISTS (SELECT 1 FROM base.license WHERE type='general')"
 	b64 := base64.StdEncoding.EncodeToString([]byte(sql))
 	cmd := fmt.Sprintf("echo %s | base64 -d > /tmp/lic.sql && mysql -h127.0.0.1 -uroot -pcnit base < /tmp/lic.sql", b64)
+	// base.license 表由 auth 服务启动时自己建（init-databases.sh 只建空库），
+	// 这里要等它把表建出来，否则会 table doesn't exist
 	var lastErr error
-	for i := 0; i < 12; i++ {
+	for i := 0; i < 36; i++ {
 		if err := execInPod(ctx, cs, ns, "mysql-mysql-0", "mysql", cmd); err == nil {
 			logf(log, "  默认 license 已写入 base.license（general，到期 2026-12-27）")
 			return nil
 		} else {
 			lastErr = err
+			if i == 0 {
+				logf(log, "  等待 auth 初始化 base 库表后写入 license…")
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -655,7 +660,7 @@ func writeDefaultLicense(ctx context.Context, cs *cluster.ClientSet, ns string, 
 		case <-time.After(5 * time.Second):
 		}
 	}
-	return fmt.Errorf("写入默认 license 失败: %w", lastErr)
+	return fmt.Errorf("写入默认 license 失败（确认 auth 是否已建出 base.license 表）: %w", lastErr)
 }
 
 // applyTbosDDL 把 TBOS 建表脚本导入 tbos 库（模板路径原先漏了这步，导致 cgi/cmdb 启动报表不存在）。
