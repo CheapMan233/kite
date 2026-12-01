@@ -205,6 +205,16 @@ echo "==> 1/3 校验完整性"
 (cd "$DIR" && sha256sum -c checksums.txt)
 
 if [ "$SKIP_REGISTRY_PUSH" != "1" ]; then
+  echo "==> 检查本地镜像仓库 $REGISTRY"
+  if ! curl -sf -m 5 "http://$REGISTRY/v2/" >/dev/null 2>&1; then
+    cat <<EOF
+[错误] 连不上本地镜像仓库 http://$REGISTRY/v2/
+本交付包假设"底座包"已经把节点本地仓库起好了（registry.cnit.local:5000）。
+请先执行底座包（其中包含 registry 镜像与启动步骤），再运行本脚本。
+临时跳过镜像导入可执行：SKIP_REGISTRY_PUSH=1 ./install.sh
+EOF
+    exit 1
+  fi
   echo "==> 2/3 导入镜像并推送到 $REGISTRY"
   while IFS='|' read -r file src tgt; do
     [ -z "$file" ] && continue
