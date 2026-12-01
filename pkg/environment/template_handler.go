@@ -22,6 +22,7 @@ type templateResponse struct {
 	Name        string               `json:"name"`
 	Description string               `json:"description"`
 	Steps       []model.TemplateStep `json:"steps"`
+	Locked      bool                 `json:"locked"`
 	CreatedAt   string               `json:"createdAt"`
 	UpdatedAt   string               `json:"updatedAt"`
 }
@@ -37,6 +38,7 @@ func toTemplateResponse(t model.EnvironmentTemplate) templateResponse {
 		Name:        t.Name,
 		Description: t.Description,
 		Steps:       steps,
+		Locked:      t.Locked,
 		CreatedAt:   t.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
 		UpdatedAt:   t.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),
 	}
@@ -95,6 +97,10 @@ func UpdateTemplateHandler(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "template not found"})
 		return
 	}
+	if t.Locked {
+		c.JSON(http.StatusConflict, gin.H{"error": "模板已锁定，请先解锁再修改"})
+		return
+	}
 	var req templateRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -113,11 +119,47 @@ func UpdateTemplateHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, toTemplateResponse(t))
 }
 
+// LockTemplateHandler POST /templates/:id/lock  请求体 {"locked":true|false}
+func LockTemplateHandler(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	var t model.EnvironmentTemplate
+	if err := model.DB.First(&t, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "template not found"})
+		return
+	}
+	var req struct {
+		Locked bool `json:"locked"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	t.Locked = req.Locked
+	if err := model.DB.Save(&t).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, toTemplateResponse(t))
+}
+
 // DeleteTemplateHandler DELETE /templates/:id
 func DeleteTemplateHandler(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	var t model.EnvironmentTemplate
+	if err := model.DB.First(&t, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "template not found"})
+		return
+	}
+	if t.Locked {
+		c.JSON(http.StatusConflict, gin.H{"error": "模板已锁定，请先解锁再删除"})
 		return
 	}
 	if err := model.DB.Delete(&model.EnvironmentTemplate{}, id).Error; err != nil {

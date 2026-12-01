@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Copy, Layers, Pencil, Plus, RefreshCw, Server, Trash2 } from 'lucide-react'
+import { Copy, Layers, Lock, Pencil, Plus, RefreshCw, Server, Trash2, Unlock } from 'lucide-react'
 import { useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 
@@ -33,6 +33,8 @@ interface Template {
   name: string
   description: string
   steps: TemplateStep[]
+  /** 锁定后禁止编辑/删除，仍可下发和复制 */
+  locked?: boolean
 }
 
 interface RegistryChart {
@@ -244,6 +246,17 @@ export function EnvironmentPage() {
       void load()
     } catch (e) {
       toast.error((e as Error)?.message || '复制失败')
+    }
+  }
+
+  const toggleLock = async (t: Template) => {
+    const next = !t.locked
+    try {
+      await apiClient.post(`/env-templates/${t.id}/lock`, { locked: next })
+      toast.success(next ? '模板已锁定' : '模板已解锁')
+      void load(true)
+    } catch (e) {
+      toast.error((e as Error)?.message || '操作失败')
     }
   }
 
@@ -633,9 +646,20 @@ export function EnvironmentPage() {
           {templates.map((t) => (
             <div key={t.id} className="flex flex-col rounded-lg border bg-card p-4">
               <div className="flex items-start gap-2">
-                <Layers className="mt-0.5 size-4 text-muted-foreground" />
-                <div className="min-w-0">
-                  <div className="font-medium">{t.name}</div>
+                {t.locked ? (
+                  <Lock className="mt-0.5 size-4 text-amber-600" />
+                ) : (
+                  <Layers className="mt-0.5 size-4 text-muted-foreground" />
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate font-medium">{t.name}</span>
+                    {t.locked && (
+                      <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] text-amber-700">
+                        已锁定
+                      </span>
+                    )}
+                  </div>
                   <div className="text-xs text-muted-foreground">
                     {t.steps.length} 个步骤
                   </div>
@@ -657,7 +681,13 @@ export function EnvironmentPage() {
                   <Plus className="mr-1 size-3.5" />
                   下发
                 </Button>
-                <Button size="sm" variant="outline" onClick={() => openEdit(t)}>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={t.locked}
+                  title={t.locked ? '已锁定，先解锁才能编辑' : undefined}
+                  onClick={() => openEdit(t)}
+                >
                   <Pencil className="mr-1 size-3.5" />
                   编辑
                 </Button>
@@ -665,7 +695,26 @@ export function EnvironmentPage() {
                   <Copy className="mr-1 size-3.5" />
                   复制
                 </Button>
-                <Button size="sm" variant="ghost" onClick={() => setTemplateToDelete(t)}>
+                <Button size="sm" variant="outline" onClick={() => void toggleLock(t)}>
+                  {t.locked ? (
+                    <>
+                      <Unlock className="mr-1 size-3.5" />
+                      解锁
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="mr-1 size-3.5" />
+                      锁定
+                    </>
+                  )}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={t.locked}
+                  title={t.locked ? '已锁定，先解锁才能删除' : undefined}
+                  onClick={() => setTemplateToDelete(t)}
+                >
                   <Trash2 className="mr-1 size-3.5" />
                   删除
                 </Button>

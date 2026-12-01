@@ -10,6 +10,8 @@ type EnvironmentTemplate struct {
 	Description string    `json:"description"`
 	// Steps 以 JSON 数组存储，元素结构见 TemplateStep。
 	Steps     string    `gorm:"type:text" json:"-"`
+	// Locked=true 时禁止修改/删除该模板（防止误操作），仍可下发、复制
+	Locked    bool      `gorm:"not null;default:false" json:"locked"`
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
 }
