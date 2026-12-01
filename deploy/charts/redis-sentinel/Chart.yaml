@@ -1,6 +1,0 @@
-apiVersion: v2
-name: redis-sentinel
-description: Redis + Sentinel（哨兵）中间件，Service 名 redis / redis-sentinel 与现网完全一致
-type: application
-version: 0.1.0
-appVersion: "7.2.4"

@@ -535,8 +535,12 @@ func middlewareTemplateSteps(db string) []model.TemplateStep {
 		Name:   builtinStepNames["middleware-mysql"],
 		Params: map[string]string{"db": db},
 	}}
+	// Redis 用中心仓官方 chart：bitnami replication，1 master + 2 replica + sentinel
+	out = append(out, model.TemplateStep{
+		Type: "helm", Name: "redis", Project: "middleware", Chart: "redis",
+	})
 	for _, k := range []string{
-		"middleware-kafka", "middleware-redis", "middleware-elasticsearch", "middleware-tdengine",
+		"middleware-kafka", "middleware-elasticsearch", "middleware-tdengine",
 	} {
 		out = append(out, model.TemplateStep{Type: "builtin", Builtin: k, Name: builtinStepNames[k]})
 	}
@@ -563,7 +567,7 @@ func seedMiddlewareTemplate() {
 	if err := json.Unmarshal([]byte(tpl.Steps), &steps); err != nil {
 		return
 	}
-	// 旧版只有一个合并步骤 → 展开
+	// 旧版只有一个合并步骤 → 展开；旧版含手工写的 middleware-redis → 换成官方 chart 步骤
 	if len(steps) == 1 && steps[0].Type == "builtin" && steps[0].Builtin == "middleware" {
 		db := steps[0].Params["db"]
 		b, err := json.Marshal(middlewareTemplateSteps(db))
@@ -571,6 +575,16 @@ func seedMiddlewareTemplate() {
 			return
 		}
 		model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", tpl.ID).Update("steps", string(b))
+		return
+	}
+	for i, s := range steps {
+		if s.Type == "builtin" && s.Builtin == "middleware-redis" {
+			steps[i] = model.TemplateStep{Type: "helm", Name: "redis", Project: "middleware", Chart: "redis"}
+			if b, err := json.Marshal(steps); err == nil {
+				model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", tpl.ID).Update("steps", string(b))
+			}
+			return
+		}
 	}
 }
 

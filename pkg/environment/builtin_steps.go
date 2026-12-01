@@ -13,7 +13,7 @@ import (
 
 // 内置动作的名字（模板步骤展示用）。
 var builtinStepNames = map[string]string{
-	"middleware":          "下发中间件（MySQL/ES/Kafka/Redis/TDengine）",
+	"middleware":          "下发中间件（MySQL/ES/Kafka/TDengine，Redis 由 chart 单独下发）",
 	"middleware-mysql":          "MySQL（KubeBlocks）",
 	"middleware-kafka":          "Kafka（KubeBlocks）",
 	"middleware-redis":          "Redis 哨兵（redis + redis-sentinel）",
@@ -150,12 +150,36 @@ func ensureBuiltinSteps() {
 				break
 			}
 		}
-		if hasBuiltin {
+		if !hasBuiltin {
+			next := append(append(builtinPreSteps(), steps...), builtinPostSteps()...)
+			steps = next
+		}
+		// Redis 改由中心仓官方 chart 下发（bitnami replication，1 master + 2 replica + sentinel）。
+		// 老模板里没有 redis 步骤时补一个，放在中间件步骤之后。
+		hasRedis := false
+		insertAt := -1
+		for i, s := range steps {
+			if s.Type == "helm" && s.Chart == "redis" {
+				hasRedis = true
+				break
+			}
+			if s.Type == "builtin" && s.Builtin == "middleware" {
+				insertAt = i + 1
+			}
+		}
+		if !hasRedis {
+			redisStep := model.TemplateStep{Type: "helm", Name: "redis", Project: "middleware", Chart: "redis"}
+			if insertAt < 0 || insertAt > len(steps) {
+				steps = append(steps, redisStep)
+			} else {
+				steps = append(steps[:insertAt], append([]model.TemplateStep{redisStep}, steps[insertAt:]...)...)
+			}
+		}
+		b, err := json.Marshal(steps)
+		if err != nil {
 			continue
 		}
-		next := append(append(builtinPreSteps(), steps...), builtinPostSteps()...)
-		b, err := json.Marshal(next)
-		if err != nil {
+		if string(b) == t.Steps {
 			continue
 		}
 		model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", t.ID).Update("steps", string(b))

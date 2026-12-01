@@ -150,11 +150,8 @@ type middlewareComponent struct {
 var middlewareComponents = []middlewareComponent{
 	{"middleware-mysql", "MySQL（KubeBlocks）", [][2]string{{"Cluster", "mysql"}}},
 	{"middleware-kafka", "Kafka（KubeBlocks）", [][2]string{{"Cluster", "kafka"}, {"Service", "kafka"}}},
-	{"middleware-redis", "Redis 哨兵（redis + redis-sentinel）", [][2]string{
-		{"Deployment", "redis"}, {"Service", "redis"},
-		{"ConfigMap", "redis-sentinel-config"},
-		{"Deployment", "redis-sentinel"}, {"Service", "redis-sentinel"},
-	}},
+	// Redis 不在清单里手工写：官方用中心仓的 middleware/redis（bitnami replication，
+	// 1 master + 2 replica + sentinel），在模板里作为 helm 步骤下发。
 	{"middleware-elasticsearch", "Elasticsearch", [][2]string{
 		{"Service", "elasticsearch"}, {"StatefulSet", "elasticsearch"},
 	}},
@@ -272,73 +269,6 @@ spec:
     spec:
       accessModes: [ReadWriteOnce]
       resources: {requests: {storage: 10Gi}}
----
-apiVersion: apps/v1
-kind: Deployment
-metadata: {name: redis, namespace: __NS__}
-spec:
-  replicas: 1
-  selector: {matchLabels: {app: redis}}
-  template:
-    metadata: {labels: {app: redis}}
-    spec:
-      containers:
-      - name: redis
-        image: registry.cnit.local:5000/bitnamilegacy/redis:7.2.4-debian-12-r9
-        args: ["redis-server", "--requirepass", "cnit", "--appendonly", "no", "--save", ""]
-        ports: [{containerPort: 6379}]
-        resources:
-          requests: {cpu: "200m", memory: "128Mi"}
-          limits: {cpu: "1", memory: "1Gi"}
----
-apiVersion: v1
-kind: Service
-metadata: {name: redis, namespace: __NS__}
-spec:
-  selector: {app: redis}
-  ports: [{port: 6379, targetPort: 6379}]
----
-apiVersion: v1
-kind: ConfigMap
-metadata: {name: redis-sentinel-config, namespace: __NS__}
-data:
-  sentinel.conf: |
-    port 26379
-    sentinel resolve-hostnames yes
-    sentinel announce-hostnames yes
-    sentinel monitor mymaster redis.__NS__.svc.cluster.local 6379 1
-    sentinel auth-pass mymaster cnit
-    sentinel down-after-milliseconds mymaster 5000
-    sentinel failover-timeout mymaster 10000
----
-apiVersion: apps/v1
-kind: Deployment
-metadata: {name: redis-sentinel, namespace: __NS__, labels: {app: redis-sentinel}}
-spec:
-  replicas: 1
-  selector: {matchLabels: {app: redis-sentinel}}
-  template:
-    metadata: {labels: {app: redis-sentinel}}
-    spec:
-      containers:
-      - name: sentinel
-        image: registry.cnit.local:5000/bitnamilegacy/redis-sentinel:7.2.4-debian-12-r7
-        command: ["sh", "-c", "cp /etc/redis/sentinel.conf /tmp/sentinel.conf && exec redis-sentinel /tmp/sentinel.conf"]
-        ports: [{name: sentinel, containerPort: 26379}]
-        resources:
-          requests: {cpu: 100m, memory: 128Mi}
-          limits: {cpu: 200m, memory: 256Mi}
-        volumeMounts: [{name: config, mountPath: /etc/redis}]
-      volumes:
-      - name: config
-        configMap: {name: redis-sentinel-config}
----
-apiVersion: v1
-kind: Service
-metadata: {name: redis-sentinel, namespace: __NS__}
-spec:
-  selector: {app: redis-sentinel}
-  ports: [{name: sentinel, port: 26379, targetPort: 26379}]
 ---
 apiVersion: v1
 kind: Service
