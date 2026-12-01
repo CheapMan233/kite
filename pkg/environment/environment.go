@@ -401,9 +401,11 @@ func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, proje
 		"affinity":     map[string]interface{}{},
 	}
 	imageValues := map[string]interface{}{}
-	// administration chart 的镜像仓库是 admin-cluster（与 chart 名不同），且需要 middleware 命名空间（其内建 Role）
+	// administration chart 的默认镜像仓库是宿主机本地 registry.cnit.local（不可用），
+	// 且需要 middleware 命名空间（其内建 Role 指向该 ns）。
+	// 镜像已从 admin-cluster 合并进 administration，仓库名与 chart 名一致。
 	if imageRepo == "" && chartName == "administration" {
-		imageRepo = CentralRegistry + "/pess/admin-cluster"
+		imageRepo = CentralRegistry + "/pess/administration"
 		_ = createNamespace(ctx, cs, "middleware")
 	}
 	if imageRepo != "" {
