@@ -306,6 +306,12 @@ func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []
 	failures := 0
 	okCount := 0
 	logf(log, "== 执行模板到命名空间 %s（%d 步）==", ns, len(steps))
+	// 前置内置步骤（中间件等）排在业务 Helm 之前，命名空间必须先建好
+	if ns != "" {
+		if err := createNamespace(ctx, cs, ns); err != nil {
+			logf(log, "  警告: 建命名空间失败: %v", err)
+		}
+	}
 	for i, step := range steps {
 		logf(log, "[%d/%d] %s (%s)", i+1, len(steps), step.Name, step.Type)
 		switch step.Type {
@@ -360,6 +366,10 @@ func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []
 				failures++
 				logf(log, "  失败: 未指定命名空间")
 				continue
+			}
+			// 内置步骤可能排在业务 Helm 之前，此时命名空间还没被 helm 步骤创建出来
+			if err := createNamespace(ctx, cs, targetNS); err != nil {
+				logf(log, "  警告: 建命名空间失败: %v", err)
 			}
 			if err := runBuiltinStep(ctx, cs, targetNS, step.Builtin, log); err != nil {
 				failures++
