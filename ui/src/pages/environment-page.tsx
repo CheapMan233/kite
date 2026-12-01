@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Copy, Layers, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import { Copy, Layers, Pencil, Plus, RefreshCw, Server, Trash2 } from 'lucide-react'
 import { useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 
@@ -61,6 +61,13 @@ interface EnvironmentInfo {
   tbosUrl?: string
 }
 
+/** 某个集群下的环境列表（来自跨集群聚合接口 /envs） */
+interface ClusterEnvironments {
+  cluster: string
+  environments: EnvironmentInfo[]
+  error?: string
+}
+
 interface EnvironmentPod {
   name: string
   phase: string
@@ -96,6 +103,9 @@ export function EnvironmentPage() {
 
   const [templates, setTemplates] = useState<Template[]>([])
   const [envs, setEnvs] = useState<EnvironmentInfo[]>([])
+  const [clusterEnvs, setClusterEnvs] = useState<ClusterEnvironments[]>([])
+  /** 环境管理页当前查看的集群（有环境的集群才会出现分页） */
+  const [envCluster, setEnvCluster] = useState('')
   const [tasks, setTasks] = useState<DeployTask[]>([])
   const [charts, setCharts] = useState<RegistryChart[]>([])
   const [images, setImages] = useState<RepoInfo[]>([])
@@ -131,34 +141,55 @@ export function EnvironmentPage() {
 
   const chartKey = (project: string, chart: string) => `${project}/${chart}`
 
-  const load = async () => {
-    setLoading(true)
+  const load = async (silent = false) => {
+    if (!silent) setLoading(true)
     setError('')
     try {
-      const [tpls, evs, chs, imgs, tks] = await Promise.all([
+      const [tpls, grouped, chs, imgs, tks] = await Promise.all([
         apiClient.get<Template[]>('/env-templates'),
-        apiClient.get<EnvironmentInfo[]>('/environments').catch(() => []),
+        apiClient.get<ClusterEnvironments[]>('/envs').catch(() => [] as ClusterEnvironments[]),
         apiClient
           .get<{ items: RegistryChart[] }>('/charts/registry')
           .catch(() => ({ items: [] })),
         apiClient.get<RepoInfo[]>('/registry/repositories').catch(() => []),
         apiClient.get<DeployTask[]>('/deploy-tasks').catch(() => []),
       ])
+      const groups = (grouped || []).filter((g) => (g.environments || []).length > 0)
+      setClusterEnvs(groups)
+      setEnvs(groups.flatMap((g) => g.environments))
       setTemplates(tpls || [])
-      setEnvs(evs || [])
       setCharts(chs.items || [])
       setImages(imgs || [])
       setTasks(tks || [])
     } catch (e) {
       setError((e as Error)?.message || '加载失败')
     } finally {
-      setLoading(false)
+      if (!silent) setLoading(false)
     }
   }
 
   useEffect(() => {
     void load()
   }, [])
+
+  // 环境分页取自数据本身：某集群新增一套环境后，刷新即自动出现对应分页
+  const envTabClusters = clusterEnvs.map((g) => g.cluster)
+  const activeEnvCluster =
+    envTabClusters.length === 0
+      ? ''
+      : envCluster && envTabClusters.includes(envCluster)
+        ? envCluster
+        : envTabClusters.includes(currentCluster || '')
+          ? (currentCluster as string)
+          : envTabClusters[0]
+  const envsInTab = envs.filter((e) => e.cluster === activeEnvCluster)
+
+  // 停在环境管理页时定时刷新，别的集群刚下发的环境会自动冒出来
+  useEffect(() => {
+    if (envSection !== 'envs') return
+    const timer = window.setInterval(() => void load(true), 15000)
+    return () => window.clearInterval(timer)
+  }, [envSection])
 
   const openCreate = () => {
     setEditing(null)
@@ -332,14 +363,14 @@ export function EnvironmentPage() {
       toast.error('请输入新环境名')
       return
     }
-    if (!currentCluster) {
+    if (!activeEnvCluster) {
       toast.error('未选择集群')
       return
     }
     setCloning(true)
     try {
       const r = await apiClient.post<{ taskId: number }>(
-        `/_clusters/${encodeURIComponent(currentCluster)}/environments/clone`,
+        `/_clusters/${encodeURIComponent(activeEnvCluster)}/environments/clone`,
         { source: cloneSource, target: cloneTarget.trim() }
       )
       setCloneOpen(false)
@@ -464,7 +495,7 @@ export function EnvironmentPage() {
             {envSection === 'templates'
               ? '模板 = 有序步骤（Helm 部署 / 脚本 / SQL），可编辑、可复制、一键下发。'
               : envSection === 'envs'
-                ? '已下发的环境：查看各集群就绪状态、Pod 明细，可删除环境。'
+                ? '已下发的环境：按集群分页查看就绪状态、Pod 明细和访问地址，可删除环境。'
                 : '下发工单：每次下发的执行状态与完整日志。'}
           </p>
         </div>
@@ -555,7 +586,38 @@ export function EnvironmentPage() {
 
       {envSection === 'envs' && (
       <div className="space-y-3">
-        {envs.length === 0 ? (
+        {envTabClusters.length > 1 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {envTabClusters.map((cl) => {
+              const count = envs.filter((e) => e.cluster === cl).length
+              const active = cl === activeEnvCluster
+              return (
+                <button
+                  key={cl}
+                  type="button"
+                  onClick={() => setEnvCluster(cl)}
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors ${
+                    active
+                      ? 'border-primary/40 bg-primary/10 font-medium text-primary'
+                      : 'border-border text-muted-foreground hover:bg-accent/60 hover:text-foreground'
+                  }`}
+                >
+                  <Server className="h-3 w-3" />
+                  <span className="font-mono">{cl}</span>
+                  <span
+                    className={`rounded px-1 text-[10px] ${
+                      active ? 'bg-primary/15' : 'bg-muted'
+                    }`}
+                  >
+                    {count}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        )}
+
+        {envsInTab.length === 0 ? (
           <p className="py-4 text-center text-sm text-muted-foreground">暂无</p>
         ) : (
           <div className="overflow-hidden rounded-lg border">
@@ -563,7 +625,6 @@ export function EnvironmentPage() {
               <thead className="bg-muted/50 text-xs text-muted-foreground">
                 <tr>
                   <th className="px-3 py-2 text-left">环境</th>
-                  <th className="px-3 py-2 text-left">集群</th>
                   <th className="px-3 py-2 text-left">命名空间</th>
                   <th className="px-3 py-2 text-left">就绪</th>
                   <th className="px-3 py-2 text-left">访问地址</th>
@@ -571,10 +632,9 @@ export function EnvironmentPage() {
                 </tr>
               </thead>
               <tbody>
-                {envs.map((e) => (
+                {envsInTab.map((e) => (
                   <tr key={e.namespace} className="border-t">
                     <td className="px-3 py-2 font-medium">{e.name}</td>
-                    <td className="px-3 py-2 font-mono text-xs">{e.cluster || '—'}</td>
                     <td className="px-3 py-2 font-mono text-xs">{e.namespace}</td>
                     <td className="px-3 py-2">
                       <span
@@ -790,10 +850,10 @@ export function EnvironmentPage() {
               value={cloneSource}
               onChange={(e) => setCloneSource(e.target.value)}
             >
-              {!envs.some((e) => e.name === cloneSource) && (
+              {!envsInTab.some((e) => e.name === cloneSource) && (
                 <option value={cloneSource}>{cloneSource}</option>
               )}
-              {envs.map((e) => (
+              {envsInTab.map((e) => (
                 <option key={e.name} value={e.name}>
                   {e.name}（{e.ready}/{e.total}）
                 </option>

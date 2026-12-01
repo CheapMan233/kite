@@ -34,6 +34,50 @@ func ListEnvironmentsHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, envs)
 }
 
+// ClusterEnvironments 一个集群下的环境列表（不可达时带 error）。
+type ClusterEnvironments struct {
+	Cluster      string            `json:"cluster"`
+	Environments []EnvironmentInfo `json:"environments"`
+	Error        string            `json:"error,omitempty"`
+}
+
+// ListAllEnvironmentsHandler GET /api/v1/envs
+// 跨所有集群聚合环境列表，供环境管理页按集群分页展示；有环境的集群才会出现在结果里。
+func ListAllEnvironmentsHandler(cm *cluster.ClusterManager) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		clusters, err := model.ListClusters()
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		out := make([]ClusterEnvironments, 0, len(clusters))
+		for _, cl := range clusters {
+			if !cl.Enable {
+				continue
+			}
+			item := ClusterEnvironments{Cluster: cl.Name, Environments: []EnvironmentInfo{}}
+			cs, cerr := cm.GetClientSet(cl.Name)
+			if cerr != nil {
+				// 连不上的集群跳过，避免一个离线集群拖垮整页
+				continue
+			}
+			// 每个集群单独设上限，离线集群不会让整个请求超时
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
+			envs, lerr := ListEnvironments(ctx, cs)
+			cancel()
+			if lerr != nil {
+				continue
+			}
+			if len(envs) == 0 {
+				continue
+			}
+			item.Environments = envs
+			out = append(out, item)
+		}
+		c.JSON(http.StatusOK, out)
+	}
+}
+
 // ProvisionEnvironmentHandler POST /api/v1/admin/environments
 func ProvisionEnvironmentHandler(c *gin.Context) {
 	cs := c.MustGet("cluster").(*cluster.ClientSet)

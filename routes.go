@@ -154,6 +154,8 @@ func registerAdminRoutes(r *gin.RouterGroup, authHandler *auth.AuthHandler, cm *
 func registerProtectedRoutes(r *gin.RouterGroup, authHandler *auth.AuthHandler, cm *cluster.ClusterManager, helmChartsHandler *helm.HelmChartHandler) {
 	api := r.Group("/api/v1")
 	api.GET("/clusters", authHandler.RequireAuth(), cm.GetClusters)
+	// 环境管理页按集群分页：跨集群聚合（不依赖当前选中的集群）
+	api.GET("/envs", authHandler.RequireAuth(), environment.ListAllEnvironmentsHandler(cm))
 
 	registryClient := registry.NewRegistry()
 	api.GET("/registry/repositories", authHandler.RequireAuth(), registryClient.ListRepositoriesHandler)
