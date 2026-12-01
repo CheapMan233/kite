@@ -37,14 +37,14 @@ var builtinPreKeys = []string{
 }
 
 // builtinPostKeys 依赖业务 Deployment/Service/Pod 的动作，只能排在业务 Helm 之后。
-// 注意 default-license：base.license 表是 auth 服务启动时自己建的（init-databases.sh 只建空库，
-// 不含建表），所以必须在 auth 起来之后写，否则会 table doesn't exist。
+// default-license 放在最后：base.license 表由 auth 服务启动时自己建
+//（init-databases.sh 只建空库、不含建表），等前面步骤把服务都拉起来、表确实存在后再写。
 var builtinPostKeys = []string{
-	"default-license",
 	"host-aliases",
 	"expose-ports",
 	"restart-deployments",
 	"sync-menus",
+	"default-license",
 }
 
 func builtinStep(key string) model.TemplateStep {
