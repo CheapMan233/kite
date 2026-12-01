@@ -147,6 +147,16 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes [
 		fmt.Fprintf(logFile, "[clusterone] 未找到离线二进制包，kk 将尝试联网下载\n")
 	}
 
+	// 系统依赖：按发行版铺离线 deb / rpm（ubuntu-2404-deps、openeuler-2403-deps）。
+	// 先装依赖再动 containerd——kk 的 precheck 缺 conntrack/socat 会直接失败。
+	for _, n := range nodes {
+		if err := ensureNodeOSDeps(n, packageDir, logFile); err != nil {
+			fmt.Fprintf(logFile, "\n[clusterone] %v\n", err)
+			markProvisionStatus(task, "failed")
+			return
+		}
+	}
+
 	// 配置并启动各节点的 containerd（指向 Harbor，否则 kk 拉镜像时 CRI 未就绪），并先安装 runc。
 	runcBin := findRuncBinary(kkWorkdir)
 	for _, n := range nodes {
