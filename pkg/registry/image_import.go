@@ -1,17 +1,26 @@
 package registry
 
 import (
+	"archive/tar"
+	"bufio"
+	"compress/gzip"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 )
 
-// ImportImageHandler 上传 docker 镜像 .tar（docker save 产物）并推送到 Harbor 的指定 project。
-// 目标地址固定用 192.168.173.21（与 docker 的 insecure-registries / login 配置一致）。
+// nestedImageTarRe 匹配发布补丁包里的镜像归档：<pkg>/images/xxx.tar
+var nestedImageTarRe = regexp.MustCompile(`(^|/)images/[^/]+\.tar$`)
+
+// ImportImageHandler 上传 docker 镜像并推送到 Harbor 的指定 project。
+// 支持两种输入：
+//  1. docker save 导出的 .tar（根目录有 manifest.json）；
+//  2. 发布补丁包 .tar.gz（里面 <pkg>/images/*.tar 才是镜像归档）。
 func (r *Registry) ImportImageHandler(c *gin.Context) {
 	project := strings.TrimSpace(c.PostForm("project"))
 	if project == "" {
@@ -42,32 +51,126 @@ func (r *Registry) ImportImageHandler(c *gin.Context) {
 	}
 	tmp.Close()
 
-	out, err := exec.Command("docker", "load", "-i", tmp.Name()).CombinedOutput()
-	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": "docker load 失败: " + err.Error() + " / " + string(out)})
-		return
+	sources, err := collectImageTars(tmp.Name())
+	for _, s := range sources {
+		if s != tmp.Name() {
+			defer os.Remove(s)
+		}
 	}
-	src := parseLoadedImage(string(out))
-	if src == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "未能从 .tar 解析镜像名，输出: " + string(out)})
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
-	base := src
-	if i := strings.LastIndex(src, "/"); i >= 0 {
-		base = src[i+1:]
+	pushed := make([]string, 0, len(sources))
+	for _, srcFile := range sources {
+		out, err := exec.Command("docker", "load", "-i", srcFile).CombinedOutput()
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": "docker load 失败: " + err.Error() + " / " + string(out)})
+			return
+		}
+		src := parseLoadedImage(string(out))
+		if src == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "未能从 .tar 解析镜像名，输出: " + string(out)})
+			return
+		}
+		base := src
+		if i := strings.LastIndex(src, "/"); i >= 0 {
+			base = src[i+1:]
+		}
+		dst := "192.168.173.21/" + project + "/" + base
+		if out, err := exec.Command("docker", "tag", src, dst).CombinedOutput(); err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": "docker tag 失败: " + err.Error() + " / " + string(out)})
+			return
+		}
+		if out, err := exec.Command("docker", "push", dst).CombinedOutput(); err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": "docker push 失败: " + err.Error() + " / " + string(out)})
+			return
+		}
+		pushed = append(pushed, dst)
 	}
-	dst := "192.168.173.21/" + project + "/" + base
-	if out, err := exec.Command("docker", "tag", src, dst).CombinedOutput(); err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": "docker tag 失败: " + err.Error() + " / " + string(out)})
-		return
+
+	resp := gin.H{"images": pushed}
+	if len(pushed) == 1 {
+		resp["image"] = pushed[0]
 	}
-	if out, err := exec.Command("docker", "push", dst).CombinedOutput(); err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": "docker push 失败: " + err.Error() + " / " + string(out)})
-		return
-	}
-	c.JSON(http.StatusCreated, gin.H{"image": dst})
+	c.JSON(http.StatusCreated, resp)
 }
+
+// collectImageTars 判断上传物是什么：
+//   - 根目录有 manifest.json → 直接就是镜像 tar，返回它自己；
+//   - 否则当作发布补丁包，把里面 images/*.tar 解出来返回。
+func collectImageTars(path string) ([]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	br := bufio.NewReaderSize(f, 1<<16)
+	var reader io.Reader = br
+	if magic, _ := br.Peek(2); len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+		gz, gerr := gzip.NewReader(br)
+		if gerr != nil {
+			return nil, gerr
+		}
+		defer gz.Close()
+		reader = gz
+	}
+
+	tr := tar.NewReader(reader)
+	var extracted []string
+	hasRootManifest := false
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			// 压缩包损坏/不是 tar：给出可读提示
+			return nil, &importError{"上传的文件不是有效的 tar/tar.gz 归档: " + err.Error()}
+		}
+		name := strings.TrimPrefix(hdr.Name, "./")
+		if name == "manifest.json" && hdr.Typeflag == tar.TypeReg {
+			hasRootManifest = true
+			continue
+		}
+		if !nestedImageTarRe.MatchString(name) || hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		out, err := os.CreateTemp("", "image-nested-*.tar")
+		if err != nil {
+			return nil, err
+		}
+		n, cerr := io.Copy(out, tr)
+		out.Close()
+		if cerr != nil {
+			os.Remove(out.Name())
+			return nil, cerr
+		}
+		if n == 0 {
+			os.Remove(out.Name())
+			continue
+		}
+		extracted = append(extracted, out.Name())
+	}
+
+	if hasRootManifest {
+		for _, e := range extracted {
+			os.Remove(e)
+		}
+		return []string{path}, nil
+	}
+	if len(extracted) == 0 {
+		return nil, &importError{"该文件既不是 docker save 产物（根目录没有 manifest.json），里面也没有 images/*.tar；请上传 docker save 导出的 .tar，或包含 images/*.tar 的发布补丁包"}
+	}
+	return extracted, nil
+}
+
+// importError 用于把业务提示原样返回给前端。
+type importError struct{ msg string }
+
+func (e *importError) Error() string { return e.msg }
 
 // parseLoadedImage 从 docker load 输出解析 "Loaded image: <name:tag>"。
 func parseLoadedImage(out string) string {
