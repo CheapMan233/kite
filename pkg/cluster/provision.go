@@ -158,6 +158,11 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes [
 	}
 
 	// 配置并启动各节点的 containerd（指向 Harbor，否则 kk 拉镜像时 CRI 未就绪），并先安装 runc。
+	// 节点本地仓库 registry.cnit.local:5000 按约定跑在第一个节点上，所有节点写进 /etc/hosts。
+	registryIP := ""
+	if len(nodes) > 0 {
+		registryIP = nodes[0].Address
+	}
 	runcBin := findRuncBinary(kkWorkdir)
 	for _, n := range nodes {
 		if runcBin != "" {
@@ -168,7 +173,7 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes [
 			}
 		}
 		fmt.Fprintf(logFile, "[clusterone] 配置节点 %s 的 containerd\n", n.Address)
-		if err := configureNodeContainerd(n, logFile); err != nil {
+		if err := configureNodeContainerd(n, registryIP, logFile); err != nil {
 			fmt.Fprintf(logFile, "[clusterone] 节点 %s containerd 配置失败: %v\n", n.Address, err)
 			markProvisionStatus(task, "failed")
 			return
@@ -325,8 +330,9 @@ func copyFileToNode(n provisionNode, localPath, remotePath, mode string) error {
 }
 
 // configureNodeContainerd 在节点上写 containerd systemd unit + config.toml（指向 Harbor）并启动。
-func configureNodeContainerd(n provisionNode, logFile *os.File) error {
-	out, err := runNodeCommand(n, containerdSetupScript)
+// registryIP 是节点本地仓库（registry.cnit.local:5000）所在机器的 IP，通常是第一个节点。
+func configureNodeContainerd(n provisionNode, registryIP string, logFile *os.File) error {
+	out, err := runNodeCommand(n, renderContainerdSetupScript(registryIP))
 	if err != nil {
 		return fmt.Errorf("%w\n%s", err, out)
 	}
@@ -334,9 +340,21 @@ func configureNodeContainerd(n provisionNode, logFile *os.File) error {
 	return nil
 }
 
+// renderContainerdSetupScript 生成 containerd 配置脚本。
+// registryIP 非空时同时写入 /etc/hosts，让节点能解析 registry.cnit.local（离线包用节点本地仓库）。
+func renderContainerdSetupScript(registryIP string) string {
+	hostsLine := ""
+	if registryIP != "" {
+		hostsLine = fmt.Sprintf(
+			"grep -q 'registry.cnit.local' /etc/hosts || echo '%s registry.cnit.local' >> /etc/hosts\n",
+			registryIP)
+	}
+	return strings.Replace(containerdSetupScript, "__HOSTS_LINE__", hostsLine, 1)
+}
+
 // containerdSetupScript 配置 containerd：systemd unit + CRI config（Harbor 为 insecure registry）+ 启动。
 const containerdSetupScript = `set -e
-cat > /etc/systemd/system/containerd.service <<'UNIT'
+__HOSTS_LINE__cat > /etc/systemd/system/containerd.service <<'UNIT'
 [Unit]
 Description=containerd container runtime
 After=network.target local-fs.target
