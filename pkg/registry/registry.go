@@ -387,6 +387,7 @@ type harborRepo struct {
 
 type harborArtifact struct {
 	Type           string           `json:"type"`
+	Digest         string           `json:"digest"`
 	PushTime       string           `json:"push_time"`
 	Size           int64            `json:"size"`
 	Tags           []harborTag      `json:"tags"`
@@ -649,10 +650,86 @@ func (r *Registry) DeleteRepository(ctx context.Context, project, name string) e
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("删除仓库 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
-	r.mu.Lock()
-	r.reposCache = nil
-	r.reposAt = time.Time{}
-	r.mu.Unlock()
+	// 缓存由调用方增量维护（dropRepoFromCache），这里不再整表失效
+	return nil
+}
+
+// DeleteTag 删除某个仓库下的指定 tag。删完如果该制品已经没有 tag，就连同制品一起删掉，释放空间。
+func (r *Registry) DeleteTag(ctx context.Context, project, repo, tag string) error {
+	artsPath := "/api/v2.0/projects/" + url.PathEscape(project) +
+		"/repositories/" + harborRepoPath(repo) + "/artifacts"
+	listPath := artsPath + "?page_size=100&with_tag=true"
+
+	var arts []harborArtifact
+	if err := r.get(ctx, listPath, &arts); err != nil {
+		return fmt.Errorf("读取 %s/%s 的版本失败: %w", project, repo, err)
+	}
+	digest := ""
+	for _, a := range arts {
+		for _, t := range a.Tags {
+			if t.Name == tag {
+				digest = a.Digest
+			}
+		}
+	}
+	if digest == "" {
+		return fmt.Errorf("在 %s/%s 下找不到版本 %q", project, repo, tag)
+	}
+
+	if err := r.deletePath(ctx, artsPath+"/"+digest+"/tags/"+url.PathEscape(tag), "删除版本"); err != nil {
+		return err
+	}
+
+	// 该制品还有别的 tag 就保留；一个都不剩才删制品
+	var after []harborArtifact
+	if err := r.get(ctx, listPath, &after); err == nil {
+		for _, a := range after {
+			if a.Digest == digest && len(a.Tags) == 0 {
+				_ = r.deletePath(ctx, artsPath+"/"+digest, "删除制品")
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// DeleteTagHandler 删除某个仓库下的单个版本（tag）。
+// 用 query 而不是路径参数，避免仓库名里的 /（嵌套仓库）把路由切坏。
+func (r *Registry) DeleteTagHandler(c *gin.Context) {
+	project := strings.TrimSpace(c.Query("project"))
+	repo := strings.TrimSpace(c.Query("repo"))
+	tag := strings.TrimSpace(c.Query("tag"))
+	if project == "" || repo == "" || tag == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "project、repo、tag 都必须提供"})
+		return
+	}
+	if err := r.DeleteTag(c.Request.Context(), project, repo, tag); err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	// 增量刷新这一个仓库的 tag 列表
+	if !r.upsertRepoIntoCache(c.Request.Context(), project, repo) {
+		r.invalidateCache()
+	}
+	c.JSON(http.StatusOK, gin.H{"deleted": true, "tag": tag})
+}
+
+// deletePath 发一个 DELETE 请求（Harbor 成功返回 200/204）。
+func (r *Registry) deletePath(ctx context.Context, path, what string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, r.baseURL+path, nil)
+	if err != nil {
+		return err
+	}
+	req.SetBasicAuth(r.username, r.password)
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("%s失败: %w", what, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusAccepted {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("%s HTTP %d: %s", what, resp.StatusCode, strings.TrimSpace(string(b)))
+	}
 	return nil
 }
 

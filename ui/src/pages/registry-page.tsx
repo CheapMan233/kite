@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, ArrowUpDown, Box, RefreshCw, Search, Trash2, Upload } from 'lucide-react'
+import { ArrowDown, ArrowUp, ArrowUpDown, Box, RefreshCw, Search, Trash2, Upload, X } from 'lucide-react'
 import { toast } from 'sonner'
 
 import { DeleteConfirmationDialog } from '@/components/delete-confirmation-dialog'
@@ -16,7 +16,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { usePageTitle } from '@/hooks/use-page-title'
 import { apiClient } from '@/lib/api-client'
-import { deleteRegistryRepository, importRegistryImage } from '@/lib/api'
+import { deleteRegistryRepository, deleteRegistryTag, importRegistryImage } from '@/lib/api'
 import { formatDate } from '@/lib/utils'
 
 type RepoInfo = {
@@ -85,6 +85,12 @@ export function RegistryPage() {
   const [uploadOpen, setUploadOpen] = useState(false)
   const [uploadProject, setUploadProject] = useState('')
   const [uploadRepo, setUploadRepo] = useState('')
+  const [tagToDelete, setTagToDelete] = useState<{
+    project: string
+    repo: string
+    tag: string
+  } | null>(null)
+  const [deletingTag, setDeletingTag] = useState(false)
   const [uploading, setUploading] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
 
@@ -181,6 +187,23 @@ export function RegistryPage() {
       toast.error((e as Error)?.message || '删除失败')
     } finally {
       setDeleting(false)
+    }
+  }
+
+  const handleDeleteTag = async () => {
+    if (!tagToDelete) {
+      return
+    }
+    setDeletingTag(true)
+    try {
+      await deleteRegistryTag(tagToDelete.project, tagToDelete.repo, tagToDelete.tag)
+      toast.success(`已删除版本 ${tagToDelete.tag}`)
+      setTagToDelete(null)
+      await load()
+    } catch (e) {
+      toast.error((e as Error)?.message || '删除版本失败')
+    } finally {
+      setDeletingTag(false)
     }
   }
 
@@ -345,9 +368,23 @@ export function RegistryPage() {
                         repo.tags.map((tag) => (
                           <span
                             key={tag}
-                            className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs"
+                            className="group inline-flex items-center gap-0.5 rounded bg-muted px-1.5 py-0.5 font-mono text-xs"
                           >
                             {tag}
+                            <button
+                              type="button"
+                              title={`删除版本 ${tag}`}
+                              className="ml-0.5 opacity-40 transition-opacity hover:text-destructive hover:opacity-100"
+                              onClick={() =>
+                                setTagToDelete({
+                                  project: repo.project,
+                                  repo: repo.name,
+                                  tag,
+                                })
+                              }
+                            >
+                              <X className="size-3" />
+                            </button>
                           </span>
                         ))
                       )}
@@ -390,7 +427,23 @@ export function RegistryPage() {
         resourceType="镜像"
         onConfirm={() => void handleDelete()}
         isDeleting={deleting}
-        additionalNote="删除后将从 Harbor 移除该镜像仓库及所有 tag。"
+        additionalNote="删除后将从 Harbor 移除该镜像仓库及所有 tag（只想删某个版本请直接点该 tag 旁的 ×）。"
+      />
+
+      <DeleteConfirmationDialog
+        open={Boolean(tagToDelete)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setTagToDelete(null)
+          }
+        }}
+        resourceName={
+          tagToDelete ? `${tagToDelete.repo}:${tagToDelete.tag}` : ''
+        }
+        resourceType="镜像版本"
+        onConfirm={() => void handleDeleteTag()}
+        isDeleting={deletingTag}
+        additionalNote="只删除这一个版本，同仓库其它 tag 不受影响。"
       />
 
       <Dialog open={uploadOpen} onOpenChange={setUploadOpen}>

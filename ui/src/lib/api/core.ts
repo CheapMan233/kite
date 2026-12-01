@@ -286,6 +286,16 @@ export const deleteRegistryRepository = (
   )
 }
 
+/** 删除镜像仓库下的单个版本（tag），不影响同仓库其它 tag */
+export const deleteRegistryTag = (
+  project: string,
+  repo: string,
+  tag: string
+): Promise<{ deleted: boolean; tag: string }> => {
+  const q = new URLSearchParams({ project, repo, tag }).toString()
+  return apiClient.delete<{ deleted: boolean; tag: string }>(`/registry/tags?${q}`)
+}
+
 export const importRegistryImage = (
   project: string,
   file: File,
