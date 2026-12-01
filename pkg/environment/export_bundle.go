@@ -51,8 +51,9 @@ func ExportBundleHandler(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Namespace string               `json:"namespace"`
-		Steps     []model.TemplateStep `json:"steps"`
+		Namespace   string               `json:"namespace"`
+		Steps       []model.TemplateStep `json:"steps"`
+		IncludeBase bool                 `json:"includeBase"`
 	}
 	_ = c.ShouldBindJSON(&req)
 
@@ -89,7 +90,7 @@ func ExportBundleHandler(c *gin.Context) {
 			model.DB.Model(&model.ExportTask{}).Where("id = ?", task.ID).Update("log", sb.String())
 		}
 		status := "success"
-		if err := runExport(context.Background(), cs, tpl.Name, steps, ns, dir, logf); err != nil {
+		if err := runExport(context.Background(), cs, tpl.Name, steps, ns, dir, req.IncludeBase, logf); err != nil {
 			status = "failed"
 			logf("失败: %v", err)
 		}
@@ -102,7 +103,7 @@ func ExportBundleHandler(c *gin.Context) {
 }
 
 // runExport 真正执行导出：先出清单，再逐个拉 chart 与镜像。
-func runExport(ctx context.Context, cs *cluster.ClientSet, tplName string, steps []model.TemplateStep, ns, dir string, logf func(string, ...any)) error {
+func runExport(ctx context.Context, cs *cluster.ClientSet, tplName string, steps []model.TemplateStep, ns, dir string, includeBase bool, logf func(string, ...any)) error {
 	if err := os.MkdirAll(filepath.Join(dir, "charts"), 0o755); err != nil {
 		return err
 	}
@@ -167,6 +168,14 @@ func runExport(ctx context.Context, cs *cluster.ClientSet, tplName string, steps
 	if err := writeBundleManifests(dir, m); err != nil {
 		return err
 	}
+	// 4) 基础包 / 底座包：交付包要能在裸机上从零装起（系统除外）
+	if includeBase {
+		if err := copyBasePackages(dir, logf); err != nil {
+			return err
+		}
+	} else {
+		logf("跳过基础包/底座包（includeBase=false）")
+	}
 	if err := writeInstallScript(dir, m, chartFiles); err != nil {
 		return err
 	}
@@ -197,6 +206,34 @@ func rewriteChartToLocal(tgz string) error {
 	if out, err := exec.Command("sh", "-c", fmt.Sprintf("cd %s && tar czf %s *", tmp, tgz)).CombinedOutput(); err != nil {
 		return fmt.Errorf("重新打包失败: %v %s", err, strings.TrimSpace(string(out)))
 	}
+	return nil
+}
+
+// BasePackageRoot 基础包/底座包在控制端的来源目录
+const BasePackageRoot = "/data/pkg"
+
+// basePackages 交付包里要带的基础/底座目录（系统除外，其余都走包内）。
+var basePackages = []string{"ubuntu-2404-deps", "openeuler-2403-deps", "kubekey", "images"}
+
+// copyBasePackages 把基础包（OS 依赖 deb/rpm）与底座包（kk + 离线二进制）复制进交付包。
+func copyBasePackages(dir string, logf func(string, ...any)) error {
+	baseDir := filepath.Join(dir, "base")
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		return err
+	}
+	for _, name := range basePackages {
+		src := filepath.Join(BasePackageRoot, name)
+		st, err := os.Stat(src)
+		if err != nil || !st.IsDir() {
+			logf("  跳过 base/%s（%s 不存在）", name, src)
+			continue
+		}
+		logf("  复制 base/%s …", name)
+		if out, err := exec.Command("cp", "-a", src, filepath.Join(baseDir, name)).CombinedOutput(); err != nil {
+			return fmt.Errorf("复制 %s 失败: %v %s", name, err, strings.TrimSpace(string(out)))
+		}
+	}
+	// 记录到清单，便于装机时核对
 	return nil
 }
 
@@ -246,6 +283,10 @@ else
 fi
 
 echo "==> 3/3 安装 chart 到命名空间 $NAMESPACE"
+if [ -d "$DIR/base" ]; then
+  echo "    检测到 base/（基础包 + 底座包）；裸机请先执行其中的安装步骤："
+  ls -1 "$DIR/base" | sed 's/^/      base\//'
+fi
 # 仓库地址不是默认值时，chart 内的引用也要跟着改，否则 pod 仍会去拉 registry.cnit.local
 CHART_DIR="$DIR/charts"
 VALUES_DIR="$DIR/values"

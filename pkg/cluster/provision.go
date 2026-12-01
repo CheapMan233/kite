@@ -355,6 +355,15 @@ OOMScoreAdjust=-999
 WantedBy=multi-user.target
 UNIT
 mkdir -p /etc/containerd/certs.d/192.168.173.21
+# 交付包用节点本地仓库 registry.cnit.local:5000；config_path 指向 certs.d 后，
+# 新增仓库只需加 hosts.toml，不必再重启 containerd。
+mkdir -p /etc/containerd/certs.d/registry.cnit.local:5000
+cat > /etc/containerd/certs.d/registry.cnit.local:5000/hosts.toml <<'LOCALHOSTS'
+server = "http://registry.cnit.local:5000"
+[host."http://registry.cnit.local:5000"]
+  capabilities = ["pull", "resolve"]
+  skip_verify = true
+LOCALHOSTS
 cat > /etc/containerd/config.toml <<'CONFIG'
 version = 2
 [plugins]
@@ -369,6 +378,7 @@ version = 2
           [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
             SystemdCgroup = true
     [plugins."io.containerd.grpc.v1.cri".registry]
+      config_path = "/etc/containerd/certs.d"
       [plugins."io.containerd.grpc.v1.cri".registry.mirrors]
         [plugins."io.containerd.grpc.v1.cri".registry.mirrors."192.168.173.21"]
           endpoint = ["http://192.168.173.21"]
