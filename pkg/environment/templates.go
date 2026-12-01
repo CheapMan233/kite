@@ -150,8 +150,11 @@ type middlewareComponent struct {
 var middlewareComponents = []middlewareComponent{
 	{"middleware-mysql", "MySQL（KubeBlocks）", [][2]string{{"Cluster", "mysql"}}},
 	{"middleware-kafka", "Kafka（KubeBlocks）", [][2]string{{"Cluster", "kafka"}, {"Service", "kafka"}}},
-	// Redis 不在清单里手工写：官方用中心仓的 middleware/redis（bitnami replication，
-	// 1 master + 2 replica + sentinel），在模板里作为 helm 步骤下发。
+	// 隔离环境用单实例 Redis（Deployment + Service redis，不带哨兵）；
+	// 独立中间件模板用中心仓 middleware/redis chart（bitnami 1 master + 2 replica）。
+	{"middleware-redis", "Redis 单实例", [][2]string{
+		{"Deployment", "redis"}, {"Service", "redis"},
+	}},
 	{"middleware-elasticsearch", "Elasticsearch", [][2]string{
 		{"Service", "elasticsearch"}, {"StatefulSet", "elasticsearch"},
 	}},
@@ -269,6 +272,31 @@ spec:
     spec:
       accessModes: [ReadWriteOnce]
       resources: {requests: {storage: 10Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: redis, namespace: __NS__}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: redis}}
+  template:
+    metadata: {labels: {app: redis}}
+    spec:
+      containers:
+      - name: redis
+        image: registry.cnit.local:5000/bitnamilegacy/redis:7.2.4-debian-12-r9
+        args: ["redis-server", "--requirepass", "cnit", "--appendonly", "no", "--save", ""]
+        ports: [{containerPort: 6379}]
+        resources:
+          requests: {cpu: "200m", memory: "128Mi"}
+          limits: {cpu: "1", memory: "1Gi"}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: redis, namespace: __NS__}
+spec:
+  selector: {app: redis}
+  ports: [{port: 6379, targetPort: 6379}]
 ---
 apiVersion: v1
 kind: Service

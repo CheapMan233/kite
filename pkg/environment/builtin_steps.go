@@ -13,10 +13,10 @@ import (
 
 // 内置动作的名字（模板步骤展示用）。
 var builtinStepNames = map[string]string{
-	"middleware":          "下发中间件（MySQL/ES/Kafka/TDengine，Redis 由 chart 单独下发）",
+	"middleware":          "下发中间件（MySQL/ES/Kafka/Redis/TDengine）",
 	"middleware-mysql":          "MySQL（KubeBlocks）",
 	"middleware-kafka":          "Kafka（KubeBlocks）",
-	"middleware-redis":          "Redis 哨兵（redis + redis-sentinel）",
+	"middleware-redis":          "Redis 单实例",
 	"middleware-elasticsearch":  "Elasticsearch",
 	"middleware-tdengine":       "TDengine",
 	"mysql-root-password": "重置 MySQL root 密码",
@@ -154,25 +154,41 @@ func ensureBuiltinSteps() {
 			next := append(append(builtinPreSteps(), steps...), builtinPostSteps()...)
 			steps = next
 		}
-		// Redis 改由中心仓官方 chart 下发（bitnami replication，1 master + 2 replica + sentinel）。
-		// 老模板里没有 redis 步骤时补一个，放在中间件步骤之后。
+		// Redis：隔离环境用单实例清单步骤（Deployment + Service redis，不带哨兵）；
+		// 老的 helm redis 步骤（bitnami 1主2从）会被替换成这个 builtin 步骤。
 		hasRedis := false
 		insertAt := -1
 		for i, s := range steps {
-			if s.Type == "helm" && s.Chart == "redis" {
+			if s.Builtin == "middleware-redis" {
 				hasRedis = true
-				break
 			}
 			if s.Type == "builtin" && s.Builtin == "middleware" {
 				insertAt = i + 1
 			}
 		}
 		if !hasRedis {
-			redisStep := model.TemplateStep{Type: "helm", Name: "redis", Project: "middleware", Chart: "redis"}
+			redisStep := model.TemplateStep{Type: "builtin", Builtin: "middleware-redis", Name: builtinStepNames["middleware-redis"]}
+			// 去掉已存在的 helm redis 步骤，避免两套 Redis 并存
+			filtered := make([]model.TemplateStep, 0, len(steps))
+			for _, s := range steps {
+				if s.Type == "helm" && s.Chart == "redis" {
+					continue
+				}
+				filtered = append(filtered, s)
+			}
+			steps = filtered
 			if insertAt < 0 || insertAt > len(steps) {
 				steps = append(steps, redisStep)
 			} else {
 				steps = append(steps[:insertAt], append([]model.TemplateStep{redisStep}, steps[insertAt:]...)...)
+			}
+		}
+		// 内置步骤的显示名跟随代码更新（如 Redis 从哨兵改单实例）
+		for i, s := range steps {
+			if s.Type == "builtin" && s.Builtin != "" {
+				if want := builtinStepNames[s.Builtin]; want != "" && want != s.Name {
+					steps[i].Name = want
+				}
 			}
 		}
 		b, err := json.Marshal(steps)
