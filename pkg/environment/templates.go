@@ -3,9 +3,12 @@ package environment
 import (
 	"bytes"
 	"context"
+	_ "embed"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -18,6 +21,12 @@ import (
 	"k8s.io/client-go/tools/remotecommand"
 	"sigs.k8s.io/yaml"
 )
+
+// 新环境默认写入的 general license（PESS 未激活时 UI 会提示未授权）。
+// 可用环境变量 CLUSTERONE_DEFAULT_LICENSE 覆盖。
+//
+//go:embed default-license.txt
+var defaultLicenseBlob string
 
 // chartSpec 描述一个待下发 chart：release 名 + 中心仓项目 + chart 名。
 type chartSpec struct {
@@ -368,15 +377,27 @@ func initMySQL(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Wri
 		return err
 	}
 	rootPwd := string(secret.Data["password"])
-	cmd := fmt.Sprintf(`mysql -h127.0.0.1 -uroot -p%s -e "ALTER USER 'root'@'%%' IDENTIFIED BY 'cnit'; FLUSH PRIVILEGES;"`, rootPwd)
+	// 重复下发时 root 密码可能已经是 cnit，两个候选都试一次，避免白等 3 分钟
+	pwdCandidates := []string{rootPwd}
+	if rootPwd != "cnit" {
+		pwdCandidates = append(pwdCandidates, "cnit")
+	}
 	// Pod 4/4 Ready 不等于 3306 已经监听，需要重试等待
 	var lastErr error
-	for i := 0; i < 36; i++ {
-		if err := execInPod(ctx, cs, ns, "mysql-mysql-0", "mysql", cmd); err == nil {
-			lastErr = nil
+	for i := 0; i < 12; i++ {
+		done := false
+		for _, pwd := range pwdCandidates {
+			cmd := fmt.Sprintf(`mysql -h127.0.0.1 -uroot -p%s -e "ALTER USER 'root'@'%%' IDENTIFIED BY 'cnit'; FLUSH PRIVILEGES;"`, pwd)
+			if err := execInPod(ctx, cs, ns, "mysql-mysql-0", "mysql", cmd); err == nil {
+				lastErr = nil
+				done = true
+				break
+			} else {
+				lastErr = err
+			}
+		}
+		if done {
 			break
-		} else {
-			lastErr = err
 		}
 		select {
 		case <-ctx.Done():
@@ -601,6 +622,66 @@ func stripDockerBinary(pspec map[string]interface{}) {
 	}
 }
 
+// writeDefaultLicense 给新环境写入默认 general license：已存在则不覆盖。
+// 内置值来自现网可用的 general license，可用 CLUSTERONE_DEFAULT_LICENSE 覆盖。
+func writeDefaultLicense(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
+	lic := strings.TrimSpace(defaultLicenseBlob)
+	if v := strings.TrimSpace(os.Getenv("CLUSTERONE_DEFAULT_LICENSE")); v != "" {
+		lic = v
+	}
+	if lic == "" {
+		return nil
+	}
+	// 经 base64 传输，避免长串/特殊字符在 /bin/sh -c 里被转义出错
+	sql := "INSERT INTO base.license " +
+		"(created_at,updated_at,license,name,app,version,type,services,policy,license_id,build_at,effected_at,expired_at) " +
+		"SELECT NOW(3),NOW(3),'" + lic + "','','','','general','[]'," +
+		"'{\"migrationAllowed\": false, \"authUnavailableMode\": \"useLastKnownGood\", \"machineCodeMismatchAction\": \"block\"}'," +
+		"'GeneralLicense','0000-00-00 00:00:00','2026-11-26 09:33:58','2026-12-27 09:34:00' " +
+		"WHERE NOT EXISTS (SELECT 1 FROM base.license WHERE type='general')"
+	b64 := base64.StdEncoding.EncodeToString([]byte(sql))
+	cmd := fmt.Sprintf("echo %s | base64 -d > /tmp/lic.sql && mysql -h127.0.0.1 -uroot -pcnit base < /tmp/lic.sql", b64)
+	var lastErr error
+	for i := 0; i < 12; i++ {
+		if err := execInPod(ctx, cs, ns, "mysql-mysql-0", "mysql", cmd); err == nil {
+			logf(log, "  默认 license 已写入 base.license（general，到期 2026-12-27）")
+			return nil
+		} else {
+			lastErr = err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return fmt.Errorf("写入默认 license 失败: %w", lastErr)
+}
+
+// applyTbosDDL 把 TBOS 建表脚本导入 tbos 库（模板路径原先漏了这步，导致 cgi/cmdb 启动报表不存在）。
+// 原始 DDL 用的是不带 IF NOT EXISTS 的 CREATE TABLE，这里改写后再执行，保证可重复下发。
+func applyTbosDDL(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
+	if strings.TrimSpace(tbosDDL) == "" {
+		return nil
+	}
+	ddl := strings.ReplaceAll(tbosDDL, "CREATE TABLE `", "CREATE TABLE IF NOT EXISTS `")
+	var lastErr error
+	for i := 0; i < 12; i++ {
+		if err := execSQL(ctx, cs, ns, ddl, log); err == nil {
+			logf(log, "  TBOS 库表已初始化")
+			return nil
+		} else {
+			lastErr = err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return fmt.Errorf("初始化 TBOS 库表失败: %w", lastErr)
+}
+
 // provisionEnvironmentAfterInstall 补齐隔离环境的全套收尾，与参考下发脚本保持一致：
 // 中间件（MySQL/ES/Kafka/TDengine/Redis）-> 11 个业务库 -> RBAC -> hostAliases -> Kafka topic -> 端口。
 func provisionEnvironmentAfterInstall(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) {
@@ -616,6 +697,12 @@ func provisionEnvironmentAfterInstall(ctx context.Context, cs *cluster.ClientSet
 		}
 		if err := initDatabases(ctx, cs, ns, log); err != nil {
 			logf(log, "  警告: 业务库初始化失败: %v", err)
+		}
+		if err := applyTbosDDL(ctx, cs, ns, log); err != nil {
+			logf(log, "  警告: TBOS 库表初始化失败: %v", err)
+		}
+		if err := writeDefaultLicense(ctx, cs, ns, log); err != nil {
+			logf(log, "  警告: 默认 license 写入失败: %v", err)
 		}
 	}
 	logf(log, "[收尾] RBAC / hostAliases / Kafka / 端口")
@@ -808,9 +895,11 @@ func execInPod(ctx context.Context, cs *cluster.ClientSet, ns, pod, container, c
 		Resource("pods").Name(pod).Namespace(ns).SubResource("exec").
 		VersionedParams(&corev1.PodExecOptions{
 			Container: container,
-			Command:   []string{"/bin/sh", "-c", cmd},
-			Stdout:    true,
-			Stderr:    true,
+			// 用子 shell 包一层再接 /dev/null：既避免 mysql 等在认证失败时阻塞读 stdin，
+			// 又不会覆盖命令内部自己的 `< file` 重定向
+			Command: []string{"/bin/sh", "-c", "(" + cmd + ") </dev/null"},
+			Stdout:  true,
+			Stderr:  true,
 		}, scheme.ParameterCodec)
 
 	exec, err := remotecommand.NewSPDYExecutor(cs.K8sClient.Configuration, http.MethodPost, req.URL())

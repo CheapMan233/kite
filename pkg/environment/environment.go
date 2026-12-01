@@ -425,6 +425,13 @@ func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, proje
 	if len(imageValues) > 0 {
 		values["image"] = imageValues
 	}
+	// TBOS 系 chart 的 env 默认指向 TiDB（tidb-tidb.middleware:4000），本方案用 KubeBlocks MySQL，
+	// 端口必须改成 3306；其余 REDIS/KAFKA 地址由 hostAliases 解析，保持 chart 默认即可
+	if project == "tbos" {
+		values["env"] = map[string]interface{}{
+			"MYSQL_ADDR": "mysql-mysql:3306",
+		}
+	}
 	// 统一用 helm template 渲染、剔除 nodePort 行后再 apply：
 	// chart 里写死的 nodePort（80/6080/27481…）与 ClusterIP 类型冲突或超出合法区间，不能直接提交给 API Server
 	rel, err := helmutil.InstallRelease(ctx, cfg, loaded, values, helmutil.InstallReleaseOptions{
