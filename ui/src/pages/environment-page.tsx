@@ -217,6 +217,12 @@ export function EnvironmentPage() {
   const [planning, setPlanning] = useState(false)
   const [manifest, setManifest] = useState<ExportManifest | null>(null)
   const [loadingManifest, setLoadingManifest] = useState(false)
+  const [exportTask, setExportTask] = useState<{
+    id: number
+    status: string
+    dir?: string
+    log?: string
+  } | null>(null)
   const [templateToDelete, setTemplateToDelete] = useState<Template | null>(null)
   const [logTask, setLogTask] = useState<DeployTask | null>(null)
   const [envPods, setEnvPods] = useState<{ env: EnvironmentInfo; pods: EnvironmentPod[] } | null>(null)
@@ -440,6 +446,47 @@ export function EnvironmentPage() {
       toast.error((e as Error)?.message || '导出清单失败')
     } finally {
       setLoadingManifest(false)
+    }
+  }
+
+  const exportBundle = async () => {
+    if (!deployTemplate) return
+    const cl = targetCluster || currentCluster
+    if (!cl) {
+      toast.error('请选择目标集群')
+      return
+    }
+    if (!manifest?.ok) {
+      toast.error('依赖不完整，请先点「导出清单」确认全部 found')
+      return
+    }
+    try {
+      const r = await apiClient.post<{ taskId: number; dir: string }>(
+        `/_clusters/${encodeURIComponent(cl)}/env-templates/${deployTemplate.id}/export`,
+        { steps: deploySteps }
+      )
+      setExportTask({ id: r.taskId, status: 'running', dir: r.dir })
+      toast.success('导出已开始')
+      const timer = window.setInterval(async () => {
+        try {
+          const t = await apiClient.get<{
+            id: number
+            status: string
+            dir: string
+            log: string
+          }>(`/export-tasks/${r.taskId}`)
+          setExportTask({ id: t.id, status: t.status, dir: t.dir, log: t.log })
+          if (t.status === 'success' || t.status === 'failed') {
+            window.clearInterval(timer)
+            if (t.status === 'success') toast.success('离线包导出完成')
+            else toast.error('离线包导出失败，请看日志')
+          }
+        } catch {
+          window.clearInterval(timer)
+        }
+      }, 2500)
+    } catch (e) {
+      toast.error((e as Error)?.message || '导出失败')
     }
   }
 
@@ -1799,6 +1846,13 @@ export function EnvironmentPage() {
             <Button variant="outline" onClick={() => void loadManifest()} disabled={loadingManifest}>
               {loadingManifest ? '解析中…' : '导出清单'}
             </Button>
+            <Button
+              variant="outline"
+              onClick={() => void exportBundle()}
+              disabled={!manifest?.ok || exportTask?.status === 'running'}
+            >
+              {exportTask?.status === 'running' ? '导出中…' : '导出离线包'}
+            </Button>
             <div className="flex gap-2">
               <Button variant="outline" onClick={() => setDeployTemplate(null)} disabled={deploying}>
                 取消
@@ -1808,6 +1862,22 @@ export function EnvironmentPage() {
               </Button>
             </div>
           </DialogFooter>
+
+          {exportTask && (
+            <div className="space-y-1 rounded-md border p-3 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-medium">
+                  离线包导出 {exportTask.status === 'success' ? '完成' : exportTask.status === 'failed' ? '失败' : '进行中…'}
+                </span>
+                <span className="font-mono text-muted-foreground">{exportTask.dir}</span>
+              </div>
+              {exportTask.log && (
+                <pre className="max-h-32 overflow-auto rounded bg-muted/40 p-2 text-[11px] leading-relaxed">
+                  {exportTask.log.split('\n').slice(-8).join('\n')}
+                </pre>
+              )}
+            </div>
+          )}
 
           {manifest && (
             <div className="space-y-2 rounded-md border p-3 text-xs">
