@@ -14,7 +14,7 @@ import (
 // 内置动作的名字（模板步骤展示用）。
 var builtinStepNames = map[string]string{
 	"middleware":          "下发中间件（MySQL/ES/Kafka/Redis/TDengine）",
-	"middleware-mysql":          "MySQL（KubeBlocks）",
+	"middleware-mysql":          "数据库（TiDB/MySQL）",
 	"middleware-kafka":          "Kafka（KubeBlocks）",
 	"middleware-redis":          "Redis 单实例 + 哨兵",
 	"middleware-elasticsearch":  "Elasticsearch",

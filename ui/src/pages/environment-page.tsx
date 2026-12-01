@@ -1482,13 +1482,13 @@ export function EnvironmentPage() {
                         <span className="text-xs text-muted-foreground">数据库类型</span>
                         <select
                           className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
-                          value={s.params?.db || 'mysql'}
+                          value={s.params?.db || 'tidb'}
                           onChange={(e) =>
                             updateStep(i, { params: { ...(s.params || {}), db: e.target.value } })
                           }
                         >
+                          <option value="tidb">TiDB（TiDB Operator，默认）</option>
                           <option value="mysql">MySQL（KubeBlocks）</option>
-                          <option value="tidb">TiDB（TiDB Operator）</option>
                         </select>
                       </div>
                     )}

@@ -526,21 +526,18 @@ func sanitizeName(s string) string {
 const MiddlewareTemplateName = "中间件（MySQL/TiDB）"
 
 // middlewareTemplateSteps 中间件模板的步骤：每个组件单独一步，可单独增删/排序。
+// 数据库默认 TiDB，可切 MySQL；Redis 固定单实例 + 哨兵（chart 做不出该拓扑，用内置步骤）。
 func middlewareTemplateSteps(db string) []model.TemplateStep {
 	if db == "" {
-		db = "mysql"
+		db = "tidb"
 	}
 	out := []model.TemplateStep{{
 		Type: "builtin", Builtin: "middleware-mysql",
 		Name:   builtinStepNames["middleware-mysql"],
 		Params: map[string]string{"db": db},
 	}}
-	// Redis 用中心仓官方 chart：bitnami replication，1 master + 2 replica + sentinel
-	out = append(out, model.TemplateStep{
-		Type: "helm", Name: "redis", Project: "middleware", Chart: "redis",
-	})
 	for _, k := range []string{
-		"middleware-kafka", "middleware-elasticsearch", "middleware-tdengine",
+		"middleware-kafka", "middleware-redis", "middleware-elasticsearch", "middleware-tdengine",
 	} {
 		out = append(out, model.TemplateStep{Type: "builtin", Builtin: k, Name: builtinStepNames[k]})
 	}
@@ -552,7 +549,7 @@ func middlewareTemplateSteps(db string) []model.TemplateStep {
 func seedMiddlewareTemplate() {
 	var tpl model.EnvironmentTemplate
 	if err := model.DB.Where("name = ?", MiddlewareTemplateName).First(&tpl).Error; err != nil {
-		b, err := json.Marshal(middlewareTemplateSteps("mysql"))
+		b, err := json.Marshal(middlewareTemplateSteps("tidb"))
 		if err != nil {
 			return
 		}
@@ -577,9 +574,34 @@ func seedMiddlewareTemplate() {
 		model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", tpl.ID).Update("steps", string(b))
 		return
 	}
+	// 内置步骤显示名跟随代码；数据库默认值也从 mysql 迁到 tidb（仅当用户没改过名字）
+	changed := false
 	for i, s := range steps {
-		if s.Type == "builtin" && s.Builtin == "middleware-redis" {
-			steps[i] = model.TemplateStep{Type: "helm", Name: "redis", Project: "middleware", Chart: "redis"}
+		if s.Type != "builtin" {
+			continue
+		}
+		if want := builtinStepNames[s.Builtin]; want != "" && want != s.Name {
+			steps[i].Name = want
+			changed = true
+		}
+		if s.Builtin == "middleware-mysql" && (s.Params["db"] == "" || s.Params["db"] == "mysql") &&
+			s.Name == "MySQL（KubeBlocks）" {
+			if steps[i].Params == nil {
+				steps[i].Params = map[string]string{}
+			}
+			steps[i].Params["db"] = "tidb"
+			changed = true
+		}
+	}
+	if changed {
+		if b, err := json.Marshal(steps); err == nil {
+			model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", tpl.ID).Update("steps", string(b))
+		}
+	}
+	for i, s := range steps {
+		// helm 的 redis 步骤（会带版本选择、且拓扑不符）换成固定的单实例+哨兵内置步骤
+		if s.Type == "helm" && s.Chart == "redis" {
+			steps[i] = model.TemplateStep{Type: "builtin", Builtin: "middleware-redis", Name: builtinStepNames["middleware-redis"]}
 			if b, err := json.Marshal(steps); err == nil {
 				model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", tpl.ID).Update("steps", string(b))
 			}
