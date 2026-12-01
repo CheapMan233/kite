@@ -508,20 +508,27 @@ func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, proje
 
 // renderChart 只渲染不落库：下发与「下发前资源预估」共用同一套 values，
 // 保证预估的就是真正会被创建的东西。
+// renderChart 只渲染不落库：下发与「下发前资源预估」共用同一套 values。
 func renderChart(ctx context.Context, cs *cluster.ClientSet, ns, release, project, chartName, chartVersion, imageVersion, imageRepo string, log io.Writer) (string, error) {
+	manifest, _, err := renderChartFull(ctx, cs, ns, release, project, chartName, chartVersion, imageVersion, imageRepo, log)
+	return manifest, err
+}
+
+// renderChartFull 同 renderChart，但把实际使用的 values 一并返回（导出离线包时写成 values.yaml）。
+func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, project, chartName, chartVersion, imageVersion, imageRepo string, log io.Writer) (string, map[string]interface{}, error) {
 	ref := "oci://" + CentralRegistry + "/" + project + "/" + chartName
 	if chartVersion != "" {
 		ref += ":" + chartVersion
 	}
 	loaded, err := helmutil.LoadArchive(ref, nil)
 	if err != nil {
-		return "", fmt.Errorf("拉取 %s 失败: %w", ref, err)
+		return "", nil, fmt.Errorf("拉取 %s 失败: %w", ref, err)
 	}
 	rewriteChartRefs(loaded, ns)
 
 	cfg, err := helmutil.NewActionConfig(cs.K8sClient.Configuration, helmutil.StorageNamespace(ns))
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	values := map[string]interface{}{
 		"namespace": ns,
@@ -589,9 +596,9 @@ func renderChart(ctx context.Context, cs *cluster.ClientSet, ns, release, projec
 		DryRun:          true,
 	})
 	if err != nil || rel == nil || rel.Manifest == "" {
-		return "", fmt.Errorf("渲染 %s 失败: %v", release, err)
+		return "", nil, fmt.Errorf("渲染 %s 失败: %v", release, err)
 	}
-	return rel.Manifest, nil
+	return rel.Manifest, values, nil
 }
 
 // rewriteChartRefs 重写 chart 模板与默认值：registry.cnit.local → 中心仓；pess-bob → 当前 ns。

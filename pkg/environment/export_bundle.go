@@ -19,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/zxh326/kite/pkg/cluster"
 	"github.com/zxh326/kite/pkg/model"
+	"sigs.k8s.io/yaml"
 )
 
 // ExportRoot 离线交付包落盘的根目录
@@ -118,6 +119,9 @@ func runExport(ctx context.Context, cs *cluster.ClientSet, tplName string, steps
 
 	// 1) chart：helm pull 到 charts/，并把里面的中心仓地址改回节点本地仓库
 	var chartFiles []bundleChart
+	if err := os.MkdirAll(filepath.Join(dir, "values"), 0o755); err != nil {
+		return err
+	}
 	for _, ch := range m.Charts {
 		logf("拉取 chart %s/%s:%s", ch.Project, ch.Chart, ch.Version)
 		cmd := exec.CommandContext(ctx, "helm", "pull",
@@ -130,6 +134,18 @@ func runExport(ctx context.Context, cs *cluster.ClientSet, tplName string, steps
 		tgz := filepath.Join(dir, "charts", file)
 		if err := rewriteChartToLocal(tgz); err != nil {
 			return fmt.Errorf("改写 chart %s 的镜像地址失败: %w", ch.Chart, err)
+		}
+		// 同一套 values 写成 values.yaml：与验证时完全一致，装机时用 -f 传入
+		_, vals, rerr := renderChartFull(ctx, cs, ns, ch.Chart, ch.Project, ch.Chart, ch.Version, "", "", io.Discard)
+		if rerr != nil {
+			logf("  警告: 生成 %s 的 values 失败: %v", ch.Chart, rerr)
+		} else {
+			if b, merr := yaml.Marshal(vals); merr == nil {
+				body := strings.ReplaceAll(string(b), CentralRegistry, LocalRegistry)
+				if werr := os.WriteFile(filepath.Join(dir, "values", file+".yaml"), []byte(body), 0o644); werr != nil {
+					return werr
+				}
+			}
 		}
 		chartFiles = append(chartFiles, bundleChart{ch.Project, ch.Chart, ch.Version, file})
 	}
@@ -232,10 +248,12 @@ fi
 echo "==> 3/3 安装 chart 到命名空间 $NAMESPACE"
 # 仓库地址不是默认值时，chart 内的引用也要跟着改，否则 pod 仍会去拉 registry.cnit.local
 CHART_DIR="$DIR/charts"
+VALUES_DIR="$DIR/values"
 if [ "$REGISTRY" != "registry.cnit.local:5000" ]; then
-  echo "    改写 chart 内的仓库地址为 $REGISTRY"
+  echo "    改写 chart/values 内的仓库地址为 $REGISTRY"
   CHART_DIR="$DIR/.charts-$REGISTRY"
-  rm -rf "$CHART_DIR"; mkdir -p "$CHART_DIR"
+  VALUES_DIR="$DIR/.values-$REGISTRY"
+  rm -rf "$CHART_DIR" "$VALUES_DIR"; mkdir -p "$CHART_DIR" "$VALUES_DIR"
   for tgz in "$DIR"/charts/*.tgz; do
     tmp="$(mktemp -d)"
     tar xzf "$tgz" -C "$tmp"
@@ -245,14 +263,21 @@ if [ "$REGISTRY" != "registry.cnit.local:5000" ]; then
     ( cd "$tmp" && tar czf "$CHART_DIR/$(basename "$tgz")" * )
     rm -rf "$tmp"
   done
+  for vf in "$DIR"/values/*.yaml; do
+    [ -f "$vf" ] || continue
+    sed "s|registry.cnit.local:5000|$REGISTRY|g" "$vf" > "$VALUES_DIR/$(basename "$vf")"
+  done
 fi
 HELM_EXTRA=()
 install_chart() {  # $1=release  $2=chart 文件
+  VF="$VALUES_DIR/$2.yaml"
+  ARGS=()
+  [ -f "$VF" ] && ARGS+=(-f "$VF")
   if [ "${HELM_DRY_RUN:-0}" = "1" ]; then
-    helm template "$1" "$CHART_DIR/$2" -n "$NAMESPACE" --set namespace="$NAMESPACE" >/dev/null \
+    helm template "$1" "$CHART_DIR/$2" -n "$NAMESPACE" --set namespace="$NAMESPACE" "${ARGS[@]}" >/dev/null \
       && echo "    [dry-run] $1 渲染通过"
   else
-    helm upgrade --install "$1" "$CHART_DIR/$2" -n "$NAMESPACE" --create-namespace --set namespace="$NAMESPACE"
+    helm upgrade --install "$1" "$CHART_DIR/$2" -n "$NAMESPACE" --create-namespace --set namespace="$NAMESPACE" "${ARGS[@]}"
   fi
 }
 `)
