@@ -19,7 +19,7 @@ import { VersionInfo } from './version-info'
 const tabs = [
   { to: '/registry', label: '镜像仓', icon: Box },
   { to: '/charts', label: 'Helm 模板', icon: Package },
-  { to: '/environments', label: '环境交付', icon: Layers },
+  { to: '/environments', label: '服务部署', icon: Layers },
   { to: '/clusters', label: '集群管理', icon: Server },
 ]
 

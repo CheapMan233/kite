@@ -60,7 +60,7 @@ function AppContent() {
     return <Outlet />
   }
 
-  // 全局页（镜像仓/Helm 模板/设置）不显示左侧集群栏，只保留顶部导航；环境交付需要侧边栏入口。
+  // 全局页（镜像仓/Helm 模板/设置）不显示左侧集群栏，只保留顶部导航；服务部署需要侧边栏入口。
   const globalRoutes = ['/registry', '/charts', '/settings', '/search']
   const hideSidebar = globalRoutes.some(
     (p) => location.pathname === p || location.pathname.startsWith(p + '/')

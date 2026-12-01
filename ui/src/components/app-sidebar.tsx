@@ -144,7 +144,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
     return location.pathname.startsWith(url)
   }
 
-  // 环境交付页只显示集群选择器 + 环境交付三项，隐藏与业务无关的 K8s 资源菜单
+  // 服务部署页（/environments）只显示模板/环境/工单三项；集群管理页则隐藏这三项，只留 K8s 资源菜单
   const isEnvDelivery =
     location.pathname === '/environments' ||
     location.pathname.startsWith('/environments/')
@@ -292,9 +292,10 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
         </SidebarGroup>
         )}
 
+        {isEnvDelivery && (
         <SidebarGroup>
           <SidebarGroupLabel className="text-xs font-bold uppercase tracking-wide text-muted-foreground">
-            环境交付
+            服务部署
           </SidebarGroupLabel>
           <SidebarGroupContent>
             <SidebarMenu>
@@ -315,6 +316,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
             </SidebarMenu>
           </SidebarGroupContent>
         </SidebarGroup>
+        )}
 
         {!isEnvDelivery && pinnedItems.length > 0 && (
           <SidebarGroup>
