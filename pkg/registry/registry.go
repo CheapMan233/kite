@@ -37,6 +37,23 @@ type Registry struct {
 
 const cacheTTL = 5 * time.Minute
 
+// harborRepoPath 编码 Harbor 的仓库路径段。仓库名可能包含 /（如 administration/admin-cluster），
+// Harbor 会先解一次转义，残留的 / 仍会破坏路由并返回 404，导致仓库被误判成 unknown，所以要二次编码。
+func harborRepoPath(name string) string {
+	escaped := url.PathEscape(name)
+	escaped = strings.ReplaceAll(escaped, "%2F", "%252F")
+	return strings.ReplaceAll(escaped, "%2f", "%252f")
+}
+
+// invalidateCache 丢掉仓库列表缓存，让下一次 ListRepositories 重新从 Harbor 拉取。
+// 导入/删除制品后必须调用，否则页面最多要等一个 cacheTTL 才看得到变化。
+func (r *Registry) invalidateCache() {
+	r.mu.Lock()
+	r.reposCache = nil
+	r.reposAt = time.Time{}
+	r.mu.Unlock()
+}
+
 // WarmCache 在后台预取仓库列表，避免用户首次访问时等待。带重试，避开 Harbor 刚启动的抖动。
 func WarmCache() {
 	go func() {
@@ -135,6 +152,7 @@ func (r *Registry) DeleteRepositoryHandler(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
+	r.invalidateCache()
 	c.JSON(http.StatusOK, gin.H{"deleted": true})
 }
 
@@ -376,7 +394,7 @@ func (r *Registry) buildRepoInfos(ctx context.Context, project string, repo harb
 		Type:      "unknown",
 	}
 	var arts []harborArtifact
-	if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(project)+"/repositories/"+url.PathEscape(base.Name)+"/artifacts?page_size=100", &arts); err != nil {
+	if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(project)+"/repositories/"+harborRepoPath(base.Name)+"/artifacts?page_size=100", &arts); err != nil {
 		log.Printf("registry: 拉取 %s/%s 制品失败: %v", project, base.Name, err)
 		return []RepoInfo{base}
 	}
@@ -426,7 +444,7 @@ func (r *Registry) buildRepoInfos(ctx context.Context, project string, repo harb
 // LatestImageVersion 返回某仓库 IMAGE 制品的真实版本 tag（优先非 latest），供 image.tag 使用。
 func (r *Registry) LatestImageVersion(ctx context.Context, project, name string) string {
 	var arts []harborArtifact
-	if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(project)+"/repositories/"+url.PathEscape(name)+"/artifacts?page_size=100", &arts); err != nil {
+	if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(project)+"/repositories/"+harborRepoPath(name)+"/artifacts?page_size=100", &arts); err != nil {
 		return ""
 	}
 	var tags []string
@@ -452,7 +470,7 @@ func (r *Registry) LatestImageVersion(ctx context.Context, project, name string)
 
 func (r *Registry) latestVersion(ctx context.Context, project, name string) (string, error) {
 	var arts []harborArtifact
-	if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(project)+"/repositories/"+url.PathEscape(name)+"/artifacts?page_size=100", &arts); err != nil {
+	if err := r.get(ctx, "/api/v2.0/projects/"+url.PathEscape(project)+"/repositories/"+harborRepoPath(name)+"/artifacts?page_size=100", &arts); err != nil {
 		return "", err
 	}
 	// 混合仓库（同时有镜像与 chart）优先取 chart 制品的版本，避免取到镜像的 latest。
@@ -518,7 +536,7 @@ func (r *Registry) getOnce(ctx context.Context, path string, out any) error {
 
 // DeleteRepository 删除指定 project 下的一个仓库（chart 或镜像），并清空缓存。
 func (r *Registry) DeleteRepository(ctx context.Context, project, name string) error {
-	path := "/api/v2.0/projects/" + url.PathEscape(project) + "/repositories/" + url.PathEscape(name)
+	path := "/api/v2.0/projects/" + url.PathEscape(project) + "/repositories/" + harborRepoPath(name)
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, r.baseURL+path, nil)
 	if err != nil {
 		return err

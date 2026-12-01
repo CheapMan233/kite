@@ -84,6 +84,7 @@ export function RegistryPage() {
   const [deleting, setDeleting] = useState(false)
   const [uploadOpen, setUploadOpen] = useState(false)
   const [uploadProject, setUploadProject] = useState('')
+  const [uploadRepo, setUploadRepo] = useState('')
   const [uploading, setUploading] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
 
@@ -105,6 +106,15 @@ export function RegistryPage() {
   }, [])
 
   const images = useMemo(() => repos.filter((r) => r.type === 'image'), [repos])
+
+  // 可上传的目标项目：Harbor 项目只有一级，从已有仓库里去重
+  const uploadProjects = useMemo(
+    () =>
+      Array.from(new Set(repos.map((r) => r.project).filter(Boolean))).sort((a, b) =>
+        a.localeCompare(b)
+      ),
+    [repos]
+  )
 
   const filtered = useMemo(() => {
     const byCat =
@@ -177,15 +187,19 @@ export function RegistryPage() {
   const handleUpload = async () => {
     const file = fileRef.current?.files?.[0]
     if (!uploadProject.trim() || !file) {
-      toast.error('请填写 project 并选择 .tar 文件')
+      toast.error('请选择 project 和镜像包')
       return
     }
     setUploading(true)
     try {
-      const r = await importRegistryImage(uploadProject.trim(), file)
-      toast.success(`已导入 ${r.image}`)
+      const r = await importRegistryImage(uploadProject.trim(), file, uploadRepo)
+      const list = r.images?.length ? r.images : r.image ? [r.image] : []
+      toast.success(
+        list.length > 1 ? `已导入 ${list.length} 个镜像` : `已导入 ${list[0] ?? '镜像'}`
+      )
       setUploadOpen(false)
       setUploadProject('')
+      setUploadRepo('')
       await load()
     } catch (e) {
       toast.error((e as Error)?.message || '导入失败')
@@ -384,26 +398,42 @@ export function RegistryPage() {
           <DialogHeader>
             <DialogTitle>上传镜像</DialogTitle>
             <DialogDescription>
-              上传 docker save 的 .tar 文件，推送到 Harbor 的指定项目。
+              支持 docker save 导出的 .tar，也支持含 images/*.tar 的发布补丁包 .tar.gz。
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4">
             <div className="space-y-2">
               <Label htmlFor="upload-project">Project（项目）*</Label>
-              <Input
+              <select
                 id="upload-project"
+                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
                 value={uploadProject}
                 onChange={(e) => setUploadProject(e.target.value)}
-                placeholder="如 library / middleware"
+              >
+                <option value="">选择项目</option>
+                {uploadProjects.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="upload-repo">目标仓库名（可选）</Label>
+              <Input
+                id="upload-repo"
+                value={uploadRepo}
+                onChange={(e) => setUploadRepo(e.target.value)}
+                placeholder="留空则用镜像自带名称；如把 admin-cluster 推到 administration"
               />
             </div>
             <div className="space-y-2">
-              <Label htmlFor="upload-file">镜像包（.tar）*</Label>
+              <Label htmlFor="upload-file">镜像包（.tar / .tar.gz）*</Label>
               <Input
                 id="upload-file"
                 ref={fileRef}
                 type="file"
-                accept=".tar,application/x-tar"
+                accept=".tar,.gz,.tar.gz,.tgz,application/x-tar,application/gzip"
               />
             </div>
           </div>

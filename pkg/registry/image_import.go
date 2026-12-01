@@ -27,6 +27,19 @@ func (r *Registry) ImportImageHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "project is required"})
 		return
 	}
+	// Harbor 项目只有一级（如 pess）；写成 pess/administration 会把后半段变成仓库名的一部分
+	if strings.Contains(project, "/") {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "项目名只能是 Harbor 的一级项目（如 pess），不要带 /；想换仓库名请填「目标仓库名」",
+		})
+		return
+	}
+	// 可选：覆盖目标仓库名（默认用镜像自带的名称）
+	targetRepo := strings.TrimSpace(c.PostForm("repo"))
+	if strings.ContainsAny(targetRepo, "/:") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "目标仓库名不能包含 / 或 :"})
+		return
+	}
 	file, err := c.FormFile("file")
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "file is required"})
@@ -78,6 +91,13 @@ func (r *Registry) ImportImageHandler(c *gin.Context) {
 		if i := strings.LastIndex(src, "/"); i >= 0 {
 			base = src[i+1:]
 		}
+		if targetRepo != "" {
+			tag := ""
+			if i := strings.LastIndex(base, ":"); i >= 0 {
+				tag = base[i:]
+			}
+			base = targetRepo + tag
+		}
 		dst := "192.168.173.21/" + project + "/" + base
 		if out, err := exec.Command("docker", "tag", src, dst).CombinedOutput(); err != nil {
 			c.JSON(http.StatusBadGateway, gin.H{"error": "docker tag 失败: " + err.Error() + " / " + string(out)})
@@ -94,6 +114,8 @@ func (r *Registry) ImportImageHandler(c *gin.Context) {
 	if len(pushed) == 1 {
 		resp["image"] = pushed[0]
 	}
+	// 新仓库要立刻在页面上出现，不能等 5 分钟的列表缓存过期
+	r.invalidateCache()
 	c.JSON(http.StatusCreated, resp)
 }
 
