@@ -197,6 +197,9 @@ func ProvisionTemplateHandler(c *gin.Context) {
 	var req struct {
 		Namespace string               `json:"namespace"`
 		Mode      string               `json:"mode"`
+		Owner     string               `json:"owner"`
+		App       string               `json:"app"`
+		Stage     string               `json:"stage"`
 		Steps     []model.TemplateStep `json:"steps"`
 	}
 	_ = c.ShouldBindJSON(&req)
@@ -259,9 +262,27 @@ func ProvisionTemplateHandler(c *gin.Context) {
 		return
 	}
 
+	// gin.Context 不能在 goroutine 里读，归属人先算好
+	owner := req.Owner
+	if owner == "" {
+		owner = operatorName(c)
+	}
 	go func() {
 		w := &taskLogWriter{taskID: task.ID}
+		// 下发前给环境打标签并标记「下发中」，状态机据此显示 provisioning
+		meta := EnvMeta{Owner: owner, App: req.App, Stage: req.Stage}
+		if meta.App == "" {
+			meta.App = tpl.Name
+		}
+		if ns != "" {
+			if err := EnsureEnvMeta(context.Background(), cs, ns, meta); err != nil {
+				_, _ = w.Write([]byte("警告: 写入环境标签失败: " + err.Error() + "\n"))
+			}
+		}
 		err := runTemplate(context.Background(), cs, ns, steps, w)
+		if ns != "" {
+			ClearProvisioning(context.Background(), cs, ns)
+		}
 		status := "success"
 		if err != nil {
 			status = "failed"
@@ -274,6 +295,16 @@ func ProvisionTemplateHandler(c *gin.Context) {
 	}()
 
 	c.JSON(http.StatusAccepted, gin.H{"taskId": task.ID, "status": "running"})
+}
+
+// operatorName 取当前操作者的用户名，用于环境归属人默认值。
+func operatorName(c *gin.Context) string {
+	if v, ok := c.Get("user"); ok {
+		if u, ok := v.(model.User); ok {
+			return u.Username
+		}
+	}
+	return ""
 }
 
 // ListDeployTasksHandler GET /deploy-tasks

@@ -45,9 +45,122 @@ type EnvironmentInfo struct {
 	Healthy   bool   `json:"healthy"`
 	// Phase 是命名空间状态：Active / Terminating（删除中）
 	Phase string `json:"phase"`
+	// 环境标签（写在命名空间 labels 上，kubectl get ns --show-labels 可直接看到）
+	Owner string `json:"owner,omitempty"`
+	App   string `json:"app,omitempty"`
+	Stage string `json:"stage,omitempty"`
+	// State 是环境生命周期状态机：provisioning / active / degraded / deleting
+	State string `json:"state"`
 	// 对外访问地址（NodePort + 节点 IP），PESS web 走 web-client，TBOS web 走 web
 	WebURL  string `json:"webUrl,omitempty"`
 	TbosURL string `json:"tbosUrl,omitempty"`
+}
+
+// 环境标签：写在命名空间的 labels 上，用 kubectl 也能直接查到，不额外建表。
+const (
+	LabelOwner = "clusterone.io/owner"
+	LabelApp   = "clusterone.io/app"
+	LabelStage = "clusterone.io/stage"
+	// AnnotationProvisioning 下发进行中的标记；下发结束后删除
+	AnnotationProvisioning = "clusterone.io/provisioning"
+)
+
+// 环境生命周期状态机：provisioning → active ⇄ degraded → deleting
+const (
+	StateProvisioning = "provisioning"
+	StateActive       = "active"
+	StateDegraded     = "degraded"
+	StateDeleting     = "deleting"
+)
+
+// envState 由命名空间本身推导状态，不依赖额外存储：
+// 正在删 / 下发中标记 / 有 Pod 未就绪（degraded） / 其余为 active。
+func envState(ns *corev1.Namespace, ready, total int) string {
+	if ns.DeletionTimestamp != nil || ns.Status.Phase == corev1.NamespaceTerminating {
+		return StateDeleting
+	}
+	if ns.Annotations[AnnotationProvisioning] == "true" {
+		return StateProvisioning
+	}
+	if total > 0 && ready < total {
+		return StateDegraded
+	}
+	return StateActive
+}
+
+// EnvMeta 环境标签：归属人 / 应用 / 阶段。存在命名空间 labels 上。
+type EnvMeta struct {
+	Owner string `json:"owner"`
+	App   string `json:"app"`
+	Stage string `json:"stage"`
+}
+
+// EnsureEnvMeta 建命名空间（不存在则建）并写入标签与「下发中」标记。
+func EnsureEnvMeta(ctx context.Context, cs *cluster.ClientSet, ns string, m EnvMeta) error {
+	if err := createNamespace(ctx, cs, ns); err != nil {
+		return err
+	}
+	cli := cs.K8sClient.ClientSet
+	cur, err := cli.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if cur.Labels == nil {
+		cur.Labels = map[string]string{}
+	}
+	if m.Owner != "" {
+		cur.Labels[LabelOwner] = m.Owner
+	}
+	if m.App != "" {
+		cur.Labels[LabelApp] = m.App
+	}
+	if m.Stage != "" {
+		cur.Labels[LabelStage] = m.Stage
+	}
+	if cur.Annotations == nil {
+		cur.Annotations = map[string]string{}
+	}
+	cur.Annotations[AnnotationProvisioning] = "true"
+	_, err = cli.CoreV1().Namespaces().Update(ctx, cur, metav1.UpdateOptions{})
+	return err
+}
+
+// ClearProvisioning 去掉「下发中」标记，状态随之落到 active/degraded；失败不影响业务结果。
+func ClearProvisioning(ctx context.Context, cs *cluster.ClientSet, ns string) {
+	cli := cs.K8sClient.ClientSet
+	cur, err := cli.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+	if err != nil || cur.Annotations == nil {
+		return
+	}
+	if _, ok := cur.Annotations[AnnotationProvisioning]; !ok {
+		return
+	}
+	delete(cur.Annotations, AnnotationProvisioning)
+	_, _ = cli.CoreV1().Namespaces().Update(ctx, cur, metav1.UpdateOptions{})
+}
+
+// SetEnvMeta 只更新标签，不动「下发中」标记（手动改标签用）。
+func SetEnvMeta(ctx context.Context, cs *cluster.ClientSet, ns string, m EnvMeta) error {
+	cli := cs.K8sClient.ClientSet
+	cur, err := cli.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if cur.Labels == nil {
+		cur.Labels = map[string]string{}
+	}
+	set := func(k, v string) {
+		if v == "" {
+			delete(cur.Labels, k)
+			return
+		}
+		cur.Labels[k] = v
+	}
+	set(LabelOwner, m.Owner)
+	set(LabelApp, m.App)
+	set(LabelStage, m.Stage)
+	_, err = cli.CoreV1().Namespaces().Update(ctx, cur, metav1.UpdateOptions{})
+	return err
 }
 
 // clusterNodeIP 取一个可直接访问的节点 IP：优先与集群标识一致的节点，否则取第一个 Ready 节点。
@@ -190,6 +303,11 @@ func ListEnvironments(ctx context.Context, cs *cluster.ClientSet) ([]Environment
 			Total:     total,
 			Healthy:   total > 0 && ready == total,
 			Phase:     string(ns.Status.Phase),
+			// 环境标签与状态：存在命名空间上，可被 kubectl 直接查到
+			Owner: ns.Labels[LabelOwner],
+			App:   ns.Labels[LabelApp],
+			Stage: ns.Labels[LabelStage],
+			State: envState(&ns, ready, total),
 			// PESS 的 nginx 在 80 端口无条件 301 到 https://$host/（丢端口），
 			// 所以对外只能给 https 的 NodePort，http 的 NodePort 点进去会连到不存在的 443
 			WebURL:  serviceNodePortURL(ctx, cs, ns.Name, "web-client", "https", "https", nodeIP),
@@ -377,19 +495,33 @@ func gvrFor(obj *unstructured.Unstructured) schema.GroupVersionResource {
 // installChart 从中心仓 OCI 拉取 chart 并 helm 安装（模板内 registry/namespace 重写）。
 // chartVersion 是 chart 的 OCI tag（为空表示最新）；imageVersion 是要写入 image.tag 的镜像版本。
 func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, project, chartName, chartVersion, imageVersion, imageRepo string, log io.Writer) error {
+	manifest, err := renderChart(ctx, cs, ns, release, project, chartName, chartVersion, imageVersion, imageRepo, log)
+	if err != nil {
+		return err
+	}
+	if err := applyManifests(ctx, cs, ns, stripNodePorts(manifest)); err != nil {
+		return fmt.Errorf("apply %s 失败: %w", release, err)
+	}
+	logf(log, "  ok %s/%s", project, chartName)
+	return nil
+}
+
+// renderChart 只渲染不落库：下发与「下发前资源预估」共用同一套 values，
+// 保证预估的就是真正会被创建的东西。
+func renderChart(ctx context.Context, cs *cluster.ClientSet, ns, release, project, chartName, chartVersion, imageVersion, imageRepo string, log io.Writer) (string, error) {
 	ref := "oci://" + CentralRegistry + "/" + project + "/" + chartName
 	if chartVersion != "" {
 		ref += ":" + chartVersion
 	}
 	loaded, err := helmutil.LoadArchive(ref, nil)
 	if err != nil {
-		return fmt.Errorf("拉取 %s 失败: %w", ref, err)
+		return "", fmt.Errorf("拉取 %s 失败: %w", ref, err)
 	}
 	rewriteChartRefs(loaded, ns)
 
 	cfg, err := helmutil.NewActionConfig(cs.K8sClient.Configuration, helmutil.StorageNamespace(ns))
 	if err != nil {
-		return err
+		return "", err
 	}
 	values := map[string]interface{}{
 		"namespace": ns,
@@ -446,13 +578,9 @@ func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, proje
 		DryRun:          true,
 	})
 	if err != nil || rel == nil || rel.Manifest == "" {
-		return fmt.Errorf("渲染 %s 失败: %v", release, err)
+		return "", fmt.Errorf("渲染 %s 失败: %v", release, err)
 	}
-	if err := applyManifests(ctx, cs, ns, stripNodePorts(rel.Manifest)); err != nil {
-		return fmt.Errorf("apply %s 失败: %w", release, err)
-	}
-	logf(log, "  ok %s/%s", project, chartName)
-	return nil
+	return rel.Manifest, nil
 }
 
 // rewriteChartRefs 重写 chart 模板与默认值：registry.cnit.local → 中心仓；pess-bob → 当前 ns。

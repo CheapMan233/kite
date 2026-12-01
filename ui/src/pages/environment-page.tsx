@@ -64,6 +64,11 @@ interface EnvironmentInfo {
   healthy: boolean
   /** 命名空间状态：Active / Terminating（删除中） */
   phase?: string
+  /** 环境生命周期：provisioning / active / degraded / deleting */
+  state?: string
+  owner?: string
+  app?: string
+  stage?: string
   /** PESS web 对外地址（web-client NodePort） */
   webUrl?: string
   /** TBOS web 对外地址（web NodePort） */
@@ -75,6 +80,31 @@ interface ClusterEnvironments {
   cluster: string
   environments: EnvironmentInfo[]
   error?: string
+}
+
+/** 下发前资源预估结果 */
+interface PlanResult {
+  namespace: string
+  steps: {
+    name: string
+    type: string
+    cpu: number
+    memory: number
+    pods: number
+    storage: number
+    err?: string
+  }[]
+  total: { cpu: number; memory: number; pods: number; storage: number }
+  cluster: {
+    allocatableCpu: number
+    allocatableMemory: number
+    usedCpu: number
+    usedMemory: number
+    freeCpu: number
+    freeMemory: number
+  }
+  fits: boolean
+  warnings: string[]
 }
 
 /** 脚本参数声明 */
@@ -166,6 +196,11 @@ export function EnvironmentPage() {
   const [batchNS, setBatchNS] = useState('')
   const [batchVersion, setBatchVersion] = useState('')
   const [deploying, setDeploying] = useState(false)
+  const [metaEnv, setMetaEnv] = useState<EnvironmentInfo | null>(null)
+  const [metaForm, setMetaForm] = useState({ owner: '', app: '', stage: '' })
+  const [savingMeta, setSavingMeta] = useState(false)
+  const [plan, setPlan] = useState<PlanResult | null>(null)
+  const [planning, setPlanning] = useState(false)
   const [templateToDelete, setTemplateToDelete] = useState<Template | null>(null)
   const [logTask, setLogTask] = useState<DeployTask | null>(null)
   const [envPods, setEnvPods] = useState<{ env: EnvironmentInfo; pods: EnvironmentPod[] } | null>(null)
@@ -349,6 +384,45 @@ export function EnvironmentPage() {
         namespace: s.namespace || s.project || '',
       }))
     )
+  }
+
+  const runPlan = async () => {
+    if (!deployTemplate) return
+    const cl = targetCluster || currentCluster
+    if (!cl) {
+      toast.error('请选择目标集群')
+      return
+    }
+    setPlanning(true)
+    try {
+      const r = await apiClient.post<PlanResult>(
+        `/_clusters/${encodeURIComponent(cl)}/env-templates/${deployTemplate.id}/plan`,
+        { steps: deploySteps }
+      )
+      setPlan(r)
+    } catch (e) {
+      toast.error((e as Error)?.message || '资源预估失败')
+    } finally {
+      setPlanning(false)
+    }
+  }
+
+  const saveMeta = async () => {
+    if (!metaEnv) return
+    setSavingMeta(true)
+    try {
+      await apiClient.put(
+        `/_clusters/${encodeURIComponent(metaEnv.cluster)}/environments/${encodeURIComponent(metaEnv.name)}/meta`,
+        metaForm
+      )
+      toast.success('标签已保存')
+      setMetaEnv(null)
+      void load(true)
+    } catch (e) {
+      toast.error((e as Error)?.message || '保存失败')
+    } finally {
+      setSavingMeta(false)
+    }
   }
 
   const provision = async () => {
@@ -822,6 +896,7 @@ export function EnvironmentPage() {
                   <th className="px-3 py-2 text-left">环境</th>
                   <th className="px-3 py-2 text-left">命名空间</th>
                   <th className="px-3 py-2 text-left">状态</th>
+                  <th className="px-3 py-2 text-left">标签</th>
                   <th className="px-3 py-2 text-left">访问地址</th>
                   <th className="px-3 py-2 text-right">操作</th>
                 </tr>
@@ -832,22 +907,37 @@ export function EnvironmentPage() {
                     <td className="px-3 py-2 font-medium">{e.name}</td>
                     <td className="px-3 py-2 font-mono text-xs">{e.namespace}</td>
                     <td className="px-3 py-2">
-                      {e.phase === 'Terminating' ? (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">
-                          <RefreshCw className="size-3 animate-spin" />
-                          删除中
-                        </span>
-                      ) : (
-                        <span
-                          className={`inline-flex rounded-full px-2 py-0.5 text-xs ${
-                            e.healthy
-                              ? 'bg-green-100 text-green-700'
-                              : 'bg-amber-100 text-amber-700'
-                          }`}
-                        >
-                          {e.ready}/{e.total}
-                        </span>
-                      )}
+                      {(() => {
+                        const st = e.state || (e.phase === 'Terminating' ? 'deleting' : e.healthy ? 'active' : 'degraded')
+                        const map: Record<string, { label: string; cls: string; spin?: boolean }> = {
+                          provisioning: { label: '下发中', cls: 'bg-blue-100 text-blue-700', spin: true },
+                          active: { label: '运行中', cls: 'bg-green-100 text-green-700' },
+                          degraded: { label: '异常', cls: 'bg-amber-100 text-amber-700' },
+                          deleting: { label: '删除中', cls: 'bg-muted text-muted-foreground', spin: true },
+                        }
+                        const v = map[st] || map.active
+                        return (
+                          <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs ${v.cls}`}>
+                            {v.spin && <RefreshCw className="size-3 animate-spin" />}
+                            {v.label}
+                            {st === 'degraded' && (
+                              <span className="opacity-70">{e.ready}/{e.total}</span>
+                            )}
+                          </span>
+                        )
+                      })()}
+                    </td>
+                    <td className="px-3 py-2">
+                      <div className="flex flex-wrap items-center gap-1 text-xs">
+                        {e.app && <span className="rounded bg-muted px-1.5 py-0.5">{e.app}</span>}
+                        {e.stage && (
+                          <span className="rounded border px-1.5 py-0.5 text-muted-foreground">{e.stage}</span>
+                        )}
+                        {e.owner && <span className="text-muted-foreground">@{e.owner}</span>}
+                        {!e.app && !e.stage && !e.owner && (
+                          <span className="text-muted-foreground">未打标签</span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-3 py-2">
                       <div className="flex flex-col gap-0.5 text-xs">
@@ -887,6 +977,16 @@ export function EnvironmentPage() {
                     <td className="px-3 py-2 text-right">
                       <Button size="sm" variant="ghost" onClick={() => void openEnvPods(e)}>
                         详情
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => {
+                          setMetaEnv(e)
+                          setMetaForm({ owner: e.owner || '', app: e.app || '', stage: e.stage || '' })
+                        }}
+                      >
+                        标签
                       </Button>
                       <Button
                         size="sm"
@@ -1641,12 +1741,93 @@ export function EnvironmentPage() {
             </table>
           </div>
 
+          <DialogFooter className="sm:justify-between">
+            <Button variant="outline" onClick={() => void runPlan()} disabled={planning}>
+              {planning ? '预估中…' : '资源预估'}
+            </Button>
+            <div className="flex gap-2">
+              <Button variant="outline" onClick={() => setDeployTemplate(null)} disabled={deploying}>
+                取消
+              </Button>
+              <Button onClick={() => void provision()} disabled={deploying}>
+                {deploying ? '提交中…' : '提交工单'}
+              </Button>
+            </div>
+          </DialogFooter>
+
+          {plan && (
+            <div className="space-y-2 rounded-md border p-3 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-medium">资源预估（{plan.namespace}）</span>
+                <span className={plan.fits ? 'text-green-600' : 'text-destructive'}>
+                  {plan.fits ? '资源充足' : '资源不足'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-x-6 gap-y-1">
+                <span>需要 CPU：{plan.total.cpu} 核</span>
+                <span>集群剩余：{plan.cluster.freeCpu} / {plan.cluster.allocatableCpu} 核</span>
+                <span>需要内存：{plan.total.memory} GiB</span>
+                <span>集群剩余：{plan.cluster.freeMemory} / {plan.cluster.allocatableMemory} GiB</span>
+                <span>Pod 数：{plan.total.pods}</span>
+                <span>存储申请：{plan.total.storage} GiB</span>
+              </div>
+              {plan.warnings.length > 0 && (
+                <ul className="list-disc space-y-0.5 pl-4 text-amber-700">
+                  {plan.warnings.map((w, i) => (
+                    <li key={i}>{w}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!metaEnv} onOpenChange={(o) => !o && setMetaEnv(null)}>
+        <DialogContent className="sm:max-w-[420px]">
+          <DialogHeader>
+            <DialogTitle>环境标签</DialogTitle>
+            <DialogDescription>
+              {metaEnv?.namespace}　标签写在命名空间的 labels 上，kubectl 也能查到。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="space-y-1">
+              <Label>应用</Label>
+              <Input
+                value={metaForm.app}
+                onChange={(e) => setMetaForm((f) => ({ ...f, app: e.target.value }))}
+                placeholder="如 PESS / TBOS"
+              />
+            </div>
+            <div className="space-y-1">
+              <Label>阶段</Label>
+              <select
+                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                value={metaForm.stage}
+                onChange={(e) => setMetaForm((f) => ({ ...f, stage: e.target.value }))}
+              >
+                <option value="">未设置</option>
+                <option value="dev">dev</option>
+                <option value="test">test</option>
+                <option value="prod">prod</option>
+              </select>
+            </div>
+            <div className="space-y-1">
+              <Label>归属人</Label>
+              <Input
+                value={metaForm.owner}
+                onChange={(e) => setMetaForm((f) => ({ ...f, owner: e.target.value }))}
+                placeholder="用户名"
+              />
+            </div>
+          </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setDeployTemplate(null)} disabled={deploying}>
+            <Button variant="outline" onClick={() => setMetaEnv(null)} disabled={savingMeta}>
               取消
             </Button>
-            <Button onClick={() => void provision()} disabled={deploying}>
-              {deploying ? '提交中…' : '提交工单'}
+            <Button onClick={() => void saveMeta()} disabled={savingMeta}>
+              {savingMeta ? '保存中…' : '保存'}
             </Button>
           </DialogFooter>
         </DialogContent>

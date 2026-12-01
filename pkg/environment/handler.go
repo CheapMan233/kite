@@ -163,6 +163,23 @@ func GetEnvironmentPodsHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, pods)
 }
 
+// UpdateEnvMetaHandler PUT /api/v1/environments/:name/meta
+// 修改环境的归属人/应用/阶段标签（写在命名空间 labels 上）。
+func UpdateEnvMetaHandler(c *gin.Context) {
+	cs := c.MustGet("cluster").(*cluster.ClientSet)
+	name := c.Param("name")
+	var meta EnvMeta
+	if err := c.ShouldBindJSON(&meta); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if err := SetEnvMeta(c.Request.Context(), cs, "pess-"+name, meta); err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, meta)
+}
+
 // DeleteEnvironmentHandler DELETE /api/v1/admin/environments/:name
 func DeleteEnvironmentHandler(c *gin.Context) {
 	cs := c.MustGet("cluster").(*cluster.ClientSet)
