@@ -117,12 +117,19 @@ func ExportBundleHandler(c *gin.Context) {
 
 // runExport 真正执行导出：先出清单，再逐个拉 chart 与镜像。
 func runExport(ctx context.Context, cs *cluster.ClientSet, tplName string, steps []model.TemplateStep, ns, dir string, includeBase bool, level string, logf func(string, ...any)) error {
+	// 底座步骤的 params.os（ubuntu/euler）决定带哪套 OS 依赖；空=两套都带
+	osName := ""
+	for _, s := range steps {
+		if s.Type == "builtin" && s.Builtin == "base" {
+			osName = strings.ToLower(strings.TrimSpace(s.Params["os"]))
+		}
+	}
 	if level == "base" {
 		logf("包级别 base：只导出底座包（不导出模板 chart/镜像）")
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
-		if err := copyBasePackages(dir, logf); err != nil {
+		if err := copyBasePackages(dir, osName, logf); err != nil {
 			return err
 		}
 		logf("底座包已落地: %s", dir)
@@ -194,7 +201,7 @@ func runExport(ctx context.Context, cs *cluster.ClientSet, tplName string, steps
 	}
 	// 4) 基础包 / 底座包：交付包要能在裸机上从零装起（系统除外）
 	if includeBase {
-		if err := copyBasePackages(dir, logf); err != nil {
+		if err := copyBasePackages(dir, osName, logf); err != nil {
 			return err
 		}
 	} else {
@@ -243,12 +250,23 @@ const BasePackageRoot = "/data/pkg"
 var basePackages = []string{"ubuntu-2404-deps", "openeuler-2403-deps", "kubekey", "images"}
 
 // copyBasePackages 把基础包（OS 依赖 deb/rpm）与底座包（kk + 离线二进制）复制进交付包。
-func copyBasePackages(dir string, logf func(string, ...any)) error {
+// osName 为 ubuntu/euler 时只带对应发行版依赖；为空则两套都带。
+func copyBasePackages(dir string, osName string, logf func(string, ...any)) error {
 	baseDir := filepath.Join(dir, "base")
 	if err := os.MkdirAll(baseDir, 0o755); err != nil {
 		return err
 	}
 	for _, name := range basePackages {
+		if osName != "" {
+			if strings.HasPrefix(name, "ubuntu") && osName != "ubuntu" {
+				logf("  跳过 base/%s（目标 OS=%s）", name, osName)
+				continue
+			}
+			if strings.HasPrefix(name, "openeuler") && osName != "euler" {
+				logf("  跳过 base/%s（目标 OS=%s）", name, osName)
+				continue
+			}
+		}
 		src := filepath.Join(BasePackageRoot, name)
 		st, err := os.Stat(src)
 		if err != nil || !st.IsDir() {

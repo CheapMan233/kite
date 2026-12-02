@@ -302,6 +302,20 @@ export function OfflineBundlePage() {
         </select>
       )
     }
+    if (s.builtin === 'base') {
+      return (
+        <select
+          aria-label="目标操作系统"
+          className="h-8 w-full max-w-48 rounded-md border border-input bg-background px-2 text-xs"
+          value={s.params?.os || ''}
+          onChange={(e) => updateParam(i, 'os', e.target.value)}
+        >
+          <option value="">全部（Ubuntu + Euler）</option>
+          <option value="ubuntu">Ubuntu 24.04</option>
+          <option value="euler">Euler 24.03</option>
+        </select>
+      )
+    }
     if (s.builtin === 'middleware-mysql') {
       return (
         <select
