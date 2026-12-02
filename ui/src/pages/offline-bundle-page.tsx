@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronDown, Download, Package, RefreshCw, Trash2 } from 'lucide-react'
+import { ChevronDown, Copy, Download, Package, RefreshCw, Trash2 } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 
@@ -697,6 +697,18 @@ export function OfflineBundlePage() {
                         className={`size-4 shrink-0 text-muted-foreground transition-transform ${open ? 'rotate-180' : ''}`}
                       />
                     </button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      title="复制产物路径"
+                      aria-label="复制产物路径"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(t.dir)
+                        toast.success('已复制路径')
+                      }}
+                    >
+                      <Copy className="size-3.5" />
+                    </Button>
                     {t.status === 'success' && (
                       <Button
                         variant="ghost"
