@@ -19,6 +19,7 @@ interface TemplateStep {
   namespace: string
   script?: string
   builtin?: string
+  params?: Record<string, string>
 }
 
 interface Template {
@@ -225,6 +226,21 @@ export function OfflineBundlePage() {
   const updateVersion = (i: number, v: string) =>
     setSteps((prev) => prev.map((s, idx) => (idx === i ? { ...s, version: v } : s)))
 
+  const updateParam = (i: number, key: string, v: string) =>
+    setSteps((prev) =>
+      prev.map((s, idx) => (idx === i ? { ...s, params: { ...(s.params || {}), [key]: v } } : s))
+    )
+
+  // 中间件 builtin 步骤显示名（类型列）
+  const builtinLabel: Record<string, string> = {
+    'middleware-mysql': 'MySQL/TiDB',
+    'middleware-kafka': 'Kafka',
+    'middleware-redis': 'Redis',
+    'middleware-elasticsearch': 'Elasticsearch',
+    'middleware-tdengine': 'TDengine',
+    'middleware': '中间件',
+  }
+
   const applyBatch = () => {
     let count = 0
     let skipped = 0
@@ -403,7 +419,7 @@ export function OfflineBundlePage() {
                   <th className="px-3 py-2 font-medium">模块</th>
                   <th className="px-3 py-2 font-medium">类型</th>
                   <th className="px-3 py-2 font-medium">命名空间</th>
-                  <th className="px-3 py-2 font-medium">镜像版本</th>
+                  <th className="px-3 py-2 font-medium">镜像版本 / 选项</th>
                 </tr>
               </thead>
               <tbody>
@@ -424,7 +440,9 @@ export function OfflineBundlePage() {
                           {s.project ? `${s.project}/${s.chart || s.name}` : s.name}
                         </div>
                       </td>
-                      <td className="px-3 py-2 text-xs text-muted-foreground">{s.type}</td>
+                      <td className="px-3 py-2 text-xs text-muted-foreground">
+                        {s.builtin ? builtinLabel[s.builtin] || s.builtin : s.type}
+                      </td>
                       <td className="px-3 py-2 text-xs text-muted-foreground">{s.namespace || '—'}</td>
                       <td className="px-3 py-2">
                         {s.type === 'helm' ? (
@@ -441,6 +459,16 @@ export function OfflineBundlePage() {
                               </option>
                             ))}
                             {reposError && <option disabled>镜像仓不可用</option>}
+                          </select>
+                        ) : s.builtin === 'middleware-mysql' ? (
+                          <select
+                            aria-label="数据库类型"
+                            className="h-8 w-full max-w-40 rounded-md border border-input bg-background px-2 text-xs"
+                            value={s.params?.db || 'tidb'}
+                            onChange={(e) => updateParam(i, 'db', e.target.value)}
+                          >
+                            <option value="tidb">TiDB</option>
+                            <option value="mysql">MySQL</option>
                           </select>
                         ) : (
                           <span className="text-xs text-muted-foreground">—</span>
