@@ -11,6 +11,7 @@ import { HelmChartDetailPage } from './pages/helm-chart-detail-page'
 import { HelmChartListPage } from './pages/helm-chart-list-page'
 import { InitializationPage } from './pages/initialization'
 import { LoginPage } from './pages/login'
+import { OfflineBundlePage } from './pages/offline-bundle-page'
 import { RegistryPage } from './pages/registry-page'
 import { ResourceDetail } from './pages/resource-detail'
 import { ResourceList } from './pages/resource-list'
@@ -79,6 +80,10 @@ export const router = createBrowserRouter(
         {
           path: 'environments',
           element: <EnvironmentPage />,
+        },
+        {
+          path: 'offline-bundle',
+          element: <OfflineBundlePage />,
         },
         {
           path: 'clusters',

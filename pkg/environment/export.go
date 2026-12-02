@@ -180,8 +180,12 @@ func buildExportManifest(ctx context.Context, cs *cluster.ClientSet, tplName str
 		}
 		switch s.Type {
 		case "helm":
+			// 模板里的 version 常是镜像 tag（如 V2.04.01-test01），直接作为 --version 传给
+			// helm pull 会被当成 SemVer 约束解析而报 "improper constraint"；先解析成 chart tag。
 			version := s.Version
-			if version == "" {
+			if cv, _ := resolveChartRef(ctx, s.Project, s.Chart, s.Version); cv != "" {
+				version = cv
+			} else if version == "" {
 				version = "0.1.0"
 			}
 			key := s.Project + "/" + s.Chart + ":" + version

@@ -5,7 +5,7 @@ import { useSidebarConfig } from '@/contexts/sidebar-config-context'
 import { CollapsibleContent } from '@radix-ui/react-collapsible'
 import { IconLayoutDashboard } from '@tabler/icons-react'
 import { CustomResourceDefinition } from 'kubernetes-types/apiextensions/v1'
-import { ChevronDown, ChevronRight, ClipboardList, FileCode2, Layers, Server } from 'lucide-react'
+import { ChevronDown, ChevronRight, ClipboardList, FileCode2, Layers, Package, Server } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { Link, useLocation } from 'react-router-dom'
 
@@ -147,7 +147,8 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   // 服务部署页（/environments）只显示模板/环境/工单三项；集群管理页则隐藏这三项，只留 K8s 资源菜单
   const isEnvDelivery =
     location.pathname === '/environments' ||
-    location.pathname.startsWith('/environments/')
+    location.pathname.startsWith('/environments/') ||
+    location.pathname === '/offline-bundle'
 
   // Handle menu item click on mobile - close sidebar
   const handleMenuItemClick = () => {
@@ -304,6 +305,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
                 { url: '/environments?section=envs', label: '环境管理', Icon: Server },
                 { url: '/environments?section=scripts', label: '脚本管理', Icon: FileCode2 },
                 { url: '/environments?section=tasks', label: '工单管理', Icon: ClipboardList },
+                { url: '/offline-bundle', label: '离线包构建', Icon: Package },
               ].map(({ url, label, Icon }) => (
                 <SidebarMenuItem key={url}>
                   <SidebarMenuButton tooltip={label} asChild isActive={isActive(url)}>
