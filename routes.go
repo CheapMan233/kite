@@ -197,6 +197,8 @@ func registerClusterProtectedRoutes(api *gin.RouterGroup, helmChartsHandler *hel
 	api.GET("/export-tasks", environment.ListExportTasksHandler)
 	api.GET("/export-tasks/:id", environment.GetExportTaskHandler)
 	api.GET("/export-tasks/:id/download", environment.DownloadExportHandler)
+	// HEAD 用于前端下载前的预检（GET 才能下载大文件，HEAD 只拿状态）
+	api.HEAD("/export-tasks/:id/download", environment.DownloadExportHandler)
 	api.DELETE("/export-tasks/:id", environment.DeleteExportTaskHandler)
 	api.POST("/environments/clone", environment.CloneEnvironmentHandler)
 	api.GET("/environments/:name/pods", environment.GetEnvironmentPodsHandler)
