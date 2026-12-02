@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronDown, Copy, Download, Package, RefreshCw } from 'lucide-react'
+import { ChevronDown, Copy, Download, Package, RefreshCw, Trash2 } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 
@@ -54,6 +54,7 @@ interface ExportTask {
   dir: string
   log: string
   createdAt: string
+  deleted?: boolean
 }
 
 const statusMeta: Record<string, { dot: string; text: string; label: string }> = {
@@ -404,7 +405,7 @@ export function OfflineBundlePage() {
 
   const downloadTask = async (t: ExportTask) => {
     try {
-      toast.info('正在打包下载…')
+      toast.info('开始下载…')
       const resp = await fetch(withSubPath(`/api/v1/export-tasks/${t.id}/download`))
       if (!resp.ok) {
         const text = await resp.text().catch(() => '')
@@ -428,6 +429,16 @@ export function OfflineBundlePage() {
       toast.success('已开始下载')
     } catch (e) {
       toast.error((e as Error)?.message || '下载失败')
+    }
+  }
+
+  const deleteTask = async (t: ExportTask) => {
+    try {
+      await apiClient.delete(`/export-tasks/${t.id}`)
+      toast.success(`已删除 #${t.id} 的产物`)
+      void load(true)
+    } catch (e) {
+      toast.error((e as Error)?.message || '删除失败')
     }
   }
 
@@ -680,9 +691,27 @@ export function OfflineBundlePage() {
                       />
                     </button>
                     {t.status === 'success' && (
-                      <Button variant="ghost" size="sm" onClick={() => void downloadTask(t)}>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={t.deleted}
+                        title={t.deleted ? '产物已删除' : '下载离线包（tar.gz）'}
+                        onClick={() => void downloadTask(t)}
+                      >
                         <Download className="mr-1 size-3.5" />
                         下载
+                      </Button>
+                    )}
+                    {t.status === 'success' && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={t.deleted}
+                        title={t.deleted ? '产物已删除' : '删除产物（目录 + tar.gz）'}
+                        onClick={() => void deleteTask(t)}
+                      >
+                        <Trash2 className="mr-1 size-3.5" />
+                        删除
                       </Button>
                     )}
                   </div>
@@ -719,19 +748,14 @@ export function OfflineBundlePage() {
                           <span className="text-xs text-blue-600 dark:text-blue-400">构建进行中…</span>
                         </div>
                       )}
-                      <details className="text-xs" open={t.status !== 'success'}>
-                        <summary className="cursor-pointer select-none text-muted-foreground">
-                          构建日志（#{t.id}）
-                        </summary>
-                        <pre
-                          tabIndex={0}
-                          role="region"
-                          aria-label={`构建日志 #${t.id}`}
-                          className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-md border bg-background p-3 text-[11px] leading-relaxed"
-                        >
-                          {logTail || '（等待日志…）'}
-                        </pre>
-                      </details>
+                      <pre
+                        tabIndex={0}
+                        role="region"
+                        aria-label={`构建日志 #${t.id}`}
+                        className="max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-md border bg-background p-3 text-[11px] leading-relaxed"
+                      >
+                        {logTail || '（等待日志…）'}
+                      </pre>
                     </div>
                   )}
                 </li>

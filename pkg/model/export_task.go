@@ -13,4 +13,6 @@ type ExportTask struct {
 	Status       string    `json:"status" gorm:"type:varchar(20);index"` // running / success / failed
 	Dir          string    `json:"dir" gorm:"type:varchar(512)"`
 	Log          string    `json:"log" gorm:"type:longtext"`
+	// Deleted 表示产物已被手动删除（目录与 tar.gz 已清理，下载/删除按钮置灰）。
+	Deleted bool `json:"deleted" gorm:"not null;default:false"`
 }

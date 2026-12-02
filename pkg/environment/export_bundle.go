@@ -229,6 +229,15 @@ func runExport(ctx context.Context, cs *cluster.ClientSet, tplName string, steps
 		return err
 	}
 	logf("已写入 images.yaml / images.lst / checksums.txt / install.sh")
+	// 5) 打包成 tar.gz 落盘：下载直接给文件，不再实时压缩
+	logf("压缩中…")
+	tarPath := dir + ".tar.gz"
+	if err := tarGzDir(dir, tarPath); err != nil {
+		return fmt.Errorf("压缩 %s 失败: %w", tarPath, err)
+	}
+	if st, err := os.Stat(tarPath); err == nil {
+		logf("已生成 %s（%.1f MB）", filepath.Base(tarPath), float64(st.Size())/1024/1024)
+	}
 	return nil
 }
 
