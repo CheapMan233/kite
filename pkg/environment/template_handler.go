@@ -678,6 +678,70 @@ func migrateKafkaStep(tpl model.EnvironmentTemplate) {
 	}
 }
 
+// ensureDatabaseInitSteps 给业务模板补数据库初始化步骤（已有模板迁移，幂等）：
+// PESS 需要 13 个业务库；TBOS 还需要 yjtbos 用户与库表。
+// 位置固定在「第一个 pess/tbos 业务 helm 之前」（即中间件之后），保证建库先于业务、后于 MySQL。
+func ensureDatabaseInitSteps() {
+	var list []model.EnvironmentTemplate
+	if err := model.DB.Find(&list).Error; err != nil {
+		return
+	}
+	for _, t := range list {
+		var steps []model.TemplateStep
+		if json.Unmarshal([]byte(t.Steps), &steps) != nil {
+			continue
+		}
+		hasPess, hasTbos := false, false
+		for _, s := range steps {
+			if s.Type == "helm" {
+				switch s.Project {
+				case "pess":
+					hasPess = true
+				case "tbos":
+					hasTbos = true
+				}
+			}
+		}
+		if !hasPess && !hasTbos {
+			continue
+		}
+		// 去掉旧的初始化步骤，按业务需求重新插入到正确位置
+		var body []model.TemplateStep
+		for _, s := range steps {
+			if s.Type == "builtin" && (s.Builtin == "init-databases" || s.Builtin == "tbos-ddl") {
+				continue
+			}
+			body = append(body, s)
+		}
+		var want []model.TemplateStep
+		if hasPess {
+			want = append(want, builtinStep("init-databases"))
+		}
+		if hasTbos {
+			if !hasPess {
+				want = append(want, builtinStep("init-databases"))
+			}
+			want = append(want, builtinStep("tbos-ddl"))
+		}
+		insertAt := len(body)
+		for i, s := range body {
+			if s.Type == "helm" && (s.Project == "pess" || s.Project == "tbos") {
+				insertAt = i
+				break
+			}
+		}
+		merged := append([]model.TemplateStep{}, body[:insertAt]...)
+		merged = append(merged, want...)
+		merged = append(merged, body[insertAt:]...)
+		if b, err := json.Marshal(merged); err == nil {
+			if string(b) == t.Steps {
+				continue
+			}
+			model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", t.ID).Update("steps", string(b))
+		}
+	}
+}
+
 // seedBaseTemplate 创建底座模板：一个 builtin base 步骤，导出时复制 /data/pkg 底座目录。
 func seedBaseTemplate() {
 	var tpl model.EnvironmentTemplate
@@ -733,6 +797,8 @@ func seedFullTemplate() {
 	}
 	steps := []model.TemplateStep{{Type: "builtin", Builtin: "base", Name: "基础底座（K8s + Longhorn）"}}
 	steps = append(steps, middlewareTemplateSteps("mysql")...)
+	// 数据库初始化：中间件就绪后建业务库 + TBOS 库表，再装业务
+	steps = append(steps, builtinStep("init-databases"), builtinStep("tbos-ddl"))
 	// 平台组件：存储 + 监控（含 Grafana）+ 控制台
 	steps = append(steps,
 		model.TemplateStep{Type: "helm", Name: "longhorn", Project: "middleware", Chart: "longhorn", Version: "0.1.0"},
@@ -761,6 +827,7 @@ func SeedTemplates() {
 	defer seedMiddlewareTemplate()
 	defer seedFullTemplate()
 	defer seedBaseTemplate()
+	defer ensureDatabaseInitSteps()
 	var count int64
 	if err := model.DB.Model(&model.EnvironmentTemplate{}).Count(&count).Error; err != nil || count > 0 {
 		return
@@ -779,11 +846,11 @@ func SeedTemplates() {
 		Steps:       string(stepsJSON),
 	}).Error
 
-	pessSteps := []model.TemplateStep{}
+	pessSteps := []model.TemplateStep{builtinStep("init-databases")}
 	for _, c := range pessCharts {
 		pessSteps = append(pessSteps, model.TemplateStep{Type: "helm", Name: c.release, Project: c.project, Chart: c.chart})
 	}
-	tbosSteps := []model.TemplateStep{}
+	tbosSteps := []model.TemplateStep{builtinStep("init-databases"), builtinStep("tbos-ddl")}
 	for _, c := range tbosCharts {
 		tbosSteps = append(tbosSteps, model.TemplateStep{Type: "helm", Name: c.release, Project: c.project, Chart: c.chart, Namespace: "tbos"})
 	}

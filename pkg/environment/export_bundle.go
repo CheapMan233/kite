@@ -211,6 +211,9 @@ func runExport(ctx context.Context, cs *cluster.ClientSet, tplName string, steps
 	logf("镜像与 chart 已落地: %s", dir)
 
 	// 3) 写交付清单：images.yaml + checksums.txt + images.lst + install.sh
+	if err := writeDatabaseSQL(dir, steps); err != nil {
+		return err
+	}
 	if err := writeBundleManifests(dir, m); err != nil {
 		return err
 	}
@@ -373,7 +376,7 @@ REGISTRY="${REGISTRY:-registry.cnit.local:5000}"
 NAMESPACE="${NAMESPACE:-pess-demo}"
 SKIP_REGISTRY_PUSH="${SKIP_REGISTRY_PUSH:-0}"
 
-echo "==> 1/3 校验完整性"
+echo "==> 1/4 校验完整性"
 (cd "$DIR" && sha256sum -c checksums.txt)
 
 if [ "$SKIP_REGISTRY_PUSH" != "1" ]; then
@@ -387,7 +390,7 @@ if [ "$SKIP_REGISTRY_PUSH" != "1" ]; then
 EOF
     exit 1
   fi
-  echo "==> 2/3 导入镜像并推送到 $REGISTRY"
+  echo "==> 2/4 导入镜像并推送到 $REGISTRY"
   while IFS='|' read -r file src tgt; do
     [ -z "$file" ] && continue
     echo "  load $file"
@@ -404,10 +407,29 @@ EOF
     fi
   done < "$DIR/images.lst"
 else
-  echo "==> 2/3 跳过镜像导入（SKIP_REGISTRY_PUSH=1）"
+  echo "==> 2/4 跳过镜像导入（SKIP_REGISTRY_PUSH=1）"
 fi
 
-echo "==> 3/3 安装 chart 到命名空间 $NAMESPACE"
+echo "==> 3/4 安装 chart 到命名空间 $NAMESPACE"
+# 数据库初始化：先建业务库/用户/表，再装业务 chart（MySQL 与 TiDB 都走 mysql 协议）
+if [ -d "$DIR/sql" ] && ls "$DIR"/sql/*.sql >/dev/null 2>&1; then
+  MYSQL_NS="${MYSQL_NS:-middleware}"
+  if [ -z "${MYSQL_POD:-}" ]; then
+    for p in mysql-mysql-0 tidb-tidb-0; do
+      if kubectl -n "$MYSQL_NS" get pod "$p" >/dev/null 2>&1; then MYSQL_POD="$p"; break; fi
+    done
+  fi
+  if [ -z "${MYSQL_POD:-}" ]; then
+    echo "==> 2.5/4 [警告] 未找到 MySQL/TiDB Pod（namespace=$MYSQL_NS），跳过数据库初始化"
+    echo "    可指定：MYSQL_NS=xxx MYSQL_POD=yyy ./install.sh"
+  else
+    echo "==> 2.5/4 初始化数据库（$MYSQL_NS/$MYSQL_POD）"
+    for f in "$DIR"/sql/*.sql; do
+      echo "  执行 $(basename "$f")"
+      kubectl -n "$MYSQL_NS" exec "$MYSQL_POD" -- sh -c "mysql -uroot -pcnit" < "$f" || { echo "[错误] 执行 $f 失败"; exit 1; }
+    done
+  fi
+fi
 if [ -d "$DIR/base" ]; then
   echo "    检测到 base/（基础包 + 底座包）；裸机请先执行其中的安装步骤："
   ls -1 "$DIR/base" | sed 's/^/      base\//'
@@ -468,6 +490,40 @@ install_chart() {  # $1=release  $2=chart 文件
 		lst.WriteString(fmt.Sprintf("images/%s|%s|%s\n", imageTarName(img.Source), src, img.LocalRef))
 	}
 	return os.WriteFile(filepath.Join(dir, "images.lst"), []byte(lst.String()), 0o644)
+}
+
+// writeDatabaseSQL 把模板里的数据库初始化步骤转成 sql/ 脚本（install.sh 装 chart 前执行）：
+//   - init-databases → 建 13 个业务库 + yjtbos 用户
+//   - tbos-ddl      → TBOS 库表
+func writeDatabaseSQL(dir string, steps []model.TemplateStep) error {
+	var files []struct{ name, body string }
+	for _, s := range steps {
+		if s.Type != "builtin" {
+			continue
+		}
+		switch s.Builtin {
+		case "init-databases":
+			files = append(files, struct{ name, body string }{"init-databases.sql", initDatabasesSQL})
+		case "tbos-ddl":
+			ddl := strings.ReplaceAll(tbosDDL, "CREATE TABLE `", "CREATE TABLE IF NOT EXISTS `")
+			if strings.TrimSpace(ddl) != "" {
+				files = append(files, struct{ name, body string }{"tbos-ddl.sql", ddl})
+			}
+		}
+	}
+	if len(files) == 0 {
+		return nil
+	}
+	sqlDir := filepath.Join(dir, "sql")
+	if err := os.MkdirAll(sqlDir, 0o755); err != nil {
+		return err
+	}
+	for _, f := range files {
+		if err := os.WriteFile(filepath.Join(sqlDir, f.name), []byte(f.body), 0o644); err != nil {
+			return fmt.Errorf("写 %s 失败: %w", f.name, err)
+		}
+	}
+	return nil
 }
 
 // writeBundleManifests 生成交付包的自描述文件。

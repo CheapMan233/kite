@@ -550,10 +550,9 @@ func initMySQL(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Wri
 	return nil
 }
 
-// initDatabases 创建 PESS/TBOS 所需的 13 个数据库 + yjtbos 用户。
-func initDatabases(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
-	cmd := `mysql -h127.0.0.1 -uroot -pcnit -e "
-CREATE DATABASE IF NOT EXISTS alarm CHARACTER SET utf8mb4;
+// initDatabasesSQL 建 13 个业务库 + yjtbos 用户（PESS/TBOS 共用，幂等）。
+// 同时用于在线下发（kubectl exec mysql -e "..."）和离线包 sql/init-databases.sql。
+const initDatabasesSQL = `CREATE DATABASE IF NOT EXISTS alarm CHARACTER SET utf8mb4;
 CREATE DATABASE IF NOT EXISTS asset CHARACTER SET utf8mb4;
 CREATE DATABASE IF NOT EXISTS base CHARACTER SET utf8mb4;
 CREATE DATABASE IF NOT EXISTS cloudPESS CHARACTER SET utf8mb4;
@@ -568,7 +567,11 @@ CREATE DATABASE IF NOT EXISTS wiki CHARACTER SET utf8mb4;
 CREATE DATABASE IF NOT EXISTS workOrder CHARACTER SET utf8mb4;
 CREATE USER IF NOT EXISTS 'yjtbos'@'%' IDENTIFIED BY 'Tencent123';
 GRANT ALL PRIVILEGES ON tbos.* TO 'yjtbos'@'%';
-FLUSH PRIVILEGES;"`
+FLUSH PRIVILEGES;`
+
+// initDatabases 创建 PESS/TBOS 所需的 13 个数据库 + yjtbos 用户。
+func initDatabases(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
+	cmd := `mysql -h127.0.0.1 -uroot -pcnit -e "` + initDatabasesSQL + `"`
 	var lastErr error
 	for i := 0; i < 36; i++ {
 		if err := execInPod(ctx, cs, ns, "mysql-mysql-0", "mysql", cmd); err == nil {
