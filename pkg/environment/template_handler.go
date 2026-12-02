@@ -530,6 +530,7 @@ const BaseTemplateName = "基础底座（K8s + Longhorn）"
 
 // middlewareTemplateSteps 中间件模板的步骤：每个组件单独一步，可单独增删/排序。
 // 数据库默认 TiDB，可切 MySQL；Redis 固定单实例 + 哨兵（chart 做不出该拓扑，用内置步骤）。
+// Kafka 走 bitnami chart（middleware/kafka，KRaft），不再用 KubeBlocks Cluster。
 func middlewareTemplateSteps(db string) []model.TemplateStep {
 	if db == "" {
 		db = "tidb"
@@ -539,8 +540,9 @@ func middlewareTemplateSteps(db string) []model.TemplateStep {
 		Name:   builtinStepNames["middleware-mysql"],
 		Params: map[string]string{"db": db},
 	}}
+	out = append(out, model.TemplateStep{Type: "helm", Name: "kafka", Project: "middleware", Chart: "kafka", Version: "0.1.0"})
 	for _, k := range []string{
-		"middleware-kafka", "middleware-redis", "middleware-elasticsearch", "middleware-tdengine",
+		"middleware-redis", "middleware-elasticsearch", "middleware-tdengine",
 	} {
 		out = append(out, model.TemplateStep{Type: "builtin", Builtin: k, Name: builtinStepNames[k]})
 	}
@@ -601,6 +603,33 @@ func seedMiddlewareTemplate() {
 			model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", tpl.ID).Update("steps", string(b))
 		}
 	}
+	// Kafka 从内置 KubeBlocks 步骤迁到 bitnami chart（middleware/kafka，KRaft）
+	hasHelmKafka := false
+	for _, s := range steps {
+		if s.Type == "helm" && s.Project == "middleware" && s.Chart == "kafka" {
+			hasHelmKafka = true
+			break
+		}
+	}
+	var convertedSteps []model.TemplateStep
+	kafkaConverted := false
+	for _, s := range steps {
+		if s.Type == "builtin" && s.Builtin == "middleware-kafka" {
+			kafkaConverted = true
+			if !hasHelmKafka {
+				convertedSteps = append(convertedSteps, model.TemplateStep{Type: "helm", Name: "kafka", Project: "middleware", Chart: "kafka", Version: "0.1.0"})
+				hasHelmKafka = true
+			}
+			continue
+		}
+		convertedSteps = append(convertedSteps, s)
+	}
+	if kafkaConverted {
+		steps = convertedSteps
+		if b, err := json.Marshal(steps); err == nil {
+			model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", tpl.ID).Update("steps", string(b))
+		}
+	}
 	for i, s := range steps {
 		// helm 的 redis 步骤（会带版本选择、且拓扑不符）换成固定的单实例+哨兵内置步骤
 		if s.Type == "helm" && s.Chart == "redis" {
@@ -615,6 +644,39 @@ func seedMiddlewareTemplate() {
 
 // FullTemplateName 全量交付模板：底座(base 包) + 中间件 + 平台组件 + PESS + TBOS。
 const FullTemplateName = "全量交付（平台+PESS+TBOS）"
+
+// migrateKafkaStep 把模板里的内置 KubeBlocks Kafka 步骤换成 bitnami chart（middleware/kafka）。
+func migrateKafkaStep(tpl model.EnvironmentTemplate) {
+	var steps []model.TemplateStep
+	if json.Unmarshal([]byte(tpl.Steps), &steps) != nil {
+		return
+	}
+	hasHelmKafka := false
+	for _, s := range steps {
+		if s.Type == "helm" && s.Project == "middleware" && s.Chart == "kafka" {
+			hasHelmKafka = true
+			break
+		}
+	}
+	changed := false
+	var out []model.TemplateStep
+	for _, s := range steps {
+		if s.Type == "builtin" && s.Builtin == "middleware-kafka" {
+			changed = true
+			if !hasHelmKafka {
+				out = append(out, model.TemplateStep{Type: "helm", Name: "kafka", Project: "middleware", Chart: "kafka", Version: "0.1.0"})
+				hasHelmKafka = true
+			}
+			continue
+		}
+		out = append(out, s)
+	}
+	if changed {
+		if b, err := json.Marshal(out); err == nil {
+			model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", tpl.ID).Update("steps", string(b))
+		}
+	}
+}
 
 // seedBaseTemplate 创建底座模板：一个 builtin base 步骤，导出时复制 /data/pkg 底座目录。
 func seedBaseTemplate() {
@@ -661,6 +723,11 @@ func seedFullTemplate() {
 					}
 				}
 			}
+		}
+		// Kafka 从内置 KubeBlocks 步骤迁到 bitnami chart
+		var tpl2 model.EnvironmentTemplate
+		if err := model.DB.Where("name = ?", FullTemplateName).First(&tpl2).Error; err == nil {
+			migrateKafkaStep(tpl2)
 		}
 		return
 	}
