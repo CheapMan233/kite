@@ -54,8 +54,18 @@ func ExportBundleHandler(c *gin.Context) {
 		Namespace   string               `json:"namespace"`
 		Steps       []model.TemplateStep `json:"steps"`
 		IncludeBase bool                 `json:"includeBase"`
+		// Level 是包级别：full（整包）/ base（只底座）/ middleware / business（模板依赖，不含底座）。
+		Level string `json:"level"`
 	}
 	_ = c.ShouldBindJSON(&req)
+	level := strings.ToLower(strings.TrimSpace(req.Level))
+	includeBase := req.IncludeBase
+	switch level {
+	case "full", "base":
+		includeBase = true
+	case "middleware", "business":
+		includeBase = false
+	}
 
 	steps := req.Steps
 	if len(steps) == 0 {
@@ -90,7 +100,7 @@ func ExportBundleHandler(c *gin.Context) {
 			model.DB.Model(&model.ExportTask{}).Where("id = ?", task.ID).Update("log", sb.String())
 		}
 		status := "success"
-		if err := runExport(context.Background(), cs, tpl.Name, steps, ns, dir, req.IncludeBase, logf); err != nil {
+		if err := runExport(context.Background(), cs, tpl.Name, steps, ns, dir, includeBase, level, logf); err != nil {
 			status = "failed"
 			logf("失败: %v", err)
 		}
@@ -103,7 +113,18 @@ func ExportBundleHandler(c *gin.Context) {
 }
 
 // runExport 真正执行导出：先出清单，再逐个拉 chart 与镜像。
-func runExport(ctx context.Context, cs *cluster.ClientSet, tplName string, steps []model.TemplateStep, ns, dir string, includeBase bool, logf func(string, ...any)) error {
+func runExport(ctx context.Context, cs *cluster.ClientSet, tplName string, steps []model.TemplateStep, ns, dir string, includeBase bool, level string, logf func(string, ...any)) error {
+	if level == "base" {
+		logf("包级别 base：只导出底座包（不导出模板 chart/镜像）")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		if err := copyBasePackages(dir, logf); err != nil {
+			return err
+		}
+		logf("底座包已落地: %s", dir)
+		return nil
+	}
 	if err := os.MkdirAll(filepath.Join(dir, "charts"), 0o755); err != nil {
 		return err
 	}

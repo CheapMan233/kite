@@ -217,6 +217,7 @@ export function EnvironmentPage() {
   const [planning, setPlanning] = useState(false)
   const [manifest, setManifest] = useState<ExportManifest | null>(null)
   const [loadingManifest, setLoadingManifest] = useState(false)
+  const [exportLevel, setExportLevel] = useState('full')
   const [exportTask, setExportTask] = useState<{
     id: number
     status: string
@@ -463,7 +464,7 @@ export function EnvironmentPage() {
     try {
       const r = await apiClient.post<{ taskId: number; dir: string }>(
         `/_clusters/${encodeURIComponent(cl)}/env-templates/${deployTemplate.id}/export`,
-        { steps: deploySteps }
+        { steps: deploySteps, level: exportLevel }
       )
       setExportTask({ id: r.taskId, status: 'running', dir: r.dir })
       toast.success('导出已开始')
@@ -1843,6 +1844,17 @@ export function EnvironmentPage() {
             <Button variant="outline" onClick={() => void runPlan()} disabled={planning}>
               {planning ? '预估中…' : '资源预估'}
             </Button>
+            <select
+              className="h-8 rounded-md border border-input bg-background px-2 text-xs"
+              value={exportLevel}
+              onChange={(e) => setExportLevel(e.target.value)}
+              aria-label="包级别"
+            >
+              <option value="full">整包（底座+模板依赖）</option>
+              <option value="base">底座包</option>
+              <option value="middleware">中间件包</option>
+              <option value="business">业务包</option>
+            </select>
             <Button variant="outline" onClick={() => void loadManifest()} disabled={loadingManifest}>
               {loadingManifest ? '解析中…' : '导出清单'}
             </Button>
