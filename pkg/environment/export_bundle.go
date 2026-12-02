@@ -182,15 +182,30 @@ func runExport(ctx context.Context, cs *cluster.ClientSet, tplName string, steps
 		chartFiles = append(chartFiles, bundleChart{ch.Project, ch.Chart, ch.Version, file})
 	}
 
-	// 2) 镜像：docker pull + docker save 到 images/
+	// 2) 镜像：docker pull → 打本地仓 tag → docker save 到 images/
+	//    交付包里的镜像名必须是节点本地仓库（registry.cnit.local:5000），
+	//    否则 load 出来仍是中心仓地址，装完后本地仓库与节点上都看不到这些镜像。
 	for _, img := range m.Images {
-		logf("导出镜像 %s", img.Source)
+		saveRef := img.LocalRef
+		if saveRef == "" {
+			saveRef = img.Source
+		}
+		logf("导出镜像 %s → %s", img.Source, saveRef)
 		if out, err := exec.CommandContext(ctx, "docker", "pull", img.Source).CombinedOutput(); err != nil {
 			return fmt.Errorf("docker pull %s 失败: %v %s", img.Source, err, strings.TrimSpace(string(out)))
 		}
+		if saveRef != img.Source {
+			if out, err := exec.CommandContext(ctx, "docker", "tag", img.Source, saveRef).CombinedOutput(); err != nil {
+				return fmt.Errorf("docker tag %s %s 失败: %v %s", img.Source, saveRef, err, strings.TrimSpace(string(out)))
+			}
+		}
 		tar := filepath.Join(dir, "images", imageTarName(img.Source))
-		if out, err := exec.CommandContext(ctx, "docker", "save", "-o", tar, img.Source).CombinedOutput(); err != nil {
-			return fmt.Errorf("docker save %s 失败: %v %s", img.Source, err, strings.TrimSpace(string(out)))
+		if out, err := exec.CommandContext(ctx, "docker", "save", "-o", tar, saveRef).CombinedOutput(); err != nil {
+			return fmt.Errorf("docker save %s 失败: %v %s", saveRef, err, strings.TrimSpace(string(out)))
+		}
+		// 清掉中心仓 tag（镜像本身保留在本地仓 tag 下），避免导出机残留两套名字
+		if saveRef != img.Source {
+			_ = exec.CommandContext(ctx, "docker", "rmi", img.Source).Run()
 		}
 	}
 	logf("镜像与 chart 已落地: %s", dir)
@@ -370,8 +385,14 @@ EOF
     docker load -i "$DIR/$file"
     # target 里的仓库域名若与 REGISTRY 不同，按 REGISTRY 重写
     tgt="${tgt/registry.cnit.local:5000/$REGISTRY}"
-    docker tag "$src" "$tgt"
+    if [ "$src" != "$tgt" ]; then
+      docker tag "$src" "$tgt"
+    fi
     docker push "$tgt"
+    # 清掉中心仓 tag 的本地镜像（镜像本身保留在本地仓 tag 下），避免节点残留
+    if [ "$src" != "$tgt" ]; then
+      docker rmi "$src" >/dev/null 2>&1 || true
+    fi
   done < "$DIR/images.lst"
 else
   echo "==> 2/3 跳过镜像导入（SKIP_REGISTRY_PUSH=1）"
@@ -428,9 +449,14 @@ install_chart() {  # $1=release  $2=chart 文件
 		return err
 	}
 	// images.lst 给 shell 用，避免在 bash 里解析 YAML
+	// src 用本地仓引用：docker load 出来的镜像名就是 registry.cnit.local:5000/...
 	var lst strings.Builder
 	for _, img := range m.Images {
-		lst.WriteString(fmt.Sprintf("images/%s|%s|%s\n", imageTarName(img.Source), img.Source, img.LocalRef))
+		src := img.LocalRef
+		if src == "" {
+			src = img.Source
+		}
+		lst.WriteString(fmt.Sprintf("images/%s|%s|%s\n", imageTarName(img.Source), src, img.LocalRef))
 	}
 	return os.WriteFile(filepath.Join(dir, "images.lst"), []byte(lst.String()), 0o644)
 }
