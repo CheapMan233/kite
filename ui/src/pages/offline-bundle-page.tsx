@@ -46,12 +46,12 @@ interface ExportTask {
 
 export function OfflineBundlePage() {
   usePageTitle('离线包构建')
-  const { clusters, currentCluster } = useCluster()
+  const { currentCluster } = useCluster()
   const [templates, setTemplates] = useState<Template[]>([])
   const [repos, setRepos] = useState<RepoInfo[]>([])
   const [tasks, setTasks] = useState<ExportTask[]>([])
   const [templateId, setTemplateId] = useState<number | ''>('')
-  const [targetCluster, setTargetCluster] = useState('')
+  const [batchVersion, setBatchVersion] = useState('')
   const [steps, setSteps] = useState<TemplateStep[]>([])
   const [building, setBuilding] = useState(false)
   const [expanded, setExpanded] = useState<number | null>(null)
@@ -74,10 +74,6 @@ export function OfflineBundlePage() {
   useEffect(() => {
     void load()
   }, [load])
-
-  useEffect(() => {
-    setTargetCluster(currentCluster || clusters[0]?.name || '')
-  }, [currentCluster, clusters])
 
   // 有运行中任务时轮询（导出在服务端异步执行，关掉页面也会继续）
   useEffect(() => {
@@ -109,9 +105,9 @@ export function OfflineBundlePage() {
 
   const build = async () => {
     if (!selected) return
-    const cl = targetCluster || currentCluster
+    const cl = currentCluster
     if (!cl) {
-      toast.error('请选择目标集群')
+      toast.error('未选择集群')
       return
     }
     setBuilding(true)
@@ -163,20 +159,6 @@ export function OfflineBundlePage() {
               ))}
             </select>
           </label>
-          <label className="flex flex-col gap-1 text-xs">
-            目标集群
-            <select
-              className="h-9 min-w-44 rounded-md border border-input bg-background px-2 text-sm"
-              value={targetCluster}
-              onChange={(e) => setTargetCluster(e.target.value)}
-            >
-              {clusters.map((c) => (
-                <option key={c.name} value={c.name}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-          </label>
           <Button onClick={() => void build()} disabled={!selected || building}>
             <Package className="mr-1 h-4 w-4" />
             {building ? '提交中…' : '开始构建'}
@@ -186,8 +168,29 @@ export function OfflineBundlePage() {
 
       {selected && (
         <div className="rounded-lg border">
-          <div className="border-b px-4 py-2 text-sm font-medium">
-            模板步骤：{selected.name}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-2">
+            <span className="text-sm font-medium">模板步骤：{selected.name}</span>
+            <div className="flex items-center gap-2">
+              <input
+                className="h-8 w-44 rounded-md border border-input bg-background px-2 text-xs"
+                placeholder="镜像版本，如 V2.04.01-test01"
+                value={batchVersion}
+                onChange={(e) => setBatchVersion(e.target.value)}
+              />
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  if (!batchVersion.trim()) return
+                  setSteps((prev) =>
+                    prev.map((s) => (s.type === 'helm' ? { ...s, version: batchVersion.trim() } : s))
+                  )
+                  toast.success('已应用到全部模块')
+                }}
+              >
+                一键应用
+              </Button>
+            </div>
           </div>
           <table className="w-full text-sm">
             <thead>
