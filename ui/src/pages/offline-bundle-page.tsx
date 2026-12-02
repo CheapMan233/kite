@@ -405,28 +405,27 @@ export function OfflineBundlePage() {
   }
 
   const downloadTask = async (t: ExportTask) => {
+    const url = withSubPath(`/api/v1/export-tasks/${t.id}/download`)
     try {
-      toast.info('开始下载…')
-      const resp = await fetch(withSubPath(`/api/v1/export-tasks/${t.id}/download`))
-      if (!resp.ok) {
-        const text = await resp.text().catch(() => '')
+      // 先 HEAD 预检，失败时给出后端错误而不是跳到裸 JSON
+      const head = await fetch(url, { method: 'HEAD' })
+      if (!head.ok) {
+        const text = await head.text().catch(() => '')
         let msg = text
         try {
           msg = JSON.parse(text).error || text
         } catch {
           /* 非 JSON，保留原文 */
         }
-        throw new Error(msg || `下载失败（HTTP ${resp.status}）`)
+        throw new Error(msg || `下载失败（HTTP ${head.status}）`)
       }
-      const blob = await resp.blob()
-      const url = URL.createObjectURL(blob)
+      // 原生下载：大文件交给浏览器（带进度条），不占前端内存
       const a = document.createElement('a')
       a.href = url
       a.download = `${t.templateName}-${t.id}.tar.gz`
       document.body.appendChild(a)
       a.click()
       a.remove()
-      URL.revokeObjectURL(url)
       toast.success('已开始下载')
     } catch (e) {
       toast.error((e as Error)?.message || '下载失败')
