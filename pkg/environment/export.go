@@ -151,7 +151,13 @@ func buildExportManifest(ctx context.Context, cs *cluster.ClientSet, tplName str
 				continue
 			}
 			imageSeen[ref] = true
-			img := ExportImage{Source: ref, LocalRef: strings.Replace(ref, CentralRegistry, LocalRegistry, 1)}
+			// LocalRef 必须带本地仓前缀：ref 可能是裸名（如 pingcap/tidb-operator），
+			// 直接沿用时 docker push 会去 Docker Hub；统一重写为 registry.cnit.local:5000/xxx。
+			localRef := strings.Replace(ref, CentralRegistry, LocalRegistry, 1)
+			if !strings.HasPrefix(ref, CentralRegistry+"/") && !strings.HasPrefix(ref, LocalRegistry+"/") {
+				localRef = LocalRegistry + "/" + ref
+			}
+			img := ExportImage{Source: ref, LocalRef: localRef}
 			project, repo, tag, ok := splitImageRef(ref)
 			if !ok {
 				img.Err = "无法解析镜像引用"

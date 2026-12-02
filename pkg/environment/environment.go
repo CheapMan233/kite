@@ -583,6 +583,12 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 			values["nodeAffinity"] = aff
 		}
 	}
+	// kafka chart（bitnami 薄层）同样要求 placement 渲染 nodeAffinity（controller/broker 本地 PV）
+	if project == "middleware" && chartName == "kafka" {
+		if aff := kafkaNodeAffinity(ctx, cs); len(aff) > 0 {
+			values["nodeAffinity"] = aff
+		}
+	}
 	// 有的 chart（如 tidb）把 replicas 定义成 map（replicas.pd/tikv/tidb），
 	// 统一塞 replicas: 1 会让模板渲染直接失败，这种情况不覆盖。
 	if _, isMap := loaded.Values["replicas"].(map[string]interface{}); !isMap {
@@ -685,6 +691,38 @@ func tidbNodeAffinity(ctx context.Context, cs *cluster.ClientSet) []map[string]s
 			"tikvPvName":    "tidb-tikv-" + h,
 			"tikvClaimName": "tidb-tikv-" + h,
 			"tikvPath":      "/data/tidb/tikv/" + h,
+		})
+	}
+	return out
+}
+
+// kafkaNodeAffinity 生成 kafka chart 需要的 placement 列表：
+// 每个 Ready 节点一组 controller/broker 本地 PV（路径按节点名区分）。
+func kafkaNodeAffinity(ctx context.Context, cs *cluster.ClientSet) []map[string]string {
+	nodes, err := cs.K8sClient.ClientSet.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil
+	}
+	out := make([]map[string]string, 0, len(nodes.Items))
+	for _, n := range nodes.Items {
+		ready := false
+		for _, c := range n.Status.Conditions {
+			if c.Type == corev1.NodeReady && c.Status == corev1.ConditionTrue {
+				ready = true
+			}
+		}
+		if !ready || n.Spec.Unschedulable {
+			continue
+		}
+		h := n.Name
+		out = append(out, map[string]string{
+			"hostname":                h,
+			"controllerDataPvName":    "kafka-controller-data-" + h,
+			"controllerDataPath":      "/data/kafka/controller-" + h,
+			"controllerDataClaimName": "kafka-controller-data-" + h,
+			"brokerDataPvName":        "kafka-broker-data-" + h,
+			"brokerDataPath":          "/data/kafka/broker-" + h,
+			"brokerDataClaimName":     "kafka-broker-data-" + h,
 		})
 	}
 	return out
