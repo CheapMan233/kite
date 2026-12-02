@@ -538,11 +538,26 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 	if err != nil {
 		return "", nil, err
 	}
+	serviceValues := map[string]interface{}{"type": "ClusterIP"}
+	// chart 默认 Service 可能写死 nodePort（如 snmp-server 的 6850/161）；ClusterIP 不允许
+	// nodePort，否则 apply 被拒（"may not be used when type is 'ClusterIP'"），这里清掉。
+	if svc, ok := loaded.Values["service"].(map[string]interface{}); ok {
+		if ports, ok := svc["ports"].([]interface{}); ok && len(ports) > 0 {
+			cleaned := make([]interface{}, 0, len(ports))
+			for _, p := range ports {
+				if pm, ok := p.(map[string]interface{}); ok {
+					delete(pm, "nodePort")
+				}
+				cleaned = append(cleaned, p)
+			}
+			serviceValues["ports"] = cleaned
+		}
+	}
 	values := map[string]interface{}{
 		"namespace": ns,
 		// 部分 chart 的 Service 写死了非法 nodePort（web-client:80、collector-remote:27481、web-remote:6080 等），
 		// 统一改成 ClusterIP，对外端口由 exposeServices 按 K8s 合法区间分配
-		"service": map[string]interface{}{"type": "ClusterIP"},
+		"service": serviceValues,
 		// 目标环境要求所有服务单副本
 		"replicaCount": 1,
 		// chart 里绑死了 k8s-node1 这类 selector，目标集群节点名不同会导致 Pending，统一清空
