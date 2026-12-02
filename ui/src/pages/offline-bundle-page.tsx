@@ -103,6 +103,21 @@ export function OfflineBundlePage() {
   const updateVersion = (i: number, v: string) =>
     setSteps((prev) => prev.map((s, idx) => (idx === i ? { ...s, version: v } : s)))
 
+  // 全部模块的镜像版本并集（一键应用的下拉来源）
+  const allImageTags = useMemo(() => {
+    const set = new Set<string>()
+    for (const s of steps) {
+      if (s.type !== 'helm') continue
+      repos
+        .filter((r) => r.project === s.project && (r.name === s.chart || r.name === `${s.project}/${s.chart}`))
+        .flatMap((r) => r.tags || [])
+        .forEach((v) => {
+          if (v !== 'latest') set.add(v)
+        })
+    }
+    return [...set].sort()
+  }, [steps, repos])
+
   const build = async () => {
     if (!selected) return
     const cl = currentCluster
@@ -171,20 +186,24 @@ export function OfflineBundlePage() {
           <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-2">
             <span className="text-sm font-medium">模板步骤：{selected.name}</span>
             <div className="flex items-center gap-2">
-              <input
+              <select
                 className="h-8 w-44 rounded-md border border-input bg-background px-2 text-xs"
-                placeholder="镜像版本，如 V2.04.01-test01"
                 value={batchVersion}
                 onChange={(e) => setBatchVersion(e.target.value)}
-              />
+              >
+                <option value="">选择版本…</option>
+                {allImageTags.map((v) => (
+                  <option key={v} value={v}>
+                    {v}
+                  </option>
+                ))}
+              </select>
               <Button
                 variant="outline"
                 size="sm"
                 onClick={() => {
-                  if (!batchVersion.trim()) return
-                  setSteps((prev) =>
-                    prev.map((s) => (s.type === 'helm' ? { ...s, version: batchVersion.trim() } : s))
-                  )
+                  if (!batchVersion) return
+                  setSteps((prev) => prev.map((s) => (s.type === 'helm' ? { ...s, version: batchVersion } : s)))
                   toast.success('已应用到全部模块')
                 }}
               >
@@ -216,7 +235,7 @@ export function OfflineBundlePage() {
                         value={s.version}
                         onChange={(e) => updateVersion(i, e.target.value)}
                       >
-                        <option value="">chart 默认</option>
+                        <option value="">默认（chart 最新版本）</option>
                         {imageTags(s.project, s.chart).map((v) => (
                           <option key={v} value={v}>
                             {v}
