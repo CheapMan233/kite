@@ -36,6 +36,14 @@ interface RepoInfo {
   tags: string[]
 }
 
+interface ExportManifest {
+  template: string
+  charts: { project: string; chart: string; version: string; ref: string }[]
+  images: { source: string; localRef: string; found: boolean; err?: string }[]
+  missing: string[]
+  ok: boolean
+}
+
 interface ExportTask {
   id: number
   templateId: number
@@ -103,29 +111,35 @@ export function OfflineBundlePage() {
     setTasks(next)
   }, [])
 
-  const load = useCallback(async () => {
-    setLoading(true)
-    setLoadError(null)
-    try {
-      const [ts, es] = await Promise.all([
-        apiClient.get<Template[]>('/env-templates'),
-        apiClient.get<ExportTask[]>('/export-tasks').catch(() => []),
-      ])
-      setTemplates(ts)
-      applyTasks(es)
-    } catch (e) {
-      setLoadError((e as Error)?.message || '加载失败')
-    } finally {
-      setLoading(false)
-    }
-    try {
-      setRepos(await apiClient.get<RepoInfo[]>('/registry/repositories'))
-      setReposError(false)
-    } catch {
-      setRepos([])
-      setReposError(true)
-    }
-  }, [applyTasks])
+  const load = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true)
+      setLoadError(null)
+      try {
+        const [ts, es] = await Promise.all([
+          apiClient.get<Template[]>('/env-templates'),
+          apiClient.get<ExportTask[]>('/export-tasks').catch(() => {
+            setStale(true)
+            return []
+          }),
+        ])
+        setTemplates(ts)
+        applyTasks(es)
+      } catch (e) {
+        if (!silent) setLoadError((e as Error)?.message || '加载失败')
+      } finally {
+        if (!silent) setLoading(false)
+      }
+      try {
+        setRepos(await apiClient.get<RepoInfo[]>('/registry/repositories'))
+        setReposError(false)
+      } catch {
+        setRepos([])
+        setReposError(true)
+      }
+    },
+    [applyTasks]
+  )
 
   useEffect(() => {
     void load()
@@ -134,7 +148,7 @@ export function OfflineBundlePage() {
   // 有运行中任务时轮询（导出在服务端异步执行，关掉页面也会继续）
   useEffect(() => {
     const timer = window.setInterval(async () => {
-      if (!tasks.some((t) => t.status === 'running')) return
+      if (!tasks.some((t) => ['running', 'pending'].includes(t.status))) return
       try {
         applyTasks(await apiClient.get<ExportTask[]>('/export-tasks'))
         setStale(false)
@@ -146,6 +160,37 @@ export function OfflineBundlePage() {
   }, [tasks, applyTasks])
 
   const selected = useMemo(() => templates.find((t) => t.id === templateId), [templates, templateId])
+  // 未选模板时步骤卡不渲染，③ 顺延为 ②，避免编号跳号
+  const stepNo = (n: number) => (selected ? n : n - 1)
+
+  const [manifest, setManifest] = useState<ExportManifest | null>(null)
+  const [manifestLoading, setManifestLoading] = useState(false)
+
+  // 构建前预检：按模板默认版本解析 chart/镜像/缺失
+  useEffect(() => {
+    if (!selected || !currentCluster) {
+      setManifest(null)
+      return
+    }
+    let cancelled = false
+    setManifestLoading(true)
+    apiClient
+      .get<ExportManifest>(
+        `/_clusters/${encodeURIComponent(currentCluster)}/env-templates/${selected.id}/export-manifest`
+      )
+      .then((m) => {
+        if (!cancelled) setManifest(m)
+      })
+      .catch(() => {
+        if (!cancelled) setManifest(null)
+      })
+      .finally(() => {
+        if (!cancelled) setManifestLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [selected, currentCluster])
 
   // 只在切换模板时重置步骤，刷新列表不覆盖用户已调整的版本
   useEffect(() => {
@@ -156,15 +201,18 @@ export function OfflineBundlePage() {
   }, [selected])
 
   const imageTags = (project: string, chart: string) =>
-    repos
-      .filter(
-        (r) =>
-          r.type === 'image' &&
-          r.project === project &&
-          (r.name === chart || r.name === `${project}/${chart}`)
-      )
-      .flatMap((r) => r.tags || [])
-      .filter((v) => v !== 'latest')
+    naturalSortBy(
+      repos
+        .filter(
+          (r) =>
+            r.type === 'image' &&
+            r.project === project &&
+            (r.name === chart || r.name === `${project}/${chart}`)
+        )
+        .flatMap((r) => r.tags || [])
+        .filter((v) => v !== 'latest'),
+      (v) => v
+    ).reverse()
 
   // 全部模块的镜像版本并集（一键应用的下拉来源），最新在前
   const allImageTags = useMemo(() => {
@@ -182,21 +230,24 @@ export function OfflineBundlePage() {
   const applyBatch = () => {
     let count = 0
     let skipped = 0
-    setSteps((prev) =>
-      prev.map((s) => {
-        if (s.type !== 'helm') return s
-        if (!batchVersion) {
-          count++
-          return { ...s, version: '' }
-        }
-        if (imageTags(s.project, s.chart).includes(batchVersion)) {
-          count++
-          return { ...s, version: batchVersion }
-        }
-        skipped++
-        return s
-      })
-    )
+    const next = steps.map((s) => {
+      if (s.type !== 'helm') return s
+      if (!batchVersion) {
+        count++
+        return { ...s, version: '' }
+      }
+      if (imageTags(s.project, s.chart).includes(batchVersion)) {
+        count++
+        return { ...s, version: batchVersion }
+      }
+      skipped++
+      return s
+    })
+    setSteps(next)
+    if (!batchVersion) {
+      if (count > 0) toast.success(`已恢复默认版本（${count} 个模块）`)
+      return
+    }
     if (count > 0) toast.success(`已更新 ${count} 个模块${skipped > 0 ? `，${skipped} 个无此版本已跳过` : ''}`)
     if (count === 0 && skipped > 0) toast.warning(`没有模块包含版本 ${batchVersion}，已全部跳过`)
   }
@@ -216,7 +267,7 @@ export function OfflineBundlePage() {
       )
       toast.success('已开始构建，可关闭页面，产物保留 7 天')
       setExpanded(r.taskId)
-      void load()
+      void load(true)
       window.setTimeout(() => {
         document.querySelector(`[data-task-id="${r.taskId}"]`)?.scrollIntoView({ block: 'nearest' })
       }, 300)
@@ -224,6 +275,35 @@ export function OfflineBundlePage() {
       toast.error((e as Error)?.message || '构建失败')
     } finally {
       setBuilding(false)
+    }
+  }
+
+  const downloadTask = async (t: ExportTask) => {
+    try {
+      toast.info('正在打包下载…')
+      const resp = await fetch(withSubPath(`/api/v1/export-tasks/${t.id}/download`))
+      if (!resp.ok) {
+        const text = await resp.text().catch(() => '')
+        let msg = text
+        try {
+          msg = JSON.parse(text).error || text
+        } catch {
+          /* 非 JSON，保留原文 */
+        }
+        throw new Error(msg || `下载失败（HTTP ${resp.status}）`)
+      }
+      const blob = await resp.blob()
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `${t.templateName}-${t.id}.tar.gz`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+      toast.success('已开始下载')
+    } catch (e) {
+      toast.error((e as Error)?.message || '下载失败')
     }
   }
 
@@ -261,6 +341,7 @@ export function OfflineBundlePage() {
         <div className="space-y-3 p-4">
           <div className="flex flex-wrap items-center gap-3">
             <select
+              id="tpl-select"
               aria-label="选择模板"
               className="h-9 w-full max-w-sm rounded-md border border-input bg-background px-3 text-sm sm:w-80"
               value={templateId}
@@ -337,11 +418,13 @@ export function OfflineBundlePage() {
                 ) : (
                   steps.map((s, i) => (
                     <tr key={`${s.name}-${i}`} className="border-b last:border-0">
-                      <td
-                        className="max-w-64 truncate px-3 py-2 font-mono text-xs text-foreground"
-                        title={s.project ? `${s.project}/${s.chart || s.name}` : s.name}
-                      >
-                        {s.project ? `${s.project}/${s.chart || s.name}` : s.name}
+                      <td className="px-3 py-2">
+                        <div
+                          className="max-w-64 truncate font-mono text-xs text-foreground"
+                          title={s.project ? `${s.project}/${s.chart || s.name}` : s.name}
+                        >
+                          {s.project ? `${s.project}/${s.chart || s.name}` : s.name}
+                        </div>
                       </td>
                       <td className="px-3 py-2 text-xs text-muted-foreground">{s.type}</td>
                       <td className="px-3 py-2 text-xs text-muted-foreground">{s.namespace || '—'}</td>
@@ -371,11 +454,34 @@ export function OfflineBundlePage() {
               </tbody>
             </table>
           </div>
-          <div className="flex items-center justify-end gap-2 border-t px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-3">
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              {manifestLoading ? (
+                <span className="text-muted-foreground">依赖预检中…</span>
+              ) : manifest ? (
+                <>
+                  <span className="text-muted-foreground">chart {manifest.charts.length}</span>
+                  <span className="text-muted-foreground">镜像 {manifest.images.length}</span>
+                  {manifest.missing.length > 0 ? (
+                    <span className="text-destructive">缺失 {manifest.missing.length} 项</span>
+                  ) : (
+                    <span className="text-emerald-600 dark:text-emerald-400">依赖完整</span>
+                  )}
+                </>
+              ) : null}
+              {!currentCluster && <span className="text-muted-foreground">当前未选择集群</span>}
+              {reposError && <span className="text-amber-600 dark:text-amber-400">镜像仓不可用，版本列表为空</span>}
+            </div>
             <Button
               onClick={() => void build()}
-              disabled={!currentCluster || building}
-              title={!currentCluster ? '当前未选择集群' : undefined}
+              disabled={!currentCluster || building || (manifest ? !manifest.ok : false)}
+              title={
+                !currentCluster
+                  ? '当前未选择集群'
+                  : manifest && !manifest.ok
+                    ? '依赖不完整，无法构建'
+                    : undefined
+              }
             >
               <Package className="mr-1 size-3.5" />
               {building ? '提交中…' : '开始构建'}
@@ -387,9 +493,15 @@ export function OfflineBundlePage() {
       <div className="overflow-hidden rounded-lg border bg-card">
         <div className="flex items-center justify-between border-b px-4 py-3">
           <h2 className="text-sm font-medium">
-            <span className="mr-2 text-muted-foreground">③</span>构建任务
+            <span className="mr-2 text-muted-foreground">{stepNo(3)}</span>构建任务
           </h2>
-          <span className="text-xs text-muted-foreground">
+          <span
+            className={
+              stale
+                ? 'text-xs text-amber-600 dark:text-amber-400'
+                : 'text-xs text-muted-foreground'
+            }
+          >
             {stale ? '数据同步失败，可能已过期' : `共 ${tasks.length} 个`}
           </span>
         </div>
@@ -399,6 +511,13 @@ export function OfflineBundlePage() {
           <div className="flex flex-col items-center gap-2 px-4 py-10 text-center">
             <Package className="size-8 text-muted-foreground/40" />
             <p className="text-sm text-muted-foreground">还没有构建任务，选择模板开始构建</p>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => document.getElementById('tpl-select')?.scrollIntoView({ block: 'center' })}
+            >
+              去选择模板
+            </Button>
           </div>
         ) : (
           <ul className="divide-y">
@@ -428,14 +547,10 @@ export function OfflineBundlePage() {
                       />
                     </button>
                     {t.status === 'success' && (
-                      <a
-                        href={withSubPath(`/api/v1/export-tasks/${t.id}/download`)}
-                        download
-                        className="shrink-0 whitespace-nowrap rounded-md border border-input px-2 py-1 text-xs font-medium text-primary hover:bg-muted focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
-                      >
-                        <Download className="mr-1 inline size-3.5" />
+                      <Button variant="ghost" size="sm" onClick={() => void downloadTask(t)}>
+                        <Download className="mr-1 size-3.5" />
                         下载
-                      </a>
+                      </Button>
                     )}
                   </div>
                   {open && (
@@ -457,15 +572,6 @@ export function OfflineBundlePage() {
                             <Copy className="size-3.5" />
                           </button>
                         </div>
-                        {t.status === 'success' && (
-                          <a
-                            className="shrink-0 whitespace-nowrap text-xs font-medium text-primary underline-offset-2 hover:underline"
-                            href={withSubPath(`/api/v1/export-tasks/${t.id}/download`)}
-                            download
-                          >
-                            下载离线包
-                          </a>
-                        )}
                       </div>
                       {t.status === 'failed' && t.log && (
                         <p className="text-xs text-destructive">
@@ -473,13 +579,11 @@ export function OfflineBundlePage() {
                         </p>
                       )}
                       {t.status === 'running' && (
-                        <div
-                          role="progressbar"
-                          aria-valuetext="构建中"
-                          className="flex items-center gap-2 text-xs text-blue-600 dark:text-blue-400"
-                        >
-                          <RefreshCw className="size-3.5 animate-spin" />
-                          构建进行中…
+                        <div role="progressbar" aria-valuetext="构建中" className="space-y-1">
+                          <div className="h-1 w-full overflow-hidden rounded bg-muted">
+                            <div className="h-full w-1/3 animate-pulse rounded bg-primary" />
+                          </div>
+                          <span className="text-xs text-blue-600 dark:text-blue-400">构建进行中…</span>
                         </div>
                       )}
                       <details className="text-xs" open={t.status !== 'success'}>
