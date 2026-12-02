@@ -147,7 +147,7 @@ export function OfflineBundlePage() {
         <div>
           <h1 className="text-xl font-semibold">离线包构建</h1>
           <p className="text-sm text-muted-foreground">
-            按模板编排导出离线交付包（有底座步骤为整包/底座包，否则为单包）
+            按模板编排导出离线交付包（有底座步骤为整包/底座包，否则为单包）；产物保留 7 天，过期自动清理
           </p>
         </div>
         <Button variant="outline" size="sm" onClick={() => void load()}>
@@ -278,7 +278,6 @@ export function OfflineBundlePage() {
                     />
                     <span className="font-mono text-xs">#{t.id}</span>
                     <span>{t.templateName}</span>
-                    <span className="text-xs text-muted-foreground">{t.cluster}</span>
                   </span>
                   <span className="flex items-center gap-3 text-xs text-muted-foreground">
                     <span>{t.status === 'success' ? '完成' : t.status === 'failed' ? '失败' : '进行中'}</span>
@@ -287,7 +286,17 @@ export function OfflineBundlePage() {
                 </button>
                 {expanded === t.id && (
                   <div className="space-y-1 border-t bg-muted/20 px-4 py-2">
-                    <div className="font-mono text-xs text-muted-foreground">{t.dir}</div>
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono text-xs text-muted-foreground">{t.dir}</span>
+                      {t.status === 'success' && (
+                        <a
+                          className="text-xs font-medium underline"
+                          href={`/api/v1/export-tasks/${t.id}/download`}
+                        >
+                          下载离线包
+                        </a>
+                      )}
+                    </div>
                     {t.status === 'running' && (
                       <div className="h-1 w-full overflow-hidden rounded bg-muted">
                         <div className="h-full w-1/3 animate-pulse rounded bg-primary" />

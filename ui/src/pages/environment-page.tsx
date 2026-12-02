@@ -1901,7 +1901,7 @@ export function EnvironmentPage() {
                   {manifest.charts.map((c) => c.chart + ':' + c.version).join(', ') || '—'}
                 </span>
               </div>
-              <div>镜像 {manifest.images.length} 个（全部指向节点本地仓库 registry.cnit.local:5000）</div>
+              <div>镜像 {manifest.images.length} 个（构建时已指向节点本地仓库，导入时自动映射）</div>
               {manifest.missing.length > 0 && (
                 <ul className="max-h-24 list-disc overflow-auto pl-4 text-destructive">
                   {manifest.missing.slice(0, 8).map((m, i) => (

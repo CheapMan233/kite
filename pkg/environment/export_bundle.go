@@ -98,7 +98,7 @@ func ExportBundleHandler(c *gin.Context) {
 	go func() {
 		var sb strings.Builder
 		logf := func(format string, args ...any) {
-			fmt.Fprintf(&sb, format+"\n", args...)
+			fmt.Fprintf(&sb, "%s\n", redactRegistry(fmt.Sprintf(format, args...)))
 			model.DB.Model(&model.ExportTask{}).Where("id = ?", task.ID).Update("log", sb.String())
 		}
 		status := "success"
@@ -109,6 +109,7 @@ func ExportBundleHandler(c *gin.Context) {
 		model.DB.Model(&model.ExportTask{}).Where("id = ?", task.ID).Updates(map[string]any{
 			"status": status, "log": sb.String(),
 		})
+		cleanupExports(logf)
 	}()
 
 	c.JSON(http.StatusAccepted, gin.H{"taskId": task.ID, "dir": dir, "status": "running"})
