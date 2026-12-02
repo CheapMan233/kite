@@ -160,8 +160,6 @@ export function OfflineBundlePage() {
   }, [tasks, applyTasks])
 
   const selected = useMemo(() => templates.find((t) => t.id === templateId), [templates, templateId])
-  // 未选模板时步骤卡不渲染，③ 顺延为 ②，避免编号跳号
-  const stepNo = (n: number) => (selected ? n : n - 1)
 
   const [manifest, setManifest] = useState<ExportManifest | null>(null)
   const [manifestLoading, setManifestLoading] = useState(false)
@@ -334,7 +332,7 @@ export function OfflineBundlePage() {
       <div className="overflow-hidden rounded-lg border bg-card">
         <div className="flex items-center justify-between border-b px-4 py-3">
           <h2 className="text-sm font-medium">
-            <span className="mr-2 text-muted-foreground">①</span>选择模板
+            选择模板
           </h2>
           <span className="text-xs text-muted-foreground">任务记录在当前集群下</span>
         </div>
@@ -374,7 +372,7 @@ export function OfflineBundlePage() {
         <div className="overflow-hidden rounded-lg border bg-card">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3">
             <h2 className="text-sm font-medium">
-              <span className="mr-2 text-muted-foreground">②</span>模板步骤：{selected.name}
+              模板步骤：{selected.name}
               <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground">
                 将产出：{bundleLevel(steps)}
               </span>
@@ -493,7 +491,7 @@ export function OfflineBundlePage() {
       <div className="overflow-hidden rounded-lg border bg-card">
         <div className="flex items-center justify-between border-b px-4 py-3">
           <h2 className="text-sm font-medium">
-            <span className="mr-2 text-muted-foreground">{stepNo(3)}</span>构建任务
+            构建任务
           </h2>
           <span
             className={
