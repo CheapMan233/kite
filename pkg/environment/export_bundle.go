@@ -54,18 +54,8 @@ func ExportBundleHandler(c *gin.Context) {
 		Namespace   string               `json:"namespace"`
 		Steps       []model.TemplateStep `json:"steps"`
 		IncludeBase bool                 `json:"includeBase"`
-		// Level 是包级别：full（整包）/ base（只底座）/ middleware / business（模板依赖，不含底座）。
-		Level string `json:"level"`
 	}
 	_ = c.ShouldBindJSON(&req)
-	level := strings.ToLower(strings.TrimSpace(req.Level))
-	includeBase := req.IncludeBase
-	switch level {
-	case "full", "base":
-		includeBase = true
-	case "middleware", "business":
-		includeBase = false
-	}
 
 	steps := req.Steps
 	if len(steps) == 0 {
@@ -74,6 +64,18 @@ func ExportBundleHandler(c *gin.Context) {
 			return
 		}
 	}
+	// 包级别由模板自动判断：有底座 → 整包/底座包；没有 → 单包。
+	hasBase := templateHasBase(steps)
+	hasWorkload := templateHasWorkload(steps)
+	level := "business"
+	switch {
+	case hasBase && hasWorkload:
+		level = "full"
+	case hasBase && !hasWorkload:
+		level = "base"
+	}
+	includeBase := hasBase
+
 	ns := strings.TrimSpace(req.Namespace)
 	if ns == "" {
 		ns = "pess-export"

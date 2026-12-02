@@ -217,7 +217,6 @@ export function EnvironmentPage() {
   const [planning, setPlanning] = useState(false)
   const [manifest, setManifest] = useState<ExportManifest | null>(null)
   const [loadingManifest, setLoadingManifest] = useState(false)
-  const [exportLevel, setExportLevel] = useState('full')
   const [exportTask, setExportTask] = useState<{
     id: number
     status: string
@@ -464,7 +463,7 @@ export function EnvironmentPage() {
     try {
       const r = await apiClient.post<{ taskId: number; dir: string }>(
         `/_clusters/${encodeURIComponent(cl)}/env-templates/${deployTemplate.id}/export`,
-        { steps: deploySteps, level: exportLevel }
+        { steps: deploySteps }
       )
       setExportTask({ id: r.taskId, status: 'running', dir: r.dir })
       toast.success('导出已开始')
@@ -1844,17 +1843,6 @@ export function EnvironmentPage() {
             <Button variant="outline" onClick={() => void runPlan()} disabled={planning}>
               {planning ? '预估中…' : '资源预估'}
             </Button>
-            <select
-              className="h-8 rounded-md border border-input bg-background px-2 text-xs"
-              value={exportLevel}
-              onChange={(e) => setExportLevel(e.target.value)}
-              aria-label="包级别"
-            >
-              <option value="full">整包（底座+模板依赖）</option>
-              <option value="base">底座包</option>
-              <option value="middleware">中间件包</option>
-              <option value="business">业务包</option>
-            </select>
             <Button variant="outline" onClick={() => void loadManifest()} disabled={loadingManifest}>
               {loadingManifest ? '解析中…' : '导出清单'}
             </Button>
@@ -1862,6 +1850,7 @@ export function EnvironmentPage() {
               variant="outline"
               onClick={() => void exportBundle()}
               disabled={!manifest?.ok || exportTask?.status === 'running'}
+              title={!manifest?.ok ? '请先点「导出清单」确认依赖完整' : undefined}
             >
               {exportTask?.status === 'running' ? '导出中…' : '导出离线包'}
             </Button>
@@ -1883,6 +1872,11 @@ export function EnvironmentPage() {
                 </span>
                 <span className="font-mono text-muted-foreground">{exportTask.dir}</span>
               </div>
+              {exportTask.status === 'running' && (
+                <div className="h-1 w-full overflow-hidden rounded bg-muted">
+                  <div className="h-full w-1/3 animate-pulse rounded bg-primary" />
+                </div>
+              )}
               {exportTask.log && (
                 <pre className="max-h-32 overflow-auto rounded bg-muted/40 p-2 text-[11px] leading-relaxed">
                   {exportTask.log.split('\n').slice(-8).join('\n')}

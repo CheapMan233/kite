@@ -516,6 +516,14 @@ func renderChart(ctx context.Context, cs *cluster.ClientSet, ns, release, projec
 
 // renderChartFull 同 renderChart，但把实际使用的 values 一并返回（导出离线包时写成 values.yaml）。
 func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, project, chartName, chartVersion, imageVersion, imageRepo string, log io.Writer) (string, map[string]interface{}, error) {
+	// 模板里的 version 往往是镜像 tag（Harbor 同仓库同时有 CHART/IMAGE 两种 artifact）；
+	// 先解析成 chart tag，原镜像 tag 转入 imageVersion，避免 helm pull 命中镜像 manifest。
+	if cv, iv := resolveChartRef(ctx, project, chartName, chartVersion); cv != "" {
+		if iv != "" && imageVersion == "" {
+			imageVersion = iv
+		}
+		chartVersion = cv
+	}
 	ref := "oci://" + CentralRegistry + "/" + project + "/" + chartName
 	if chartVersion != "" {
 		ref += ":" + chartVersion
