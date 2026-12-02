@@ -98,7 +98,9 @@ func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, 
 				return installTiDB(ctx, cs, ns, log)
 			}
 		}
-		return applyManifests(ctx, cs, ns, selectDocs(middlewareManifests(ns), comp.Objects))
+		mfs := selectDocs(middlewareManifests(ns), comp.Objects)
+		mfs = replaceImageTag(mfs, comp.ImageRepos, params["version"])
+		return applyManifests(ctx, cs, ns, mfs)
 	case "mysql-root-password":
 		return initMySQL(ctx, cs, ns, log)
 	case "init-databases":

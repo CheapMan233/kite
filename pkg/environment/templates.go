@@ -144,25 +144,41 @@ type middlewareComponent struct {
 	Key     string
 	Label   string
 	Objects [][2]string
+	// ImageRepos 是组件用到的镜像仓库（相对 Harbor 的 project/name），
+	// 用于按步骤 params.version 升级镜像 tag。
+	ImageRepos []string
 }
 
 // 中间件组件拆分：每个组件的对象与原先合并下发时完全一致，只是变成可单独增删/排序的步骤。
 var middlewareComponents = []middlewareComponent{
-	{"middleware-mysql", "MySQL（KubeBlocks）", [][2]string{{"Cluster", "mysql"}}},
-	{"middleware-kafka", "Kafka（KubeBlocks）", [][2]string{{"Cluster", "kafka"}, {"Service", "kafka"}}},
+	{"middleware-mysql", "MySQL（KubeBlocks）", [][2]string{{"Cluster", "mysql"}}, nil},
+	{"middleware-kafka", "Kafka（KubeBlocks）", [][2]string{{"Cluster", "kafka"}, {"Service", "kafka"}}, nil},
 	// 隔离环境用「单实例 Redis + 哨兵」：Redis 本身单实例，但 TBOS 的 tRPC 配置通过
 	// redis-sentinel:26379 做服务发现（REDIS_SENTINEL_ADDRS），所以哨兵必须保留。
 	{"middleware-redis", "Redis 单实例 + 哨兵", [][2]string{
 		{"Deployment", "redis"}, {"Service", "redis"},
 		{"ConfigMap", "redis-sentinel-config"},
 		{"Deployment", "redis-sentinel"}, {"Service", "redis-sentinel"},
-	}},
+	}, []string{"bitnamilegacy/redis", "bitnamilegacy/redis-sentinel"}},
 	{"middleware-elasticsearch", "Elasticsearch", [][2]string{
 		{"Service", "elasticsearch"}, {"StatefulSet", "elasticsearch"},
-	}},
+	}, []string{"middleware/elasticsearch-ik"}},
 	{"middleware-tdengine", "TDengine", [][2]string{
 		{"Service", "tdengine"}, {"Service", "tdengine-rest"}, {"StatefulSet", "tdengine"},
-	}},
+	}, []string{"middleware/tdengine"}},
+}
+
+// replaceImageTag 把 manifest 里指定镜像仓库的 tag 换成新版本（中间件组件升级用）。
+func replaceImageTag(manifest string, repos []string, tag string) string {
+	tag = strings.TrimSpace(tag)
+	if tag == "" || len(repos) == 0 {
+		return manifest
+	}
+	for _, repo := range repos {
+		re := regexp.MustCompile(`(image:\s*[^\s]*/` + regexp.QuoteMeta(repo) + `:)[^\s]+`)
+		manifest = re.ReplaceAllString(manifest, "${1}"+tag)
+	}
+	return manifest
 }
 
 // middlewareComponentByKey 按 key 找组件定义。

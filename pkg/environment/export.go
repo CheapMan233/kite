@@ -227,7 +227,9 @@ func buildExportManifest(ctx context.Context, cs *cluster.ClientSet, tplName str
 				continue
 			}
 			if comp, ok := middlewareComponentByKey(s.Builtin); ok {
-				addImages(selectDocs(middlewareManifests(targetNS), comp.Objects))
+				mfs := selectDocs(middlewareManifests(targetNS), comp.Objects)
+				mfs = replaceImageTag(mfs, comp.ImageRepos, s.Params["version"])
+				addImages(mfs)
 			} else if s.Builtin == "middleware" {
 				addImages(middlewareManifests(targetNS))
 			}

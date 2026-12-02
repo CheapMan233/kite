@@ -86,6 +86,7 @@ export function OfflineBundlePage() {
   const [tasks, setTasks] = useState<ExportTask[]>([])
   const [templateId, setTemplateId] = useState<number | ''>('')
   const [batchVersion, setBatchVersion] = useState('')
+  const [batchByGroup, setBatchByGroup] = useState<Record<string, string>>({})
   const [steps, setSteps] = useState<TemplateStep[]>([])
   const [building, setBuilding] = useState(false)
   const [expanded, setExpanded] = useState<number | null>(null)
@@ -223,6 +224,33 @@ export function OfflineBundlePage() {
     return naturalSortBy([...set], (v) => v).reverse()
   }, [steps, repos])
 
+  // 按服务分组（pess / tbos / 其他独立服务）：多组时一键应用按组生效
+  const groups = useMemo(() => {
+    const m = new Map<string, Set<string>>()
+    for (const s of steps) {
+      if (s.type !== 'helm') continue
+      const set = m.get(s.project) || new Set<string>()
+      imageTags(s.project, s.chart).forEach((v) => set.add(v))
+      m.set(s.project, set)
+    }
+    return [...m.entries()].map(([project, set]) => ({
+      project,
+      tags: naturalSortBy([...set], (v) => v).reverse(),
+    }))
+  }, [steps, repos])
+
+  const applyGroup = (project: string) => {
+    const v = batchByGroup[project] || ''
+    let count = 0
+    const next = steps.map((s) => {
+      if (s.type !== 'helm' || s.project !== project) return s
+      count++
+      return { ...s, version: v }
+    })
+    setSteps(next)
+    toast.success(v ? `已更新 ${project} 的 ${count} 个模块为 ${v}` : `已恢复 ${project} 的默认版本（${count} 个模块）`)
+  }
+
   const updateVersion = (i: number, v: string) =>
     setSteps((prev) => prev.map((s, idx) => (idx === i ? { ...s, version: v } : s)))
 
@@ -239,6 +267,74 @@ export function OfflineBundlePage() {
     'middleware-elasticsearch': 'Elasticsearch',
     'middleware-tdengine': 'TDengine',
     'middleware': '中间件',
+  }
+
+  // 可升级版本的中间件组件 → 镜像仓仓库（与后端 ImageRepos 对应）
+  const builtinImage = (builtin: string): { project: string; name: string } | null => {
+    switch (builtin) {
+      case 'middleware-tdengine':
+        return { project: 'middleware', name: 'tdengine' }
+      case 'middleware-elasticsearch':
+        return { project: 'middleware', name: 'elasticsearch-ik' }
+      case 'middleware-redis':
+        return { project: 'bitnamilegacy', name: 'redis' }
+      default:
+        return null
+    }
+  }
+
+  const renderVersion = (s: TemplateStep, i: number) => {
+    if (s.type === 'helm') {
+      return (
+        <select
+          aria-label={`${s.project}/${s.chart} 镜像版本`}
+          className="h-8 w-full max-w-56 rounded-md border border-input bg-background px-2 text-xs"
+          value={s.version}
+          onChange={(e) => updateVersion(i, e.target.value)}
+        >
+          <option value="">默认（chart 最新版本）</option>
+          {imageTags(s.project, s.chart).map((v) => (
+            <option key={v} value={v}>
+              {v}
+            </option>
+          ))}
+          {reposError && <option disabled>镜像仓不可用</option>}
+        </select>
+      )
+    }
+    if (s.builtin === 'middleware-mysql') {
+      return (
+        <select
+          aria-label="数据库类型"
+          className="h-8 w-full max-w-40 rounded-md border border-input bg-background px-2 text-xs"
+          value={s.params?.db || 'tidb'}
+          onChange={(e) => updateParam(i, 'db', e.target.value)}
+        >
+          <option value="tidb">TiDB</option>
+          <option value="mysql">MySQL</option>
+        </select>
+      )
+    }
+    const bi = s.builtin ? builtinImage(s.builtin) : null
+    if (bi) {
+      return (
+        <select
+          aria-label={`${bi.project}/${bi.name} 镜像版本`}
+          className="h-8 w-full max-w-56 rounded-md border border-input bg-background px-2 text-xs"
+          value={s.params?.version || ''}
+          onChange={(e) => updateParam(i, 'version', e.target.value)}
+        >
+          <option value="">默认</option>
+          {imageTags(bi.project, bi.name).map((v) => (
+            <option key={v} value={v}>
+              {v}
+            </option>
+          ))}
+          {reposError && <option disabled>镜像仓不可用</option>}
+        </select>
+      )
+    }
+    return <span className="text-xs text-muted-foreground">—</span>
   }
 
   const applyBatch = () => {
@@ -393,24 +489,50 @@ export function OfflineBundlePage() {
                 将产出：{bundleLevel(steps)}
               </span>
             </h2>
-            <div className="flex items-center gap-2">
-              <select
-                aria-label="一键应用的镜像版本"
-                className="h-8 w-44 rounded-md border border-input bg-background px-2 text-xs"
-                value={batchVersion}
-                onChange={(e) => setBatchVersion(e.target.value)}
-              >
-                <option value="">恢复默认（chart 最新）</option>
-                {allImageTags.map((v) => (
-                  <option key={v} value={v}>
-                    {v}
-                  </option>
+            {groups.length > 1 ? (
+              <div className="flex flex-wrap items-center gap-2">
+                {groups.map((g) => (
+                  <div key={g.project} className="flex items-center gap-1.5">
+                    <span className="text-xs font-medium text-muted-foreground">{g.project.toUpperCase()}</span>
+                    <select
+                      aria-label={`${g.project} 一键应用的镜像版本`}
+                      className="h-8 w-36 rounded-md border border-input bg-background px-2 text-xs"
+                      value={batchByGroup[g.project] || ''}
+                      onChange={(e) => setBatchByGroup((prev) => ({ ...prev, [g.project]: e.target.value }))}
+                    >
+                      <option value="">默认</option>
+                      {g.tags.map((v) => (
+                        <option key={v} value={v}>
+                          {v}
+                        </option>
+                      ))}
+                    </select>
+                    <Button variant="outline" size="sm" onClick={() => applyGroup(g.project)}>
+                      应用
+                    </Button>
+                  </div>
                 ))}
-              </select>
-              <Button variant="outline" size="sm" onClick={applyBatch} title="可选「恢复默认」清空版本">
-                一键应用
-              </Button>
-            </div>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <select
+                  aria-label="一键应用的镜像版本"
+                  className="h-8 w-44 rounded-md border border-input bg-background px-2 text-xs"
+                  value={batchVersion}
+                  onChange={(e) => setBatchVersion(e.target.value)}
+                >
+                  <option value="">恢复默认（chart 最新）</option>
+                  {allImageTags.map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+                <Button variant="outline" size="sm" onClick={applyBatch} title="可选「恢复默认」清空版本">
+                  一键应用
+                </Button>
+              </div>
+            )}
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
@@ -444,36 +566,7 @@ export function OfflineBundlePage() {
                         {s.builtin ? builtinLabel[s.builtin] || s.builtin : s.type}
                       </td>
                       <td className="px-3 py-2 text-xs text-muted-foreground">{s.namespace || '—'}</td>
-                      <td className="px-3 py-2">
-                        {s.type === 'helm' ? (
-                          <select
-                            aria-label={`${s.project}/${s.chart} 镜像版本`}
-                            className="h-8 w-full max-w-56 rounded-md border border-input bg-background px-2 text-xs"
-                            value={s.version}
-                            onChange={(e) => updateVersion(i, e.target.value)}
-                          >
-                            <option value="">默认（chart 最新版本）</option>
-                            {imageTags(s.project, s.chart).map((v) => (
-                              <option key={v} value={v}>
-                                {v}
-                              </option>
-                            ))}
-                            {reposError && <option disabled>镜像仓不可用</option>}
-                          </select>
-                        ) : s.builtin === 'middleware-mysql' ? (
-                          <select
-                            aria-label="数据库类型"
-                            className="h-8 w-full max-w-40 rounded-md border border-input bg-background px-2 text-xs"
-                            value={s.params?.db || 'tidb'}
-                            onChange={(e) => updateParam(i, 'db', e.target.value)}
-                          >
-                            <option value="tidb">TiDB</option>
-                            <option value="mysql">MySQL</option>
-                          </select>
-                        ) : (
-                          <span className="text-xs text-muted-foreground">—</span>
-                        )}
-                      </td>
+                      <td className="px-3 py-2">{renderVersion(s, i)}</td>
                     </tr>
                   ))
                 )}
