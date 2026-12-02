@@ -525,6 +525,9 @@ func sanitizeName(s string) string {
 // MiddlewareTemplateName 中间件模板名：只下发中间件，数据库类型用步骤参数 db 选择。
 const MiddlewareTemplateName = "中间件（MySQL/TiDB）"
 
+// BaseTemplateName 底座模板名：只含基础底座（K8s 安装器 + Longhorn + OS 依赖），导出为底座包。
+const BaseTemplateName = "基础底座（K8s + Longhorn）"
+
 // middlewareTemplateSteps 中间件模板的步骤：每个组件单独一步，可单独增删/排序。
 // 数据库默认 TiDB，可切 MySQL；Redis 固定单实例 + 哨兵（chart 做不出该拓扑，用内置步骤）。
 func middlewareTemplateSteps(db string) []model.TemplateStep {
@@ -610,9 +613,87 @@ func seedMiddlewareTemplate() {
 	}
 }
 
+// FullTemplateName 全量交付模板：底座(base 包) + 中间件 + 平台组件 + PESS + TBOS。
+const FullTemplateName = "全量交付（平台+PESS+TBOS）"
+
+// seedBaseTemplate 创建底座模板：一个 builtin base 步骤，导出时复制 /data/pkg 底座目录。
+func seedBaseTemplate() {
+	var tpl model.EnvironmentTemplate
+	if err := model.DB.Where("name = ?", BaseTemplateName).First(&tpl).Error; err == nil {
+		return
+	}
+	b, err := json.Marshal([]model.TemplateStep{{
+		Type: "builtin", Builtin: "base",
+		Name: "基础底座（K8s + Longhorn）",
+	}})
+	if err != nil {
+		return
+	}
+	_ = model.DB.Create(&model.EnvironmentTemplate{
+		Name:        BaseTemplateName,
+		Description: "K8s 安装器（kk）+ Longhorn + OS 依赖镜像；导出为可裸机安装的底座包。",
+		Steps:       string(b),
+	}).Error
+}
+
+// seedFullTemplate 全量交付模板：一次把整平台装出来。
+// 底座步骤（builtin base）让导出时带上 /data/pkg 底座目录，成为整包。
+func seedFullTemplate() {
+	var count int64
+	model.DB.Model(&model.EnvironmentTemplate{}).Where("name = ?", FullTemplateName).Count(&count)
+	if count > 0 {
+		// 旧版全量模板没有底座步骤：补一个到最前，导出即整包
+		var tpl model.EnvironmentTemplate
+		if err := model.DB.Where("name = ?", FullTemplateName).First(&tpl).Error; err == nil {
+			var steps []model.TemplateStep
+			if json.Unmarshal([]byte(tpl.Steps), &steps) == nil {
+				hasBase := false
+				for _, s := range steps {
+					if s.Type == "builtin" && s.Builtin == "base" {
+						hasBase = true
+						break
+					}
+				}
+				if !hasBase {
+					steps = append([]model.TemplateStep{{Type: "builtin", Builtin: "base", Name: "基础底座（K8s + Longhorn）"}}, steps...)
+					if b, err := json.Marshal(steps); err == nil {
+						model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", tpl.ID).Update("steps", string(b))
+					}
+				}
+			}
+		}
+		return
+	}
+	steps := []model.TemplateStep{{Type: "builtin", Builtin: "base", Name: "基础底座（K8s + Longhorn）"}}
+	steps = append(steps, middlewareTemplateSteps("mysql")...)
+	// 平台组件：存储 + 监控（含 Grafana）+ 控制台
+	steps = append(steps,
+		model.TemplateStep{Type: "helm", Name: "longhorn", Project: "middleware", Chart: "longhorn", Version: "0.1.0"},
+		model.TemplateStep{Type: "helm", Name: "kube-prometheus-stack", Project: "middleware", Chart: "kube-prometheus-stack", Version: "87.19.0"},
+		model.TemplateStep{Type: "helm", Name: "kite", Project: "middleware", Chart: "kite", Version: "0.17.0"},
+	)
+	for _, c := range pessCharts {
+		steps = append(steps, model.TemplateStep{Type: "helm", Name: c.release, Project: c.project, Chart: c.chart})
+	}
+	for _, c := range tbosCharts {
+		steps = append(steps, model.TemplateStep{Type: "helm", Name: c.release, Project: c.project, Chart: c.chart})
+	}
+	b, err := json.Marshal(steps)
+	if err != nil {
+		return
+	}
+	_ = model.DB.Create(&model.EnvironmentTemplate{
+		Name:        FullTemplateName,
+		Description: "整平台交付：中间件 + 存储/监控/控制台 + PESS 全部服务 + TBOS 全部服务；底座由 base 包负责。",
+		Steps:       string(b),
+	}).Error
+}
+
 func SeedTemplates() {
 	defer ensureBuiltinSteps()
 	defer seedMiddlewareTemplate()
+	defer seedFullTemplate()
+	defer seedBaseTemplate()
 	var count int64
 	if err := model.DB.Model(&model.EnvironmentTemplate{}).Count(&count).Error; err != nil || count > 0 {
 		return

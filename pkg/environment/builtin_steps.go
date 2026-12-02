@@ -80,6 +80,8 @@ func builtinPostSteps() []model.TemplateStep {
 // runBuiltinStep 执行一个内置动作。params 是模板步骤上配置的参数（如中间件的 db=mysql|tidb）。
 func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, params map[string]string, log io.Writer) error {
 	switch key {
+	case "base":
+		return fmt.Errorf("基础底座由离线包 install.sh 安装（K8s + Longhorn），不支持在集群内下发")
 	case "middleware":
 		db := strings.ToLower(strings.TrimSpace(params["db"]))
 		if db == "" {
