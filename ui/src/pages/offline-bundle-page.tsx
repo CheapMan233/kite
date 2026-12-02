@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronDown, Copy, Download, Package, RefreshCw, Trash2 } from 'lucide-react'
+import { ChevronDown, Download, Package, RefreshCw, Trash2 } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 
@@ -682,8 +682,14 @@ export function OfflineBundlePage() {
                     >
                       <span className={`h-2 w-2 shrink-0 rounded-full ${meta.dot}`} />
                       <span className="font-mono text-xs text-muted-foreground">#{t.id}</span>
-                      <span className="min-w-0 truncate text-sm font-medium">{t.templateName}</span>
+                      <span className="shrink-0 text-sm font-medium">{t.templateName}</span>
                       <span className={`shrink-0 text-xs ${meta.text}`}>{meta.label}</span>
+                      <span
+                        className="hidden min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground md:block"
+                        title={t.dir}
+                      >
+                        {t.dir}
+                      </span>
                       <span className="ml-auto shrink-0 text-xs tabular-nums text-muted-foreground">
                         {new Date(t.createdAt).toLocaleString()}
                       </span>
@@ -739,22 +745,6 @@ export function OfflineBundlePage() {
                       >
                         {logTail || '（等待日志…）'}
                       </pre>
-                      <div className="flex min-w-0 items-center gap-1">
-                        <span className="truncate font-mono text-[11px] text-muted-foreground" title={t.dir}>
-                          {t.dir}
-                        </span>
-                        <button
-                          type="button"
-                          aria-label="复制产物路径"
-                          className="shrink-0 rounded p-1 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
-                          onClick={() => {
-                            void navigator.clipboard.writeText(t.dir)
-                            toast.success('已复制路径')
-                          }}
-                        >
-                          <Copy className="size-3.5" />
-                        </button>
-                      </div>
                     </div>
                   )}
                 </li>
