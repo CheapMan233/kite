@@ -34,9 +34,13 @@ export function TopNav() {
   const kubectlEnabled = capabilities.kubectlEnabled
 
   // 集群内所有页面（Pods/Deployments/crds 等）都算「集群管理」；其余按路径前缀匹配。
-  const globalPrefixes = ['/registry', '/charts', '/environments', '/settings', '/search']
+  const globalPrefixes = ['/registry', '/charts', '/environments', '/offline-bundle', '/settings', '/search']
   const isTabActive = (to: string) => {
     const path = location.pathname
+    // 离线包构建属于服务部署的一环，点亮「服务部署」而不是「集群管理」
+    if (to === '/environments') {
+      return path === '/environments' || path.startsWith('/environments/') || path === '/offline-bundle'
+    }
     if (to === '/clusters') {
       return !globalPrefixes.some(
         (p) => path === p || path.startsWith(p + '/')
