@@ -539,18 +539,30 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 		return "", nil, err
 	}
 	serviceValues := map[string]interface{}{"type": "ClusterIP"}
-	// chart 默认 Service 可能写死 nodePort（如 snmp-server 的 6850/161）；ClusterIP 不允许
-	// nodePort，否则 apply 被拒（"may not be used when type is 'ClusterIP'"），这里清掉。
+	// chart 默认 Service 可能写死 nodePort（如 web-client 的 80/443、snmp-server 的 6850/161）；
+	// ClusterIP 不允许 nodePort，否则 apply 被拒（"may not be used when type is 'ClusterIP'"）。
+	// 注意 helm -f 是深度合并：只删 key 会被 chart 默认值补回来，必须显式置 null 覆盖。
+	// ports 既可能是数组（snmp-server），也可能是 map（web-client 的 http/https）。
 	if svc, ok := loaded.Values["service"].(map[string]interface{}); ok {
-		if ports, ok := svc["ports"].([]interface{}); ok && len(ports) > 0 {
-			cleaned := make([]interface{}, 0, len(ports))
+		switch ports := svc["ports"].(type) {
+		case []interface{}:
+			if len(ports) > 0 {
+				cleaned := make([]interface{}, 0, len(ports))
+				for _, p := range ports {
+					if pm, ok := p.(map[string]interface{}); ok {
+						pm["nodePort"] = nil
+					}
+					cleaned = append(cleaned, p)
+				}
+				serviceValues["ports"] = cleaned
+			}
+		case map[string]interface{}:
 			for _, p := range ports {
 				if pm, ok := p.(map[string]interface{}); ok {
-					delete(pm, "nodePort")
+					pm["nodePort"] = nil
 				}
-				cleaned = append(cleaned, p)
 			}
-			serviceValues["ports"] = cleaned
+			serviceValues["ports"] = ports
 		}
 	}
 	values := map[string]interface{}{
