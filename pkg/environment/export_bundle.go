@@ -524,6 +524,9 @@ func ListExportTasksHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	for i := range list {
+		list[i].Available = exportArtifactExists(list[i])
+	}
 	c.JSON(http.StatusOK, list)
 }
 
@@ -539,5 +542,6 @@ func GetExportTaskHandler(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "task not found"})
 		return
 	}
+	t.Available = exportArtifactExists(t)
 	c.JSON(http.StatusOK, t)
 }

@@ -110,6 +110,20 @@ func DeleteExportTaskHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"deleted": true})
 }
 
+// exportArtifactExists 判断产物是否还在（未删除且目录或 tar.gz 存在）。
+func exportArtifactExists(t model.ExportTask) bool {
+	if t.Deleted {
+		return false
+	}
+	if _, err := os.Stat(t.Dir + ".tar.gz"); err == nil {
+		return true
+	}
+	if st, err := os.Stat(t.Dir); err == nil && st.IsDir() {
+		return true
+	}
+	return false
+}
+
 // cleanupExports 清理超过保留期的导出目录与对应 tar.gz；在每次导出结束后调用。
 func cleanupExports(logf func(string, ...any)) {
 	entries, err := os.ReadDir(ExportRoot)

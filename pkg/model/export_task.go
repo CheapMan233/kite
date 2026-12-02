@@ -15,4 +15,6 @@ type ExportTask struct {
 	Log          string    `json:"log" gorm:"type:longtext"`
 	// Deleted 表示产物已被手动删除（目录与 tar.gz 已清理，下载/删除按钮置灰）。
 	Deleted bool `json:"deleted" gorm:"not null;default:false"`
+	// Available 是运行时计算（不落库）：产物目录或 tar.gz 是否还在，页面据此置灰下载按钮。
+	Available bool `json:"available" gorm:"-"`
 }

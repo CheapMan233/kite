@@ -55,6 +55,7 @@ interface ExportTask {
   log: string
   createdAt: string
   deleted?: boolean
+  available?: boolean
 }
 
 const statusMeta: Record<string, { dot: string; text: string; label: string }> = {
@@ -694,8 +695,8 @@ export function OfflineBundlePage() {
                       <Button
                         variant="ghost"
                         size="sm"
-                        disabled={t.deleted}
-                        title={t.deleted ? '产物已删除' : '下载离线包（tar.gz）'}
+                        disabled={!t.available}
+                        title={!t.available ? '产物已删除或过期清理' : '下载离线包（tar.gz）'}
                         onClick={() => void downloadTask(t)}
                       >
                         <Download className="mr-1 size-3.5" />
@@ -706,8 +707,8 @@ export function OfflineBundlePage() {
                       <Button
                         variant="ghost"
                         size="sm"
-                        disabled={t.deleted}
-                        title={t.deleted ? '产物已删除' : '删除产物（目录 + tar.gz）'}
+                        disabled={!t.available}
+                        title={!t.available ? '产物已删除或过期清理' : '删除产物（目录 + tar.gz）'}
                         onClick={() => void deleteTask(t)}
                       >
                         <Trash2 className="mr-1 size-3.5" />
