@@ -718,24 +718,6 @@ export function OfflineBundlePage() {
                   </div>
                   {open && (
                     <div id={`task-panel-${t.id}`} className="space-y-2 border-t bg-muted/30 px-4 py-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-1">
-                          <span className="truncate font-mono text-[11px] text-muted-foreground" title={t.dir}>
-                            {t.dir}
-                          </span>
-                          <button
-                            type="button"
-                            aria-label="复制产物路径"
-                            className="shrink-0 rounded p-1 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
-                            onClick={() => {
-                              void navigator.clipboard.writeText(t.dir)
-                              toast.success('已复制路径')
-                            }}
-                          >
-                            <Copy className="size-3.5" />
-                          </button>
-                        </div>
-                      </div>
                       {t.status === 'failed' && t.log && (
                         <p className="text-xs text-destructive">
                           失败：{t.log.trim().split('\n').pop()}
@@ -757,6 +739,22 @@ export function OfflineBundlePage() {
                       >
                         {logTail || '（等待日志…）'}
                       </pre>
+                      <div className="flex min-w-0 items-center gap-1">
+                        <span className="truncate font-mono text-[11px] text-muted-foreground" title={t.dir}>
+                          {t.dir}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label="复制产物路径"
+                          className="shrink-0 rounded p-1 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(t.dir)
+                            toast.success('已复制路径')
+                          }}
+                        >
+                          <Copy className="size-3.5" />
+                        </button>
+                      </div>
                     </div>
                   )}
                 </li>
