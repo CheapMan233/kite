@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Package, RefreshCw } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ChevronDown, Copy, Download, Package, RefreshCw } from 'lucide-react'
+import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 
 import { apiClient } from '@/lib/api-client'
+import { naturalSortBy } from '@/lib/natural-sort'
+import { withSubPath } from '@/lib/subpath'
 import { useCluster } from '@/hooks/use-cluster'
 import { usePageTitle } from '@/hooks/use-page-title'
 import { Button } from '@/components/ui/button'
@@ -44,6 +47,28 @@ interface ExportTask {
   createdAt: string
 }
 
+const statusMeta: Record<string, { dot: string; text: string; label: string }> = {
+  success: { dot: 'bg-emerald-500', text: 'text-emerald-600 dark:text-emerald-400', label: '完成' },
+  failed: { dot: 'bg-red-500', text: 'text-red-600 dark:text-red-400', label: '失败' },
+  running: { dot: 'bg-blue-500 animate-pulse', text: 'text-blue-600 dark:text-blue-400', label: '构建中' },
+  pending: { dot: 'bg-amber-500', text: 'text-amber-600 dark:text-amber-400', label: '排队中' },
+}
+const unknownStatus = { dot: 'bg-muted-foreground', text: 'text-muted-foreground', label: '未知状态' }
+
+// 日志只渲染尾部，避免构建日志持续增长时卡顿
+const LOG_TAIL = 500
+
+// 包级别判定，与后端 templateHasBase/templateHasWorkload 保持一致
+function bundleLevel(steps: TemplateStep[]): string {
+  const hasBase = steps.some(
+    (s) => s.type === 'builtin' && ['base', 'bootstrap', 'kk', 'kubekey'].includes(s.builtin || '')
+  )
+  const hasWorkload = steps.some((s) => ['helm', 'script', 'sql'].includes(s.type))
+  if (hasBase && hasWorkload) return '整包'
+  if (hasBase) return '底座包'
+  return '单包'
+}
+
 export function OfflineBundlePage() {
   usePageTitle('离线包构建')
   const { currentCluster } = useCluster()
@@ -55,21 +80,52 @@ export function OfflineBundlePage() {
   const [steps, setSteps] = useState<TemplateStep[]>([])
   const [building, setBuilding] = useState(false)
   const [expanded, setExpanded] = useState<number | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [reposError, setReposError] = useState(false)
+  const [stale, setStale] = useState(false)
+  const lastTemplateId = useRef<number | ''>('')
+  const prevStatus = useRef<Record<number, string>>({})
+
+  const applyTasks = useCallback((next: ExportTask[]) => {
+    for (const t of next) {
+      const prev = prevStatus.current[t.id]
+      if (prev && prev !== t.status) {
+        if (t.status === 'success') {
+          toast.success(`#${t.id} 构建完成，可下载`)
+        } else if (t.status === 'failed') {
+          toast.error(`#${t.id} 构建失败，已展开日志`)
+          setExpanded(t.id)
+        }
+      }
+      prevStatus.current[t.id] = t.status
+    }
+    setTasks(next)
+  }, [])
 
   const load = useCallback(async () => {
+    setLoading(true)
+    setLoadError(null)
     try {
-      const [ts, rs, es] = await Promise.all([
+      const [ts, es] = await Promise.all([
         apiClient.get<Template[]>('/env-templates'),
-        apiClient.get<RepoInfo[]>('/registry/repositories').catch(() => []),
         apiClient.get<ExportTask[]>('/export-tasks').catch(() => []),
       ])
       setTemplates(ts)
-      setRepos(rs)
-      setTasks(es)
+      applyTasks(es)
     } catch (e) {
-      toast.error((e as Error)?.message || '加载失败')
+      setLoadError((e as Error)?.message || '加载失败')
+    } finally {
+      setLoading(false)
     }
-  }, [])
+    try {
+      setRepos(await apiClient.get<RepoInfo[]>('/registry/repositories'))
+      setReposError(false)
+    } catch {
+      setRepos([])
+      setReposError(true)
+    }
+  }, [applyTasks])
 
   useEffect(() => {
     void load()
@@ -80,43 +136,70 @@ export function OfflineBundlePage() {
     const timer = window.setInterval(async () => {
       if (!tasks.some((t) => t.status === 'running')) return
       try {
-        setTasks(await apiClient.get<ExportTask[]>('/export-tasks'))
+        applyTasks(await apiClient.get<ExportTask[]>('/export-tasks'))
+        setStale(false)
       } catch {
-        /* ignore */
+        setStale(true)
       }
     }, 2500)
     return () => window.clearInterval(timer)
-  }, [tasks])
+  }, [tasks, applyTasks])
 
   const selected = useMemo(() => templates.find((t) => t.id === templateId), [templates, templateId])
 
+  // 只在切换模板时重置步骤，刷新列表不覆盖用户已调整的版本
   useEffect(() => {
+    if (selected?.id === lastTemplateId.current) return
+    lastTemplateId.current = selected?.id ?? ''
     setSteps(selected ? selected.steps.map((s) => ({ ...s })) : [])
+    setBatchVersion('')
   }, [selected])
 
   const imageTags = (project: string, chart: string) =>
     repos
-      .filter((r) => r.project === project && (r.name === chart || r.name === `${project}/${chart}`))
+      .filter(
+        (r) =>
+          r.type === 'image' &&
+          r.project === project &&
+          (r.name === chart || r.name === `${project}/${chart}`)
+      )
       .flatMap((r) => r.tags || [])
       .filter((v) => v !== 'latest')
 
-  const updateVersion = (i: number, v: string) =>
-    setSteps((prev) => prev.map((s, idx) => (idx === i ? { ...s, version: v } : s)))
-
-  // 全部模块的镜像版本并集（一键应用的下拉来源）
+  // 全部模块的镜像版本并集（一键应用的下拉来源），最新在前
   const allImageTags = useMemo(() => {
     const set = new Set<string>()
     for (const s of steps) {
       if (s.type !== 'helm') continue
-      repos
-        .filter((r) => r.project === s.project && (r.name === s.chart || r.name === `${s.project}/${s.chart}`))
-        .flatMap((r) => r.tags || [])
-        .forEach((v) => {
-          if (v !== 'latest') set.add(v)
-        })
+      imageTags(s.project, s.chart).forEach((v) => set.add(v))
     }
-    return [...set].sort()
+    return naturalSortBy([...set], (v) => v).reverse()
   }, [steps, repos])
+
+  const updateVersion = (i: number, v: string) =>
+    setSteps((prev) => prev.map((s, idx) => (idx === i ? { ...s, version: v } : s)))
+
+  const applyBatch = () => {
+    let count = 0
+    let skipped = 0
+    setSteps((prev) =>
+      prev.map((s) => {
+        if (s.type !== 'helm') return s
+        if (!batchVersion) {
+          count++
+          return { ...s, version: '' }
+        }
+        if (imageTags(s.project, s.chart).includes(batchVersion)) {
+          count++
+          return { ...s, version: batchVersion }
+        }
+        skipped++
+        return s
+      })
+    )
+    if (count > 0) toast.success(`已更新 ${count} 个模块${skipped > 0 ? `，${skipped} 个无此版本已跳过` : ''}`)
+    if (count === 0 && skipped > 0) toast.warning(`没有模块包含版本 ${batchVersion}，已全部跳过`)
+  }
 
   const build = async () => {
     if (!selected) return
@@ -131,9 +214,12 @@ export function OfflineBundlePage() {
         `/_clusters/${encodeURIComponent(cl)}/env-templates/${selected.id}/export`,
         { steps }
       )
-      toast.success('已开始构建离线包')
+      toast.success('已开始构建，可关闭页面，产物保留 7 天')
       setExpanded(r.taskId)
       void load()
+      window.setTimeout(() => {
+        document.querySelector(`[data-task-id="${r.taskId}"]`)?.scrollIntoView({ block: 'nearest' })
+      }, 300)
     } catch (e) {
       toast.error((e as Error)?.message || '构建失败')
     } finally {
@@ -142,26 +228,41 @@ export function OfflineBundlePage() {
   }
 
   return (
-    <div className="flex flex-col gap-4">
-      <div className="flex items-center justify-between">
+    <div className="space-y-6 p-6">
+      <div className="flex items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold">离线包构建</h1>
-          <p className="text-sm text-muted-foreground">
-            按模板编排导出离线交付包（有底座步骤为整包/底座包，否则为单包）；产物保留 7 天，过期自动清理
+          <h1 className="text-lg font-semibold">离线包构建</h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            按模板编排导出离线交付包，包级别由模板自动判断。产物保留 7 天，过期自动清理。
           </p>
         </div>
-        <Button variant="outline" size="sm" onClick={() => void load()}>
-          <RefreshCw className="mr-1 h-4 w-4" />
+        <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
+          <RefreshCw className="mr-1 size-3.5" />
           刷新
         </Button>
       </div>
 
-      <div className="rounded-lg border p-4">
-        <div className="flex flex-wrap items-end gap-3">
-          <label className="flex flex-col gap-1 text-xs">
-            模板
+      {loadError && (
+        <div className="flex items-center justify-between rounded-lg border border-destructive/50 bg-destructive/5 px-4 py-3 text-sm text-destructive">
+          <span>加载失败：{loadError}</span>
+          <Button variant="outline" size="sm" onClick={() => void load()}>
+            重试
+          </Button>
+        </div>
+      )}
+
+      <div className="overflow-hidden rounded-lg border bg-card">
+        <div className="flex items-center justify-between border-b px-4 py-3">
+          <h2 className="text-sm font-medium">
+            <span className="mr-2 text-muted-foreground">①</span>选择模板
+          </h2>
+          <span className="text-xs text-muted-foreground">任务记录在当前集群下</span>
+        </div>
+        <div className="space-y-3 p-4">
+          <div className="flex flex-wrap items-center gap-3">
             <select
-              className="h-9 min-w-56 rounded-md border border-input bg-background px-2 text-sm"
+              aria-label="选择模板"
+              className="h-9 w-full max-w-sm rounded-md border border-input bg-background px-3 text-sm sm:w-80"
               value={templateId}
               onChange={(e) => setTemplateId(e.target.value ? Number(e.target.value) : '')}
             >
@@ -169,147 +270,237 @@ export function OfflineBundlePage() {
               {templates.map((t) => (
                 <option key={t.id} value={t.id}>
                   {t.name}
-                  {t.description ? `（${t.description}）` : ''}
                 </option>
               ))}
             </select>
-          </label>
-          <Button onClick={() => void build()} disabled={!selected || building}>
-            <Package className="mr-1 h-4 w-4" />
-            {building ? '提交中…' : '开始构建'}
-          </Button>
+            {selected?.description && (
+              <span className="text-xs text-muted-foreground">{selected.description}</span>
+            )}
+          </div>
+          {!loading && templates.length === 0 && (
+            <p className="text-xs text-muted-foreground">
+              还没有模板，先去{' '}
+              <Link className="text-primary underline-offset-2 hover:underline" to="/environments?section=templates">
+                模板管理
+              </Link>{' '}
+              创建
+            </p>
+          )}
         </div>
       </div>
 
       {selected && (
-        <div className="rounded-lg border">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-2">
-            <span className="text-sm font-medium">模板步骤：{selected.name}</span>
+        <div className="overflow-hidden rounded-lg border bg-card">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3">
+            <h2 className="text-sm font-medium">
+              <span className="mr-2 text-muted-foreground">②</span>模板步骤：{selected.name}
+              <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground">
+                将产出：{bundleLevel(steps)}
+              </span>
+            </h2>
             <div className="flex items-center gap-2">
               <select
+                aria-label="一键应用的镜像版本"
                 className="h-8 w-44 rounded-md border border-input bg-background px-2 text-xs"
                 value={batchVersion}
                 onChange={(e) => setBatchVersion(e.target.value)}
               >
-                <option value="">选择版本…</option>
+                <option value="">恢复默认（chart 最新）</option>
                 {allImageTags.map((v) => (
                   <option key={v} value={v}>
                     {v}
                   </option>
                 ))}
               </select>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  if (!batchVersion) return
-                  setSteps((prev) => prev.map((s) => (s.type === 'helm' ? { ...s, version: batchVersion } : s)))
-                  toast.success('已应用到全部模块')
-                }}
-              >
+              <Button variant="outline" size="sm" onClick={applyBatch} title="可选「恢复默认」清空版本">
                 一键应用
               </Button>
             </div>
           </div>
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b text-left text-xs text-muted-foreground">
-                <th className="px-4 py-2">模块</th>
-                <th className="px-4 py-2">类型</th>
-                <th className="px-4 py-2">命名空间</th>
-                <th className="px-4 py-2">镜像版本</th>
-              </tr>
-            </thead>
-            <tbody>
-              {steps.map((s, i) => (
-                <tr key={`${s.name}-${i}`} className="border-b last:border-0">
-                  <td className="px-4 py-2 font-mono text-xs">
-                    {s.project ? `${s.project}/${s.chart || s.name}` : s.name}
-                  </td>
-                  <td className="px-4 py-2 text-xs">{s.type}</td>
-                  <td className="px-4 py-2 text-xs">{s.namespace || '—'}</td>
-                  <td className="px-4 py-2">
-                    {s.type === 'helm' ? (
-                      <select
-                        className="h-8 w-full min-w-40 rounded-md border border-input bg-background px-2 text-xs"
-                        value={s.version}
-                        onChange={(e) => updateVersion(i, e.target.value)}
-                      >
-                        <option value="">默认（chart 最新版本）</option>
-                        {imageTags(s.project, s.chart).map((v) => (
-                          <option key={v} value={v}>
-                            {v}
-                          </option>
-                        ))}
-                      </select>
-                    ) : (
-                      <span className="text-xs text-muted-foreground">—</span>
-                    )}
-                  </td>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-muted/50">
+                <tr className="border-b text-left text-xs text-muted-foreground">
+                  <th className="px-3 py-2 font-medium">模块</th>
+                  <th className="px-3 py-2 font-medium">类型</th>
+                  <th className="px-3 py-2 font-medium">命名空间</th>
+                  <th className="px-3 py-2 font-medium">镜像版本</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {steps.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="px-3 py-8 text-center text-xs text-muted-foreground">
+                      该模板没有步骤
+                    </td>
+                  </tr>
+                ) : (
+                  steps.map((s, i) => (
+                    <tr key={`${s.name}-${i}`} className="border-b last:border-0">
+                      <td
+                        className="max-w-64 truncate px-3 py-2 font-mono text-xs text-foreground"
+                        title={s.project ? `${s.project}/${s.chart || s.name}` : s.name}
+                      >
+                        {s.project ? `${s.project}/${s.chart || s.name}` : s.name}
+                      </td>
+                      <td className="px-3 py-2 text-xs text-muted-foreground">{s.type}</td>
+                      <td className="px-3 py-2 text-xs text-muted-foreground">{s.namespace || '—'}</td>
+                      <td className="px-3 py-2">
+                        {s.type === 'helm' ? (
+                          <select
+                            aria-label={`${s.project}/${s.chart} 镜像版本`}
+                            className="h-8 w-full max-w-56 rounded-md border border-input bg-background px-2 text-xs"
+                            value={s.version}
+                            onChange={(e) => updateVersion(i, e.target.value)}
+                          >
+                            <option value="">默认（chart 最新版本）</option>
+                            {imageTags(s.project, s.chart).map((v) => (
+                              <option key={v} value={v}>
+                                {v}
+                              </option>
+                            ))}
+                            {reposError && <option disabled>镜像仓不可用</option>}
+                          </select>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+          <div className="flex items-center justify-end gap-2 border-t px-4 py-3">
+            <Button
+              onClick={() => void build()}
+              disabled={!currentCluster || building}
+              title={!currentCluster ? '当前未选择集群' : undefined}
+            >
+              <Package className="mr-1 size-3.5" />
+              {building ? '提交中…' : '开始构建'}
+            </Button>
+          </div>
         </div>
       )}
 
-      <div className="rounded-lg border">
-        <div className="border-b px-4 py-2 text-sm font-medium">构建任务</div>
-        {tasks.length === 0 ? (
-          <div className="px-4 py-6 text-sm text-muted-foreground">还没有构建任务</div>
-        ) : (
-          <div className="divide-y">
-            {tasks.map((t) => (
-              <div key={t.id}>
-                <button
-                  type="button"
-                  className="flex w-full items-center justify-between px-4 py-2 text-left text-sm hover:bg-muted/40"
-                  onClick={() => setExpanded(expanded === t.id ? null : t.id)}
-                >
-                  <span className="flex items-center gap-2">
-                    <span
-                      className={`inline-block h-2 w-2 rounded-full ${
-                        t.status === 'success'
-                          ? 'bg-green-500'
-                          : t.status === 'failed'
-                            ? 'bg-red-500'
-                            : 'animate-pulse bg-blue-500'
-                      }`}
-                    />
-                    <span className="font-mono text-xs">#{t.id}</span>
-                    <span>{t.templateName}</span>
-                  </span>
-                  <span className="flex items-center gap-3 text-xs text-muted-foreground">
-                    <span>{t.status === 'success' ? '完成' : t.status === 'failed' ? '失败' : '进行中'}</span>
-                    <span>{new Date(t.createdAt).toLocaleString()}</span>
-                  </span>
-                </button>
-                {expanded === t.id && (
-                  <div className="space-y-1 border-t bg-muted/20 px-4 py-2">
-                    <div className="flex items-center justify-between">
-                      <span className="font-mono text-xs text-muted-foreground">{t.dir}</span>
-                      {t.status === 'success' && (
-                        <a
-                          className="text-xs font-medium underline"
-                          href={`/api/v1/export-tasks/${t.id}/download`}
-                        >
-                          下载离线包
-                        </a>
-                      )}
-                    </div>
-                    {t.status === 'running' && (
-                      <div className="h-1 w-full overflow-hidden rounded bg-muted">
-                        <div className="h-full w-1/3 animate-pulse rounded bg-primary" />
-                      </div>
-                    )}
-                    <pre className="max-h-40 overflow-auto rounded bg-background p-2 text-[11px] leading-relaxed">
-                      {t.log || '（等待日志…）'}
-                    </pre>
-                  </div>
-                )}
-              </div>
-            ))}
+      <div className="overflow-hidden rounded-lg border bg-card">
+        <div className="flex items-center justify-between border-b px-4 py-3">
+          <h2 className="text-sm font-medium">
+            <span className="mr-2 text-muted-foreground">③</span>构建任务
+          </h2>
+          <span className="text-xs text-muted-foreground">
+            {stale ? '数据同步失败，可能已过期' : `共 ${tasks.length} 个`}
+          </span>
+        </div>
+        {loading ? (
+          <div className="px-4 py-10 text-center text-sm text-muted-foreground">加载中…</div>
+        ) : tasks.length === 0 ? (
+          <div className="flex flex-col items-center gap-2 px-4 py-10 text-center">
+            <Package className="size-8 text-muted-foreground/40" />
+            <p className="text-sm text-muted-foreground">还没有构建任务，选择模板开始构建</p>
           </div>
+        ) : (
+          <ul className="divide-y">
+            {tasks.map((t) => {
+              const meta = statusMeta[t.status] || unknownStatus
+              const open = expanded === t.id
+              const logTail = (t.log || '').split('\n').slice(-LOG_TAIL).join('\n')
+              return (
+                <li key={t.id} data-task-id={t.id}>
+                  <div className="flex items-center gap-3 px-4 py-3 hover:bg-muted/40">
+                    <button
+                      type="button"
+                      aria-expanded={open}
+                      aria-controls={`task-panel-${t.id}`}
+                      className="flex min-w-0 flex-1 items-center gap-3 rounded text-left focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                      onClick={() => setExpanded(open ? null : t.id)}
+                    >
+                      <span className={`h-2 w-2 shrink-0 rounded-full ${meta.dot}`} />
+                      <span className="font-mono text-xs text-muted-foreground">#{t.id}</span>
+                      <span className="min-w-0 truncate text-sm font-medium">{t.templateName}</span>
+                      <span className={`shrink-0 text-xs ${meta.text}`}>{meta.label}</span>
+                      <span className="ml-auto shrink-0 text-xs tabular-nums text-muted-foreground">
+                        {new Date(t.createdAt).toLocaleString()}
+                      </span>
+                      <ChevronDown
+                        className={`size-4 shrink-0 text-muted-foreground transition-transform ${open ? 'rotate-180' : ''}`}
+                      />
+                    </button>
+                    {t.status === 'success' && (
+                      <a
+                        href={withSubPath(`/api/v1/export-tasks/${t.id}/download`)}
+                        download
+                        className="shrink-0 whitespace-nowrap rounded-md border border-input px-2 py-1 text-xs font-medium text-primary hover:bg-muted focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                      >
+                        <Download className="mr-1 inline size-3.5" />
+                        下载
+                      </a>
+                    )}
+                  </div>
+                  {open && (
+                    <div id={`task-panel-${t.id}`} className="space-y-2 border-t bg-muted/30 px-4 py-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1">
+                          <span className="truncate font-mono text-[11px] text-muted-foreground" title={t.dir}>
+                            {t.dir}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label="复制产物路径"
+                            className="shrink-0 rounded p-1 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                            onClick={() => {
+                              void navigator.clipboard.writeText(t.dir)
+                              toast.success('已复制路径')
+                            }}
+                          >
+                            <Copy className="size-3.5" />
+                          </button>
+                        </div>
+                        {t.status === 'success' && (
+                          <a
+                            className="shrink-0 whitespace-nowrap text-xs font-medium text-primary underline-offset-2 hover:underline"
+                            href={withSubPath(`/api/v1/export-tasks/${t.id}/download`)}
+                            download
+                          >
+                            下载离线包
+                          </a>
+                        )}
+                      </div>
+                      {t.status === 'failed' && t.log && (
+                        <p className="text-xs text-destructive">
+                          失败：{t.log.trim().split('\n').pop()}
+                        </p>
+                      )}
+                      {t.status === 'running' && (
+                        <div
+                          role="progressbar"
+                          aria-valuetext="构建中"
+                          className="flex items-center gap-2 text-xs text-blue-600 dark:text-blue-400"
+                        >
+                          <RefreshCw className="size-3.5 animate-spin" />
+                          构建进行中…
+                        </div>
+                      )}
+                      <details className="text-xs" open={t.status !== 'success'}>
+                        <summary className="cursor-pointer select-none text-muted-foreground">
+                          构建日志（#{t.id}）
+                        </summary>
+                        <pre
+                          tabIndex={0}
+                          role="region"
+                          aria-label={`构建日志 #${t.id}`}
+                          className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-md border bg-background p-3 text-[11px] leading-relaxed"
+                        >
+                          {logTail || '（等待日志…）'}
+                        </pre>
+                      </details>
+                    </div>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
         )}
       </div>
     </div>
