@@ -810,7 +810,10 @@ spec:
         - {name: MYSQL_ROOT_PASSWORD, value: cnit}
         - {name: TZ, value: Asia/Shanghai}
         ports: [{name: mysql, containerPort: 3306}]
-        args: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_general_ci", "--lower_case_table_names=1", "--default-time-zone=+08:00"]
+        # 时区统一跟随容器 TZ（默认 Asia/Shanghai，底座安装时也会把节点设成 Asia/Shanghai）。
+        # 不写死 +08:00：以后底座换时区，MySQL 自动跟随；表是 datetime 不做换算，写入方与
+        # NOW() 必须同一时区，否则同一张表会出现两套时间。
+        args: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_general_ci", "--lower_case_table_names=1", "--default-time-zone=SYSTEM"]
         # 就绪探针即 3306 可登录：后面的「重置 root 密码 / 建库」等步骤靠它判断
         readinessProbe:
           exec: {command: ["sh", "-c", "mysqladmin -h127.0.0.1 -uroot -pcnit ping"]}
