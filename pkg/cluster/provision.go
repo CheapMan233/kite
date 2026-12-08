@@ -263,6 +263,7 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes [
 			markProvisionStatus(task, "failed")
 			return
 		}
+		ensureNodeTimezone(logFile, n)
 	}
 
 	// 配置并启动各节点的 containerd（指向 Harbor，否则 kk 拉镜像时 CRI 未就绪），并先安装 runc。
@@ -414,6 +415,25 @@ echo kubectl-completion-ready
 	if s := strings.TrimSpace(out); s != "" {
 		fmt.Fprintf(logFile, "[clusterone] %s 补全: %s\n", n.Address, s)
 	}
+}
+
+// ensureNodeTimezone 把节点时区统一为 Asia/Shanghai。
+// 官方系统镜像默认都是 Etc/UTC：不设时区时节点上所有容器（Go 服务）都按 UTC 写时间，
+// 与 MySQL/页面展示的 +08 对不上（license 的 effected_at 就踩过这个坑）。
+// 失败只记日志，不阻塞集群底座安装。
+func ensureNodeTimezone(logFile *os.File, n provisionNode) {
+	script := `set +e
+timedatectl set-timezone Asia/Shanghai >/dev/null 2>&1
+# 有些发行版 timedatectl 不写 /etc/timezone，而部分程序只认这个文件，这里统一兜底
+ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+echo Asia/Shanghai > /etc/timezone
+date '+%Y-%m-%d %H:%M:%S %Z'`
+	out, err := runNodeCommand(n, script)
+	if err != nil {
+		fmt.Fprintf(logFile, "[clusterone] %s 设置时区失败: %v\n", n.Address, err)
+		return
+	}
+	fmt.Fprintf(logFile, "[clusterone] %s 时区: %s\n", n.Address, strings.TrimSpace(out))
 }
 
 // patchNodeForwarding 只做每节点的转发/ipvs 修正（集群级补丁只对首节点做一次即可）。

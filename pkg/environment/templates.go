@@ -810,7 +810,7 @@ spec:
         - {name: MYSQL_ROOT_PASSWORD, value: cnit}
         - {name: TZ, value: Asia/Shanghai}
         ports: [{name: mysql, containerPort: 3306}]
-        args: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_general_ci", "--lower_case_table_names=1"]
+        args: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_general_ci", "--lower_case_table_names=1", "--default-time-zone=+08:00"]
         # 就绪探针即 3306 可登录：后面的「重置 root 密码 / 建库」等步骤靠它判断
         readinessProbe:
           exec: {command: ["sh", "-c", "mysqladmin -h127.0.0.1 -uroot -pcnit ping"]}
