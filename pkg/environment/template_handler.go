@@ -596,7 +596,7 @@ func middlewareTemplateSteps(db string) []model.TemplateStep {
 	}
 	var out []model.TemplateStep
 	if strings.ToLower(db) == "mysql" {
-		out = append(out, model.TemplateStep{Type: "helm", Name: "mysql", Project: "middleware", Chart: "mysql", Version: "0.1.0"})
+		out = append(out, model.TemplateStep{Type: "helm", Name: "mysql", Project: "middleware", Chart: "mysql", Version: "0.1.2"})
 	} else {
 		// TiDB 场景由内置步骤装 tidb-operator + tidb chart（MySQL 不部署）
 		out = append(out, model.TemplateStep{

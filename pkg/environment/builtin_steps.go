@@ -347,7 +347,7 @@ func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, 
 				return fmt.Errorf("创建 mysql 本地 PV 失败: %w", err)
 			}
 			if err := installChart(ctx, cs, ns, "mysql", "middleware", "mysql",
-				chartVersionOrDefault("middleware/mysql", "mysql", "0.1.0"), "", "", log); err != nil {
+				chartVersionOrDefault("middleware/mysql", "mysql", "0.1.2"), "", "", log); err != nil {
 				return fmt.Errorf("下发 mysql chart 失败: %w", err)
 			}
 			return nil

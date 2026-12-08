@@ -36,9 +36,12 @@ args:
 # 数据目录权限修复：
 # Longhorn / hostPath 卷首次挂载会带 root 拥有的 lost+found，mysqld 会直接拒绝启动，
 # 这里删掉 lost+found 并把 /var/lib/mysql 改成 mysql 用户可写。
+# 注意必须用数字 uid/gid：busybox 里没有 mysql 用户，写 mysql:mysql 会报 unknown user/group。
 permFix:
   enabled: true
   image: registry.cnit.local:5000/kubesphereio/busybox:latest
+  uid: 999
+  gid: 999
 
 resources:
   requests:
@@ -56,5 +59,6 @@ persistence:
 service:
   port: 3306
 
-# 单实例用 Recreate：滚动更新时新 Pod 会和旧 Pod 抢同一个数据目录
-updateStrategy: Recreate
+# StatefulSet 只支持 RollingUpdate / OnDelete：单实例用 OnDelete 防止误触发重启，
+# 需要换镜像时由平台显式删 Pod（Recreate 是 Deployment 的取值，写这里会被 API Server 拒绝）
+updateStrategy: OnDelete
