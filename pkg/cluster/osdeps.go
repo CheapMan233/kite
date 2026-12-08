@@ -155,17 +155,14 @@ func renderDebDepsScript(depsDir string) string {
 	return `set -e
 DEPS_DIR='` + depsDir + `'
 cd "$DEPS_DIR" || exit 1
-# 顺序敏感：先铺基础库，避免批量安装时因依赖顺序失败
-for p in liblua5.4-0 tzdata-legacy; do
-  if ls ${p}*.deb >/dev/null 2>&1; then
-    dpkg -i ${p}*.deb >/dev/null 2>&1 || true
-  fi
-done
-for deb in *.deb; do
-  if [ -f "$deb" ]; then
-    dpkg -i "$deb" >/dev/null 2>&1 || true
-  fi
-done
+# 关掉 needrestart 的每次 dpkg 调用扫描（Ubuntu 24.04 默认装，单次多花 5-10 秒）
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=l
+export NEEDRESTART_SUSPEND=1
+# 一次性装完：原来 for 循环逐个 dpkg -i，37 个包就是 37 次 dpkg 启动 + 37 次 needrestart
+# 扫描，实测每台节点 5-7 分钟；这里一次 dpkg 装全部，再 --configure -a 按依赖顺序收尾。
+dpkg -i --force-confdef --force-confold --skip-same-version *.deb >/dev/null 2>&1 || true
+dpkg --configure -a >/dev/null 2>&1 || true
 # 离线机器上没有外网，apt 的重试会把这里拖很久：给足超时并禁止重试，装不上就交给下面的验收
 apt-get install -f -y -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 -o Acquire::Retries=0 >/dev/null 2>&1 || true
 for b in containerd docker haproxy keepalived chronyc; do

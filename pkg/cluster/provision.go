@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -204,6 +205,53 @@ func preparePackageCopy(src, dst string, logFile *os.File) error {
 //	解压离线二进制 → SSH 配置各节点 containerd（指向 Harbor）→ kk create cluster
 //
 // 镜像从中心仓 Harbor 拉取，不再依赖 k8s-deploy 的 deploy 二进制。
+// runNodesConcurrently 并行执行每台节点的准备动作（依赖安装、containerd 配置、网络修正都是
+// 节点本地状态，互不影响）。各节点的输出先写各自的临时文件，全部结束后按节点顺序回填主日志，
+// 避免多 goroutine 交错写导致日志串行错乱。
+func runNodesConcurrently(logFile *os.File, nodes []provisionNode, fn func(n provisionNode, w *os.File) error) error {
+	type result struct {
+		logPath string
+		err     error
+	}
+	results := make([]result, len(nodes))
+	start := time.Now()
+	var wg sync.WaitGroup
+	dir := filepath.Dir(logFile.Name())
+	for i, n := range nodes {
+		wg.Add(1)
+		go func(i int, n provisionNode) {
+			defer wg.Done()
+			f, err := os.CreateTemp(dir, "node-prep-*.log")
+			if err != nil {
+				results[i] = result{err: err}
+				return
+			}
+			path := f.Name()
+			runErr := fn(n, f)
+			_ = f.Close()
+			results[i] = result{logPath: path, err: runErr}
+		}(i, n)
+	}
+	wg.Wait()
+
+	var firstErr error
+	for i := range nodes {
+		if results[i].logPath != "" {
+			if b, err := os.ReadFile(results[i].logPath); err == nil {
+				_, _ = logFile.Write(b)
+			}
+			_ = os.Remove(results[i].logPath)
+		}
+		if results[i].err != nil && firstErr == nil {
+			firstErr = results[i].err
+		}
+	}
+	if len(nodes) > 1 {
+		fmt.Fprintf(logFile, "[clusterone] 并行处理 %d 台节点耗时 %s\n", len(nodes), time.Since(start).Round(time.Second))
+	}
+	return firstErr
+}
+
 func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes []provisionNode) {
 	logFile, err := os.Create(task.LogPath)
 	if err != nil {
@@ -257,13 +305,17 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes [
 
 	// 系统依赖：按发行版铺离线 deb / rpm（ubuntu-2404-deps、openeuler-2403-deps）。
 	// 先装依赖再动 containerd——kk 的 precheck 缺 conntrack/socat 会直接失败。
-	for _, n := range nodes {
-		if err := ensureNodeOSDeps(n, packageDir, logFile); err != nil {
-			fmt.Fprintf(logFile, "\n[clusterone] %v\n", err)
-			markProvisionStatus(task, "failed")
-			return
+	// 三台节点并行装：每台是独立 SSH，互不影响；串行装等于 3 倍的纯等待时间。
+	if err := runNodesConcurrently(logFile, nodes, func(n provisionNode, w *os.File) error {
+		if err := ensureNodeOSDeps(n, packageDir, w); err != nil {
+			return err
 		}
-		ensureNodeTimezone(logFile, n)
+		ensureNodeTimezone(w, n)
+		return nil
+	}); err != nil {
+		fmt.Fprintf(logFile, "\n[clusterone] %v\n", err)
+		markProvisionStatus(task, "failed")
+		return
 	}
 
 	// 配置并启动各节点的 containerd（指向 Harbor，否则 kk 拉镜像时 CRI 未就绪），并先安装 runc。
@@ -273,24 +325,27 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes [
 		registryIP = nodes[0].Address
 	}
 	runcBin := findRuncBinary(kkWorkdir)
-	for _, n := range nodes {
+	if err := runNodesConcurrently(logFile, nodes, func(n provisionNode, w *os.File) error {
 		if runcBin != "" {
 			if err := copyFileToNode(n, runcBin, "/usr/local/sbin/runc", "+x"); err != nil {
-				fmt.Fprintf(logFile, "[clusterone] 节点 %s 安装 runc 失败: %v\n", n.Address, err)
+				fmt.Fprintf(w, "[clusterone] 节点 %s 安装 runc 失败: %v\n", n.Address, err)
 			} else {
-				fmt.Fprintf(logFile, "[clusterone] 已安装 runc 到节点 %s\n", n.Address)
+				fmt.Fprintf(w, "[clusterone] 已安装 runc 到节点 %s\n", n.Address)
 			}
 		}
-		fmt.Fprintf(logFile, "[clusterone] 配置节点 %s 的 containerd\n", n.Address)
-		if err := configureNodeContainerd(n, registryIP, logFile); err != nil {
-			fmt.Fprintf(logFile, "[clusterone] 节点 %s containerd 配置失败: %v\n", n.Address, err)
-			markProvisionStatus(task, "failed")
-			return
+		fmt.Fprintf(w, "[clusterone] 配置节点 %s 的 containerd\n", n.Address)
+		if err := configureNodeContainerd(n, registryIP, w); err != nil {
+			return err
 		}
 		// 预置 kubelet 默认 sandbox（registry.k8s.io/pause:3.10.1），否则首次 kubeadm init 会去拉公网镜像失败
-		if err := prepareKubeletPause(n, packageDir, logFile); err != nil {
-			fmt.Fprintf(logFile, "[clusterone] 节点 %s 预置 pause 失败（继续）: %v\n", n.Address, err)
+		if err := prepareKubeletPause(n, packageDir, w); err != nil {
+			fmt.Fprintf(w, "[clusterone] 节点 %s 预置 pause 失败（继续）: %v\n", n.Address, err)
 		}
+		return nil
+	}); err != nil {
+		fmt.Fprintf(logFile, "[clusterone] containerd 配置失败: %v\n", err)
+		markProvisionStatus(task, "failed")
+		return
 	}
 
 	// 创建集群：镜像从中心仓 Harbor 拉取。
@@ -315,10 +370,11 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes [
 	// 纯内网环境补丁：flannel --iface + coredns forward 循环 + 每节点的 nft/ipvs0 修正
 	if len(nodes) > 0 {
 		patchClusterNetworking(logFile, nodes[0])
-		// nft 的 FORWARD policy 与 kube-ipvs0 是每个节点各自的状态，必须逐节点修
-		for _, n := range nodes[1:] {
-			patchNodeForwarding(logFile, n)
-		}
+		// nft 的 FORWARD policy 与 kube-ipvs0 是每个节点各自的状态，必须逐节点修（并行）
+		_ = runNodesConcurrently(logFile, nodes[1:], func(n provisionNode, w *os.File) error {
+			patchNodeForwarding(w, n)
+			return nil
+		})
 		// kubectl 自动补全（每台节点都装，运维登录即用）
 		for _, n := range nodes {
 			installKubectlCompletion(logFile, n)
@@ -803,6 +859,14 @@ func markProvisionStatus(task *provisionTask, status string) {
 	provisionTasksMu.Lock()
 	task.Status = status
 	provisionTasksMu.Unlock()
+	// 状态必须落库：任务列表读的是 provision_tasks 表，只改内存会导致页面永久显示 running，
+	// 重启后还会被 MarkInterruptedProvisionTasks 误标成 interrupted。
+	if task.ID != "" {
+		if id, err := strconv.ParseUint(task.ID, 10, 64); err == nil {
+			_ = model.DB.Model(&model.ProvisionTask{}).Where("id = ?", id).
+				Update("status", status).Error
+		}
+	}
 }
 
 // renderClusterConfig 生成 KubeKey Cluster YAML（3 控制面高可用，节点复用角色）。
