@@ -267,6 +267,15 @@ func ensureKubeBlocks(ctx context.Context, cs *cluster.ClientSet, log io.Writer)
 	return fmt.Errorf("KubeBlocks CRD 超时未就绪")
 }
 
+// 底座下发（provision）只跑 kk，Longhorn 不在 kk addons 里；这里注册补装钩子，
+// 让「基础底座（K8s + Longhorn）」这条路装完 K8s 就把 Longhorn 补上。
+func init() {
+	cluster.SetPostProvisionHook(func(ctx context.Context, clusterName string, cs *cluster.ClientSet, log io.Writer) error {
+		fmt.Fprintf(log, "[clusterone] 底座补装 Longhorn（%s）\n", clusterName)
+		return applyLonghorn(ctx, cs, log)
+	})
+}
+
 // applyLonghorn 下发 Longhorn 清单（幂等）：底座模板与独立 Longhorn 模板共用。
 func applyLonghorn(ctx context.Context, cs *cluster.ClientSet, log io.Writer) error {
 	// Longhorn 无官方 helm chart，直接 apply 内置清单（幂等）。

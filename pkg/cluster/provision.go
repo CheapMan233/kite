@@ -1,8 +1,10 @@
 package cluster
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -252,6 +254,43 @@ func runNodesConcurrently(logFile *os.File, nodes []provisionNode, fn func(n pro
 	return firstErr
 }
 
+// postProvisionHook 在集群底座下发成功、自动纳管之后执行：用于补装属于底座但不在 kk
+// addons 里的组件（Longhorn）。由 pkg/environment 注册，避免 cluster → environment 循环依赖。
+var (
+	postProvisionHookMu sync.Mutex
+	postProvisionHook   func(ctx context.Context, clusterName string, cs *ClientSet, log io.Writer) error
+)
+
+// SetPostProvisionHook 注册底座下发后的补装钩子。
+func SetPostProvisionHook(fn func(ctx context.Context, clusterName string, cs *ClientSet, log io.Writer) error) {
+	postProvisionHookMu.Lock()
+	postProvisionHook = fn
+	postProvisionHookMu.Unlock()
+}
+
+// runPostProvisionHook 纳管完成后调用补装钩子（失败只记日志，不把底座任务判失败）。
+func runPostProvisionHook(clusterName string, logFile *os.File) {
+	postProvisionHookMu.Lock()
+	hook := postProvisionHook
+	postProvisionHookMu.Unlock()
+	if hook == nil {
+		return
+	}
+	var rec model.Cluster
+	if err := model.DB.Where("name = ?", clusterName).First(&rec).Error; err != nil {
+		fmt.Fprintf(logFile, "[clusterone] 补装步骤跳过：读取集群 %s 失败: %v\n", clusterName, err)
+		return
+	}
+	cs, err := buildClientSet(&rec)
+	if err != nil {
+		fmt.Fprintf(logFile, "[clusterone] 补装步骤跳过：连接集群失败: %v\n", err)
+		return
+	}
+	if err := hook(context.Background(), clusterName, cs, logFile); err != nil {
+		fmt.Fprintf(logFile, "[clusterone] 底座补装失败（可单独下发 Longhorn 模板）: %v\n", err)
+	}
+}
+
 func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes []provisionNode) {
 	logFile, err := os.Create(task.LogPath)
 	if err != nil {
@@ -390,6 +429,11 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes [
 		} else {
 			fmt.Fprintf(logFile, "[clusterone] 已自动纳管集群 %s\n", task.Name)
 		}
+	}
+
+	// 底座 = K8s + Longhorn：kk 的 addons 为空，Longhorn 由环境包注册的钩子补装
+	if len(nodes) > 0 {
+		runPostProvisionHook(task.Name, logFile)
 	}
 
 	fmt.Fprintf(logFile, "\n[clusterone] 集群底座下发成功\n")
