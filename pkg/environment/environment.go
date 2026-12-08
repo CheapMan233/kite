@@ -972,7 +972,10 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 	// 镜像已从 admin-cluster 合并进 administration，仓库名与 chart 名一致。
 	if imageRepo == "" && chartName == "administration" {
 		imageRepo = CentralRegistry + "/pess/administration"
-		_ = createNamespace(ctx, cs, "middleware")
+		// 只渲染（plan / export-manifest）时不能建命名空间，否则只读接口会改集群状态
+		if !isReadOnlyRender(ctx) {
+			_ = createNamespace(ctx, cs, "middleware")
+		}
 	}
 	if imageRepo != "" {
 		if idx := strings.LastIndex(imageRepo, "/"); idx > 0 {
@@ -1040,6 +1043,19 @@ spec:
   selector: {app.kubernetes.io/name: redis, app.kubernetes.io/component: master}
   ports: [{name: redis, port: 6379, targetPort: redis}]
 `
+}
+
+// readOnlyRenderKey 标记「只渲染、不落地」的调用（plan / export-manifest）：
+// 这类接口不允许在集群上创建任何资源（曾因渲染 administration chart 真的建出了 middleware 名字空间）。
+type readOnlyRenderKey struct{}
+
+func withReadOnlyRender(ctx context.Context) context.Context {
+	return context.WithValue(ctx, readOnlyRenderKey{}, true)
+}
+
+func isReadOnlyRender(ctx context.Context) bool {
+	v, _ := ctx.Value(readOnlyRenderKey{}).(bool)
+	return v
 }
 
 // isolatedEnvKey 标记「单命名空间隔离环境」：副本一律 1、不需要 redis 哨兵、

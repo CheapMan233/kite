@@ -147,7 +147,7 @@ func ExportManifestHandler(c *gin.Context) {
 	if ns == "" {
 		ns = "pess-export-preview"
 	}
-	res := buildExportManifest(c.Request.Context(), cs, tpl.Name, steps, ns)
+	res := buildExportManifest(withReadOnlyRender(c.Request.Context()), cs, tpl.Name, steps, ns)
 	c.JSON(http.StatusOK, res)
 }
 

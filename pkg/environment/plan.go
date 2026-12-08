@@ -213,7 +213,7 @@ func PlanTemplateHandler(c *gin.Context) {
 	}
 
 	result := PlanResult{Namespace: ns, Steps: []PlanStep{}, Warnings: []string{}}
-	ctx := c.Request.Context()
+	ctx := withReadOnlyRender(c.Request.Context())
 	for _, s := range steps {
 		step := PlanStep{Name: s.Name, Type: s.Type}
 		targetNS := s.Namespace

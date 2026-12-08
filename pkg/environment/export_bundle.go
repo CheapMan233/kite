@@ -103,7 +103,7 @@ func ExportBundleHandler(c *gin.Context) {
 			model.DB.Model(&model.ExportTask{}).Where("id = ?", task.ID).Update("log", sb.String())
 		}
 		status := "success"
-		if err := runExport(context.Background(), cs, tpl.Name, steps, ns, dir, includeBase, level, logf); err != nil {
+		if err := runExport(withReadOnlyRender(context.Background()), cs, tpl.Name, steps, ns, dir, includeBase, level, logf); err != nil {
 			status = "failed"
 			logf("失败: %v", err)
 		}
