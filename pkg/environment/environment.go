@@ -967,6 +967,10 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 		// 数据库可能是 MySQL（mysql-mysql:3306）也可能是 TiDB（tidb-tidb:4000），按现场实际存在的 Service 选
 		env["MYSQL_ADDR"] = datastoreAddr(ctx, cs, ns, isIsolatedEnv(ctx))
 		mergeChartEnv(values, loaded.Values["env"], env)
+		// pess 系 chart 的真正数据源是挂载的 conf.yaml（来自 common-config 子 chart），
+		// 只注入环境变量没用：ch 里的 host 默认是 <svc>.pess.svc.cluster.local，
+		// 共享中间件模式下必须改到 middleware 命名空间，否则业务一直连本 ns 的 mysql/redis。
+		values["common-config"] = businessCommonConfig(ctx, cs, ns)
 	}
 	// 有的 chart（如 tidb）把 replicas 定义成 map（replicas.pd/tikv/tidb），
 	// 统一塞 replicas: 1 会让模板渲染直接失败，这种情况不覆盖。
@@ -1102,6 +1106,50 @@ func datastoreAddr(ctx context.Context, cs *cluster.ClientSet, ns string, isolat
 		return "tidb-tidb.middleware:4000"
 	}
 	return "mysql-mysql.middleware:3306"
+}
+
+// businessCommonConfig 生成 pess/tbos chart 里 common-config 子 chart 的 values：
+// 业务真正读的是挂载的 conf.yaml（mysql/redis/elasticsearch 的 host 写死成 <svc>.<ns>），
+// 共享中间件模式下要把它们指到 middleware 命名空间；隔离环境中间件就在同命名空间，保持原名。
+func businessCommonConfig(ctx context.Context, cs *cluster.ClientSet, ns string) map[string]interface{} {
+	isolated := isIsolatedEnv(ctx)
+	mwNS := ns
+	if !isolated {
+		mwNS = "middleware"
+	}
+	// 数据库：MySQL 或 TiDB，按现场存在的 pod 选
+	dbHost, dbPort, dbPass := "mysql-mysql", "3306", "cnit"
+	cli := cs.K8sClient.ClientSet
+	if _, err := cli.CoreV1().Pods(mwNS).Get(ctx, "tidb-tidb-0", metav1.GetOptions{}); err == nil {
+		dbHost, dbPort = "tidb-tidb", "4000"
+		if s, err := cli.CoreV1().Secrets(mwNS).Get(ctx, "tidb-init", metav1.GetOptions{}); err == nil {
+			if v := strings.TrimSpace(string(s.Data["root"])); v != "" {
+				dbPass = v
+			}
+		}
+	} else if s, err := cli.CoreV1().Secrets(mwNS).Get(ctx, "mysql-mysql-account-root", metav1.GetOptions{}); err == nil {
+		if v := strings.TrimSpace(string(s.Data["password"])); v != "" {
+			dbPass = v
+		}
+	}
+	fqdn := func(svc string) string { return svc + "." + mwNS + ".svc.cluster.local" }
+	mysqlCfg := map[string]interface{}{
+		"host": fqdn(dbHost), "port": dbPort, "user": "root", "password": dbPass, "database": "cnit",
+	}
+	redisCfg := map[string]interface{}{"host": fqdn("redis"), "port": "6379"}
+	esCfg := map[string]interface{}{"url": "http://" + fqdn("elasticsearch") + ":9200"}
+	return map[string]interface{}{
+		"env": map[string]interface{}{
+			"mysql":         mysqlCfg,
+			"redis":         redisCfg,
+			"elasticsearch": esCfg,
+		},
+		"service": map[string]interface{}{
+			"mysql":         mysqlCfg,
+			"redis":         map[string]interface{}{"host": fqdn("redis"), "port": "6379", "password": "cnit", "db": 0, "poolSize": 10},
+			"elasticsearch": esCfg,
+		},
+	}
 }
 
 // serviceEnv 是注入给业务的中间件地址。

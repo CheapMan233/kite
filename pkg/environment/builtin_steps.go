@@ -299,14 +299,21 @@ func applyLonghorn(ctx context.Context, cs *cluster.ClientSet, log io.Writer) er
 // 找不到时退回传入的 ns，让后续报错信息保持直观。
 func mysqlNamespace(ctx context.Context, cs *cluster.ClientSet, ns string) string {
 	cli := cs.K8sClient.ClientSet
-	hasMySQL := func(n string) bool {
-		_, err := cli.CoreV1().Pods(n).Get(ctx, "mysql-mysql-0", metav1.GetOptions{})
-		return err == nil
+	// MySQL 是 mysql-mysql-0；TiDB 场景是 tidb-tidb-0，两种都要认，
+	// 否则共享中间件模式下会误判成「本命名空间没有数据库」。
+	hasDB := func(n string) bool {
+		if _, err := cli.CoreV1().Pods(n).Get(ctx, "mysql-mysql-0", metav1.GetOptions{}); err == nil {
+			return true
+		}
+		if _, err := cli.CoreV1().Pods(n).Get(ctx, "tidb-tidb-0", metav1.GetOptions{}); err == nil {
+			return true
+		}
+		return false
 	}
-	if hasMySQL(ns) {
+	if hasDB(ns) {
 		return ns
 	}
-	if ns != "middleware" && hasMySQL("middleware") {
+	if ns != "middleware" && hasDB("middleware") {
 		return "middleware"
 	}
 	return ns
