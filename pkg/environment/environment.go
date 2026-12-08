@@ -918,10 +918,10 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 			},
 		}
 	}
-	// 业务（pess/tbos）的中间件地址统一用环境变量注入：隔离环境里中间件就在本命名空间，
-	// 既没有 <x>.middleware 命名空间，也没有 redis 哨兵，靠 env 把地址改过来（不动 chart 模板）。
+	// 业务（pess/tbos）的中间件地址统一用环境变量注入：
+	// 隔离环境指向同命名空间的中间件，共享中间件模式指向 middleware 命名空间。
 	if project == "pess" || project == "tbos" {
-		mergeChartEnv(values, loaded.Values["env"], serviceEnv())
+		mergeChartEnv(values, loaded.Values["env"], serviceEnv(isIsolatedEnv(ctx)))
 	}
 	// 有的 chart（如 tidb）把 replicas 定义成 map（replicas.pd/tikv/tidb），
 	// 统一塞 replicas: 1 会让模板渲染直接失败，这种情况不覆盖。
@@ -997,14 +997,24 @@ func isIsolatedEnv(ctx context.Context) bool {
 	return v
 }
 
-// serviceEnv 是注入给业务的中间件地址：隔离环境里中间件就在同一个命名空间。
-func serviceEnv() map[string]string {
+// serviceEnv 是注入给业务的中间件地址。
+//   - 隔离环境：中间件就在同一个命名空间，用短名（mysql-mysql/redis/...）；
+//   - 共享中间件：业务在 pess/tbos 命名空间，中间件在 middleware，必须带 .middleware 后缀。
+//
+// chart 自带的默认值是 KubeBlocks/TiDB 时代的地址（mysql/tidb-tidb.middleware:4000、
+//
+//	redis-redis-sentinel-redis-sentinel.middleware 等），已经和现在的中间件对不上，所以统一覆盖。
+func serviceEnv(isolated bool) map[string]string {
+	suffix := ""
+	if !isolated {
+		suffix = ".middleware"
+	}
 	return map[string]string{
-		"MYSQL_ADDR":           "mysql-mysql:3306",
-		"REDIS_ADDR":           "redis:6379",
+		"MYSQL_ADDR":           "mysql-mysql" + suffix + ":3306",
+		"REDIS_ADDR":           "redis" + suffix + ":6379",
 		"REDIS_PASSWORD":       "cnit",
-		"REDIS_SENTINEL_ADDRS": "redis-sentinel:26379",
-		"KAFKA_ADDR":           "kafka-kafka:9092",
+		"REDIS_SENTINEL_ADDRS": "redis-sentinel" + suffix + ":26379",
+		"KAFKA_ADDR":           "kafka-kafka" + suffix + ":9092",
 	}
 }
 

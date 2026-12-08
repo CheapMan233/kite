@@ -267,28 +267,51 @@ func ensureKubeBlocks(ctx context.Context, cs *cluster.ClientSet, log io.Writer)
 	return fmt.Errorf("KubeBlocks CRD 超时未就绪")
 }
 
+// applyLonghorn 下发 Longhorn 清单（幂等）：底座模板与独立 Longhorn 模板共用。
+func applyLonghorn(ctx context.Context, cs *cluster.ClientSet, log io.Writer) error {
+	// Longhorn 无官方 helm chart，直接 apply 内置清单（幂等）。
+	// 清单里镜像是 registry.cnit.local/longhornio/*，这里改指向中心仓 Harbor。
+	mfs := strings.ReplaceAll(longhornManifest, "registry.cnit.local/longhornio/", CentralRegistry+"/longhornio/")
+	fmt.Fprintf(log, "[基线] 下发 Longhorn 清单（%d KB）\n", len(mfs)/1024)
+	if err := applyManifests(ctx, cs, "longhorn-system", mfs); err != nil {
+		return fmt.Errorf("Longhorn 清单下发失败: %w", err)
+	}
+	fmt.Fprintln(log, "[基线] Longhorn 清单已应用")
+	// manager 启动时会自检 conversion webhook，webhook 未就绪就 fatal 形成死循环；
+	// 把 Longhorn CRD 的 conversion 策略置 None 来跳过自检（版本内升级不做自动转换）。
+	if err := disableLonghornConversionWebhook(ctx, cs, log); err != nil {
+		logf(log, "  [警告] 关闭 Longhorn conversion webhook 失败: %v", err)
+	}
+	return nil
+}
+
+// mysqlNamespace 找 MySQL 实际所在的命名空间：
+// 隔离环境里中间件在同一 ns；共享中间件模式下业务在 pess/tbos、数据库在 middleware。
+// 找不到时退回传入的 ns，让后续报错信息保持直观。
+func mysqlNamespace(ctx context.Context, cs *cluster.ClientSet, ns string) string {
+	cli := cs.K8sClient.ClientSet
+	hasMySQL := func(n string) bool {
+		_, err := cli.CoreV1().Pods(n).Get(ctx, "mysql-mysql-0", metav1.GetOptions{})
+		return err == nil
+	}
+	if hasMySQL(ns) {
+		return ns
+	}
+	if ns != "middleware" && hasMySQL("middleware") {
+		return "middleware"
+	}
+	return ns
+}
+
 func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, params map[string]string, log io.Writer) error {
 	switch key {
 	case "base":
-		// K8s 由「下发集群」（provision）安装；这里只做基线核对，不重复装集群。
-		// Longhorn 已独立成模板，不再混在底座里。
-		fmt.Fprintf(log, "[基线] K8s 底座由下发集群（provision）安装，集群内步骤跳过\n")
-		return nil
+		// K8s 由「下发集群」（provision / kk）安装；Longhorn 不在 kk 的 addons 里，
+		// 这里按模板名（K8s + Longhorn）把 Longhorn 清单补上，底座下发完就是完整底座。
+		fmt.Fprintf(log, "[基线] K8s 已由下发集群（provision）安装，这里补 Longhorn\n")
+		return applyLonghorn(ctx, cs, log)
 	case "longhorn":
-		// Longhorn 无官方 helm chart，直接 apply 内置清单（幂等）。
-		// 清单里镜像是 registry.cnit.local/longhornio/*，这里改指向中心仓 Harbor。
-		mfs := strings.ReplaceAll(longhornManifest, "registry.cnit.local/longhornio/", CentralRegistry+"/longhornio/")
-		fmt.Fprintf(log, "[基线] 下发 Longhorn 清单（%d KB）\n", len(mfs)/1024)
-		if err := applyManifests(ctx, cs, "longhorn-system", mfs); err != nil {
-			return fmt.Errorf("Longhorn 清单下发失败: %w", err)
-		}
-		fmt.Fprintln(log, "[基线] Longhorn 清单已应用")
-		// manager 启动时会自检 conversion webhook，webhook 未就绪就 fatal 形成死循环；
-		// 把 Longhorn CRD 的 conversion 策略置 None 来跳过自检（版本内升级不做自动转换）。
-		if err := disableLonghornConversionWebhook(ctx, cs, log); err != nil {
-			logf(log, "  [警告] 关闭 Longhorn conversion webhook 失败: %v", err)
-		}
-		return nil
+		return applyLonghorn(ctx, cs, log)
 	case "middleware":
 		db := strings.ToLower(strings.TrimSpace(params["db"]))
 		if db == "" {
@@ -352,13 +375,13 @@ func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, 
 		}
 		return applyManifests(ctx, cs, ns, mfs)
 	case "mysql-root-password":
-		return initMySQL(ctx, cs, ns, log)
+		return initMySQL(ctx, cs, mysqlNamespace(ctx, cs, ns), log)
 	case "init-databases":
-		return initDatabases(ctx, cs, ns, log)
+		return initDatabases(ctx, cs, mysqlNamespace(ctx, cs, ns), log)
 	case "tbos-ddl":
-		return applyTbosDDL(ctx, cs, ns, log)
+		return applyTbosDDL(ctx, cs, mysqlNamespace(ctx, cs, ns), log)
 	case "default-license":
-		return writeDefaultLicense(ctx, cs, ns, log)
+		return writeDefaultLicense(ctx, cs, mysqlNamespace(ctx, cs, ns), log)
 	case "rbac":
 		return applyManifests(ctx, cs, ns, rbacManifests(ns))
 	case "host-aliases":
