@@ -73,6 +73,13 @@ func ensureLocalStorageClass(ctx context.Context, cs *cluster.ClientSet) error {
 // PV 名与路径都带命名空间（避免 middleware 与 pess-test 等多环境互相占用同一批 PV），
 // 路径用宿主目录 /data/<comp>/<ns>/<node>，由 kubelet 在挂载时自动创建。
 func ensureLocalPVs(ctx context.Context, cs *cluster.ClientSet, ns, comp, size string, perNode int, log io.Writer) error {
+	return ensureLocalPVsWithSC(ctx, cs, ns, comp, comp, size, perNode, log)
+}
+
+// ensureLocalPVsWithSC 同 ensureLocalPVs，但 PV 名/路径用 nameComp、存储类用 scComp：
+// TDengine 的 data 和 log 是两套 PV，却共用同一个 chart 存储类（local-tdengine），
+// 名字前缀必须区分开，否则两套 PV 会重名。
+func ensureLocalPVsWithSC(ctx context.Context, cs *cluster.ClientSet, ns, nameComp, scComp, size string, perNode int, log io.Writer) error {
 	nodes, err := cs.K8sClient.ClientSet.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return err
@@ -82,7 +89,7 @@ func ensureLocalPVs(ctx context.Context, cs *cluster.ClientSet, ns, comp, size s
 		return fmt.Errorf("容量 %q 非法: %w", size, err)
 	}
 	// PV 用组件专属存储类，避免不同组件的 PV 被别的 PVC 抢绑
-	sc, err := ensureLocalStorageClassFor(ctx, cs, comp)
+	sc, err := ensureLocalStorageClassFor(ctx, cs, scComp)
 	if err != nil {
 		return fmt.Errorf("创建存储类 %s 失败: %w", sc, err)
 	}
@@ -90,15 +97,15 @@ func ensureLocalPVs(ctx context.Context, cs *cluster.ClientSet, ns, comp, size s
 	created := 0
 	for _, n := range nodes.Items {
 		for i := 0; i < perNode; i++ {
-			name := fmt.Sprintf("%s-%s-%s-%d", comp, ns, n.Name, i)
+			name := fmt.Sprintf("%s-%s-%s-%d", nameComp, ns, n.Name, i)
 			if _, err := cli.Get(ctx, name, metav1.GetOptions{}); err == nil {
 				continue
 			}
-			path := fmt.Sprintf("/data/%s/%s", comp, ns)
+			path := fmt.Sprintf("/data/%s/%s", nameComp, ns)
 			if perNode > 1 {
-				path = fmt.Sprintf("/data/%s/%s/%s-%d", comp, ns, n.Name, i)
+				path = fmt.Sprintf("/data/%s/%s/%s-%d", nameComp, ns, n.Name, i)
 			} else {
-				path = fmt.Sprintf("/data/%s/%s/%s", comp, ns, n.Name)
+				path = fmt.Sprintf("/data/%s/%s/%s", nameComp, ns, n.Name)
 			}
 			pv := &corev1.PersistentVolume{
 				ObjectMeta: metav1.ObjectMeta{Name: name},
@@ -134,7 +141,7 @@ func ensureLocalPVs(ctx context.Context, cs *cluster.ClientSet, ns, comp, size s
 		}
 	}
 	if log != nil {
-		logf(log, "  local-storage PV：%s 每节点 %d 个 %s（新建 %d）", comp, perNode, size, created)
+		logf(log, "  local-storage PV：%s 每节点 %d 个 %s（新建 %d，存储类 %s）", nameComp, perNode, size, created, sc)
 	}
 	return nil
 }

@@ -361,7 +361,7 @@ func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, 
 			if err := ensureLocalPVs(ctx, cs, ns, "kafka", "12Gi", 1, log); err != nil {
 				return fmt.Errorf("创建 kafka 本地 PV 失败: %w", err)
 			}
-			if err := installChart(ctx, cs, ns, "kafka", "middleware", "kafka", chartVersionOrDefault("middleware/kafka", "kafka", "0.1.0"), "", CentralRegistry+"/apecloud/kafka", log); err != nil {
+			if err := installChart(ctx, cs, ns, "kafka", "middleware", "kafka", chartVersionOrDefault("middleware/kafka", "kafka", "0.1.1"), "", CentralRegistry+"/apecloud/kafka", log); err != nil {
 				return fmt.Errorf("下发 kafka chart 失败: %w", err)
 			}
 			if err := ensureKafkaWritable(ctx, cs, ns, log); err != nil {

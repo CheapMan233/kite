@@ -279,6 +279,13 @@ func applyMiddleware(ctx context.Context, cs *cluster.ClientSet, ns, db string, 
 			logf(log, "  [警告] 创建 mysql 本地 PV 失败: %v", err)
 		}
 	}
+	// TDengine 的 data/log 两套 PVC 共用 local-tdengine 存储类
+	if err := ensureLocalPVsWithSC(ctx, cs, ns, "tdengine-data", "tdengine", "10Gi", 1, log); err != nil {
+		logf(log, "  [警告] 创建 tdengine-data 本地 PV 失败: %v", err)
+	}
+	if err := ensureLocalPVsWithSC(ctx, cs, ns, "tdengine-log", "tdengine", "5Gi", 1, log); err != nil {
+		logf(log, "  [警告] 创建 tdengine-log 本地 PV 失败: %v", err)
+	}
 	if err := applyManifests(ctx, cs, ns, manifests); err != nil {
 		return err
 	}
@@ -289,7 +296,7 @@ func applyMiddleware(ctx context.Context, cs *cluster.ClientSet, ns, db string, 
 	if err := ensureLocalPVs(ctx, cs, ns, "kafka", "12Gi", 1, log); err != nil {
 		logf(log, "  [警告] 创建 kafka 本地 PV 失败: %v", err)
 	}
-	if err := installChart(ctx, cs, ns, "kafka", "middleware", "kafka", chartVersionOrDefault("middleware/kafka", "kafka", "0.1.0"), "", CentralRegistry+"/apecloud/kafka", log); err != nil {
+	if err := installChart(ctx, cs, ns, "kafka", "middleware", "kafka", chartVersionOrDefault("middleware/kafka", "kafka", "0.1.1"), "", CentralRegistry+"/apecloud/kafka", log); err != nil {
 		return fmt.Errorf("下发 kafka chart 失败: %w", err)
 	}
 	if err := ensureKafkaWritable(ctx, cs, ns, log); err != nil {

@@ -477,8 +477,13 @@ func runOneStep(ctx context.Context, timeout time.Duration, cs *cluster.ClientSe
 			case "elasticsearch":
 				pv("elasticsearch", "10Gi")
 			case "tdengine":
-				pv("tdengine-data", "10Gi")
-				pv("tdengine-log", "10Gi")
+				// data/log 两套 PV 共用一个 chart 存储类（local-tdengine），PV 名前缀要区分
+				if err := ensureLocalPVsWithSC(stepCtx, cs, targetNS, "tdengine-data", "tdengine", "10Gi", 1, log); err != nil {
+					logf(log, "  [警告] 创建 tdengine-data 本地 PV 失败: %v", err)
+				}
+				if err := ensureLocalPVsWithSC(stepCtx, cs, targetNS, "tdengine-log", "tdengine", "10Gi", 1, log); err != nil {
+					logf(log, "  [警告] 创建 tdengine-log 本地 PV 失败: %v", err)
+				}
 			}
 		}
 		// 中间件 chart 的 step.Version 是 chart 版本，不是镜像 tag（业务 chart 才是镜像 tag）
@@ -610,7 +615,7 @@ func middlewareTemplateSteps(db string) []model.TemplateStep {
 			Params: map[string]string{"db": db},
 		})
 	}
-	out = append(out, model.TemplateStep{Type: "helm", Name: "kafka", Project: "middleware", Chart: "kafka", Version: "0.1.0"})
+	out = append(out, model.TemplateStep{Type: "helm", Name: "kafka", Project: "middleware", Chart: "kafka", Version: "0.1.1"})
 	out = append(out, model.TemplateStep{Type: "helm", Name: "redis", Project: "middleware", Chart: "redis", Version: "0.1.0"})
 	out = append(out, model.TemplateStep{Type: "helm", Name: "elasticsearch", Project: "middleware", Chart: "elasticsearch", Version: "0.1.1"})
 	out = append(out, model.TemplateStep{Type: "helm", Name: "tdengine", Project: "middleware", Chart: "tdengine", Version: "0.1.1"})
@@ -685,7 +690,7 @@ func seedMiddlewareTemplate() {
 		if s.Type == "builtin" && s.Builtin == "middleware-kafka" {
 			kafkaConverted = true
 			if !hasHelmKafka {
-				convertedSteps = append(convertedSteps, model.TemplateStep{Type: "helm", Name: "kafka", Project: "middleware", Chart: "kafka", Version: "0.1.0"})
+				convertedSteps = append(convertedSteps, model.TemplateStep{Type: "helm", Name: "kafka", Project: "middleware", Chart: "kafka", Version: "0.1.1"})
 				hasHelmKafka = true
 			}
 			continue
@@ -754,7 +759,7 @@ func migrateKafkaStep(tpl model.EnvironmentTemplate) {
 		if s.Type == "builtin" && s.Builtin == "middleware-kafka" {
 			changed = true
 			if !hasHelmKafka {
-				out = append(out, model.TemplateStep{Type: "helm", Name: "kafka", Project: "middleware", Chart: "kafka", Version: "0.1.0"})
+				out = append(out, model.TemplateStep{Type: "helm", Name: "kafka", Project: "middleware", Chart: "kafka", Version: "0.1.1"})
 				hasHelmKafka = true
 			}
 			continue
