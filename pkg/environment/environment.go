@@ -961,6 +961,11 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 	if _, isMap := loaded.Values["replicas"].(map[string]interface{}); !isMap {
 		values["replicas"] = 1
 	}
+	// 中间件 chart 的副本数要盖掉上面的「统一 1 副本」默认值：
+	// 共享形态 ES/TDengine 是 3 副本（隔离形态保持 1）。
+	if project == "middleware" && (chartName == "elasticsearch" || chartName == "tdengine") && !isIsolatedEnv(ctx) {
+		values["replicas"] = 3
+	}
 	imageValues := map[string]interface{}{}
 	// administration chart 的默认镜像仓库是宿主机本地 registry.cnit.local（不可用），
 	// 且需要 middleware 命名空间（其内建 Role 指向该 ns）。
