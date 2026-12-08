@@ -1,0 +1,87 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "mysql.fullname" . }}
+  namespace: {{ include "mysql.namespace" . }}
+  labels:
+    {{- include "mysql.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "mysql.fullname" . }}-headless
+  replicas: {{ .Values.replicas }}
+  {{- if .Values.updateStrategy }}
+  updateStrategy:
+    type: {{ .Values.updateStrategy }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app: {{ include "mysql.fullname" . }}
+  template:
+    metadata:
+      labels:
+        app: {{ include "mysql.fullname" . }}
+    spec:
+      terminationGracePeriodSeconds: 30
+      {{- if .Values.permFix.enabled }}
+      initContainers:
+      - name: fix-data-dir
+        image: {{ .Values.permFix.image }}
+        command:
+        - sh
+        - -c
+        - >-
+          rm -rf /var/lib/mysql/lost+found;
+          mkdir -p /var/lib/mysql;
+          chown -R mysql:mysql /var/lib/mysql
+        securityContext:
+          runAsUser: 0
+        volumeMounts:
+        - name: data
+          mountPath: /var/lib/mysql
+      {{- end }}
+      containers:
+      - name: mysql
+        image: "{{ .Values.image.registry }}/{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        args:
+          {{- toYaml .Values.args | nindent 10 }}
+        env:
+        - name: TZ
+          value: {{ .Values.timeZone | quote }}
+        - name: MYSQL_ROOT_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.auth.secretName }}
+              key: password
+        ports:
+        - name: mysql
+          containerPort: 3306
+        resources:
+          {{- toYaml .Values.resources | nindent 10 }}
+        readinessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - mysqladmin ping -h127.0.0.1 -uroot -p"$MYSQL_ROOT_PASSWORD" --silent
+          initialDelaySeconds: 20
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 6
+        volumeMounts:
+        - name: data
+          mountPath: /var/lib/mysql
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+      labels:
+        app: {{ include "mysql.fullname" . }}
+    spec:
+      accessModes:
+        - {{ .Values.persistence.accessMode }}
+      {{- if .Values.persistence.storageClass }}
+      storageClassName: {{ .Values.persistence.storageClass }}
+      {{- end }}
+      resources:
+        requests:
+          storage: {{ .Values.persistence.size }}
+      {{- /* 不要加 selector：静态 PV 没有这些 label，带了 PVC 永远 Pending */}}

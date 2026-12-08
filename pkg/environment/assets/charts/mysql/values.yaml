@@ -1,0 +1,60 @@
+# MySQL 5.7 单实例 StatefulSet（离线）
+# 定位：替代 KubeBlocks 的 mysql Cluster，直接起一个普通 StatefulSet，
+# 平台侧（ClusterOne）靠 <fullname>-0 这个 Pod 执行建库 / 重置 root 密码 / 写 DDL。
+
+# 命名空间：留空则用 helm --namespace（.Release.Namespace）
+namespace: ""
+
+# 资源名前缀：默认 mysql-mysql，Pod 名 mysql-mysql-0（平台步骤按这个名找 Pod）
+fullnameOverride: "mysql-mysql"
+
+# 副本数：普通 StatefulSet 不做主从复制，默认 1
+replicas: 1
+
+image:
+  registry: registry.cnit.local:5000
+  repository: apecloud/mysql
+  tag: "5.7.44"
+  pullPolicy: IfNotPresent
+
+# root 密码：写进 Secret（name=mysql-mysql-account-root，key=password），
+# 平台的重置/校验步骤会先读这个 Secret，再退回内置 cnit
+auth:
+  rootPassword: "cnit"
+  secretName: "mysql-mysql-account-root"
+
+# 时区：容器 TZ + mysqld --default-time-zone=SYSTEM（跟随容器时区，默认 Asia/Shanghai）
+timeZone: "Asia/Shanghai"
+
+# mysqld 启动参数
+args:
+  - --character-set-server=utf8mb4
+  - --collation-server=utf8mb4_general_ci
+  - --lower_case_table_names=1
+  - --default-time-zone=SYSTEM
+
+# 数据目录权限修复：
+# Longhorn / hostPath 卷首次挂载会带 root 拥有的 lost+found，mysqld 会直接拒绝启动，
+# 这里删掉 lost+found 并把 /var/lib/mysql 改成 mysql 用户可写。
+permFix:
+  enabled: true
+  image: registry.cnit.local:5000/kubesphereio/busybox:latest
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+  limits:
+    cpu: "2"
+    memory: 4Gi
+
+persistence:
+  storageClass: "local-storage"
+  size: 10Gi
+  accessMode: ReadWriteOnce
+
+service:
+  port: 3306
+
+# 单实例用 Recreate：滚动更新时新 Pod 会和旧 Pod 抢同一个数据目录
+updateStrategy: Recreate

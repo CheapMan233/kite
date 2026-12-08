@@ -1,0 +1,6 @@
+apiVersion: v2
+appVersion: 5.7.44
+description: MySQL 5.7 StatefulSet（离线、集群内直连，不依赖 KubeBlocks）
+name: mysql
+type: application
+version: 0.1.0
