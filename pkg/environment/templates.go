@@ -268,6 +268,11 @@ func applyMiddleware(ctx context.Context, cs *cluster.ClientSet, ns, db string, 
 	if err := ensureLocalPVs(ctx, cs, ns, "elasticsearch", "10Gi", 1, log); err != nil {
 		logf(log, "  [警告] 创建 elasticsearch 本地 PV 失败: %v", err)
 	}
+	// redis 的 PVC 显式用 local-storage：集群装过 Longhorn 后默认 SC 是 longhorn，
+	// 不写死就会走动态卷，隔离环境还要等 CSI 就绪
+	if err := ensureLocalPVs(ctx, cs, ns, "redis", "5Gi", 1, log); err != nil {
+		logf(log, "  [警告] 创建 redis 本地 PV 失败: %v", err)
+	}
 	if err := applyManifests(ctx, cs, ns, manifests); err != nil {
 		return err
 	}
@@ -616,7 +621,7 @@ spec:
           limits: {cpu: 200m, memory: 256Mi}
   volumeClaimTemplates:
   - metadata: {name: data}
-    spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 5Gi}}}
+    spec: {accessModes: [ReadWriteOnce], storageClassName: local-storage, resources: {requests: {storage: 5Gi}}}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -663,7 +668,7 @@ spec:
           limits: {cpu: 200m, memory: 256Mi}
   volumeClaimTemplates:
   - metadata: {name: data}
-    spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 5Gi}}}
+    spec: {accessModes: [ReadWriteOnce], storageClassName: local-storage, resources: {requests: {storage: 5Gi}}}
 ---
 apiVersion: v1
 kind: Service

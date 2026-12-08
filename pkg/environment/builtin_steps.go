@@ -384,6 +384,15 @@ func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, 
 				return fmt.Errorf("创建 elasticsearch 本地 PV 失败: %w", err)
 			}
 		}
+		if key == "middleware-redis" {
+			// redis 的 PVC 写了 storageClassName: local-storage，先把每节点的静态 PV 建出来
+			if err := ensureLocalStorageClass(ctx, cs); err != nil {
+				return fmt.Errorf("创建 local-storage 存储类失败: %w", err)
+			}
+			if err := ensureLocalPVs(ctx, cs, ns, "redis", "5Gi", 1, log); err != nil {
+				return fmt.Errorf("创建 redis 本地 PV 失败: %w", err)
+			}
+		}
 		mfs = replaceImageTag(mfs, comp.ImageRepos, params["version"])
 		// 清单里写死 storageClassName: longhorn-1，集群没有 Longhorn 时去掉，
 		// 让它落到集群默认 StorageClass（没有默认 SC 时 k8s 会明确报错，比 Pending 好排查）
