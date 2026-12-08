@@ -13,13 +13,15 @@ import (
 	"github.com/zxh326/kite/pkg/cluster"
 	"github.com/zxh326/kite/pkg/helmutil"
 	kregistry "github.com/zxh326/kite/pkg/registry"
+	chart "helm.sh/helm/v4/pkg/chart/v2"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer/yaml"
 	"k8s.io/client-go/dynamic"
-	chart "helm.sh/helm/v4/pkg/chart/v2"
 )
 
 //go:embed tbos-ddl.sql
@@ -60,10 +62,26 @@ type EnvironmentInfo struct {
 const (
 	LabelOwner = "clusterone.io/owner"
 	LabelApp   = "clusterone.io/app"
-	LabelStage = "clusterone.io/stage"
+	// LabelAppRaw 存未经 slug 化的原始模板名（label 值不允许中文/括号）
+	LabelAppRaw = "clusterone.io/app-name"
+	LabelStage  = "clusterone.io/stage"
 	// AnnotationProvisioning 下发进行中的标记；下发结束后删除
 	AnnotationProvisioning = "clusterone.io/provisioning"
 )
+
+// infraNamespaces 是基础设施命名空间：即使带 kite 写的标签也不出现在「环境」列表里，
+// 避免把 Longhorn / KubeBlocks / k8s 系统组件当成可卸载的业务环境。
+var infraNamespaces = map[string]bool{
+	"default":         true,
+	"kube-system":     true,
+	"kube-public":     true,
+	"kube-node-lease": true,
+	"kube-flannel":    true,
+	"kubekey-system":  true,
+	"longhorn-system": true,
+	"kb-system":       true,
+	"kube-apiserver":  true,
+}
 
 // 环境生命周期状态机：provisioning → active ⇄ degraded → deleting
 const (
@@ -96,6 +114,29 @@ type EnvMeta struct {
 }
 
 // EnsureEnvMeta 建命名空间（不存在则建）并写入标签与「下发中」标记。
+// slugLabel 把任意字符串转成合法 label 值：仅保留 [A-Za-z0-9._-]，首尾裁掉非字母数字，
+// 超长截断到 63 字符。空串退化为 "app"。
+func slugLabel(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+			b.WriteRune(r)
+		case r == ' ' || r == '(' || r == ')' || r == '/' || r == '（' || r == '）':
+			b.WriteRune('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-._")
+	if len(out) > 63 {
+		out = out[:63]
+	}
+	out = strings.Trim(out, "-._")
+	if out == "" {
+		return "app"
+	}
+	return out
+}
+
 func EnsureEnvMeta(ctx context.Context, cs *cluster.ClientSet, ns string, m EnvMeta) error {
 	if err := createNamespace(ctx, cs, ns); err != nil {
 		return err
@@ -108,17 +149,23 @@ func EnsureEnvMeta(ctx context.Context, cs *cluster.ClientSet, ns string, m EnvM
 	if cur.Labels == nil {
 		cur.Labels = map[string]string{}
 	}
+	if cur.Annotations == nil {
+		cur.Annotations = map[string]string{}
+	}
 	if m.Owner != "" {
 		cur.Labels[LabelOwner] = m.Owner
 	}
 	if m.App != "" {
-		cur.Labels[LabelApp] = m.App
+		// 模板名可能含中文/括号（如「中间件（MySQL/TiDB）」），label 值必须是
+		// 字母数字/-/_/. 且首尾为字母数字，这里做一次 slug 化，原始值放 annotation。
+		// 只在标签为空时写入：模板多步骤下发时，后续步骤不会把首个步骤（或模板名）覆盖掉。
+		if cur.Labels[LabelApp] == "" {
+			cur.Labels[LabelApp] = slugLabel(m.App)
+			cur.Annotations[LabelAppRaw] = m.App
+		}
 	}
 	if m.Stage != "" {
 		cur.Labels[LabelStage] = m.Stage
-	}
-	if cur.Annotations == nil {
-		cur.Annotations = map[string]string{}
 	}
 	cur.Annotations[AnnotationProvisioning] = "true"
 	_, err = cli.CoreV1().Namespaces().Update(ctx, cur, metav1.UpdateOptions{})
@@ -265,7 +312,8 @@ func ListEnvironmentPods(ctx context.Context, cs *cluster.ClientSet, ns string) 
 	return out, nil
 }
 
-// ListEnvironments 列出集群里所有 pess-* 隔离环境及 pod 就绪状态。
+// ListEnvironments 列出由 kite 下发过的命名空间（pess-* 隔离环境，以及模板下发到的// middleware / tbos / 自定义命名空间——只要命名空间上有 kite 写的标签），
+// 这样「页面能下发」的环境在页面上也能被卸载。
 func ListEnvironments(ctx context.Context, cs *cluster.ClientSet) ([]EnvironmentInfo, error) {
 	cli := cs.K8sClient.ClientSet
 	nsList, err := cli.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
@@ -275,7 +323,13 @@ func ListEnvironments(ctx context.Context, cs *cluster.ClientSet) ([]Environment
 	var out []EnvironmentInfo
 	nodeIP := clusterNodeIP(ctx, cs)
 	for _, ns := range nsList.Items {
-		if !strings.HasPrefix(ns.Name, "pess-") {
+		// 基础设施命名空间不当作可卸载的「环境」
+		if infraNamespaces[ns.Name] {
+			continue
+		}
+		managed := strings.HasPrefix(ns.Name, "pess-") ||
+			ns.Labels[LabelApp] != "" || ns.Labels[LabelOwner] != "" || ns.Labels[LabelStage] != ""
+		if !managed {
 			continue
 		}
 		pods, err := cli.CoreV1().Pods(ns.Name).List(ctx, metav1.ListOptions{})
@@ -318,13 +372,132 @@ func ListEnvironments(ctx context.Context, cs *cluster.ClientSet) ([]Environment
 	return out, nil
 }
 
-// DeleteEnvironment 删除一套隔离环境（整个 namespace）。
+// DeleteEnvironment 删除一套环境：整个命名空间 + 它的 PVC/PV/Longhorn 卷。
+// name 可以是带命名空间的（middleware / tbos / pess-test），也兼容只给环境名（自动补 pess- 前缀）。
+// 只做 K8s 资源清理；节点上的宿主目录（local PV 的 /data/...）随 PV 删除后不再被引用，
+// 需要彻底删盘请配合节点清理（见返回值里的统计）。
 func DeleteEnvironment(ctx context.Context, cs *cluster.ClientSet, name string) error {
-	ns := "pess-" + name
-	if err := cs.K8sClient.ClientSet.CoreV1().Namespaces().Delete(ctx, ns, metav1.DeleteOptions{}); err != nil {
+	ns := strings.TrimSpace(name)
+	if ns == "" {
+		return fmt.Errorf("环境名不能为空")
+	}
+	cli := cs.K8sClient.ClientSet
+	if _, err := cli.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{}); err != nil {
+		// 兼容老口径：只传 demo1 等价 pess-demo1
+		ns = "pess-" + ns
+		if _, err2 := cli.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{}); err2 != nil {
+			return fmt.Errorf("命名空间 %s 不存在: %w", name, err)
+		}
+	}
+	// 先记下该命名空间占用的 PV，命名空间删完再清 PV 与 Longhorn 卷，避免它们的
+	// claimRef 指向已消失的 PVC 而长期停在 Released。
+	var vols []string
+	if pvcs, err := cli.CoreV1().PersistentVolumeClaims(ns).List(ctx, metav1.ListOptions{}); err == nil {
+		for _, pvc := range pvcs.Items {
+			if b := pvc.Spec.VolumeName; b != "" {
+				vols = append(vols, b)
+			}
+		}
+	}
+	if err := cli.CoreV1().Namespaces().Delete(ctx, ns, metav1.DeleteOptions{}); err != nil {
 		return fmt.Errorf("删除 namespace %s 失败: %w", ns, err)
 	}
+	// 等待命名空间真正删掉（最多 5 分钟），期间不动 PV，避免 pod 还在挂载
+	for i := 0; i < 150; i++ {
+		if _, err := cli.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{}); err != nil && k8serrors.IsNotFound(err) {
+			break
+		}
+		time.Sleep(2 * time.Second)
+	}
+	// 清理 PV 与对应的 Longhorn 卷（Local/Longhorn 两种都按 volumeHandle/hostPath 兜底删），
+	// 同时清掉 local/hostPath PV 在节点上的宿主目录（/data/...），避免删完 PV 后数据变孤儿。
+	for _, pvName := range vols {
+		pv, err := cli.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
+		if err != nil {
+			continue
+		}
+		if h := pv.Spec.CSI; h != nil && h.VolumeHandle != "" {
+			_ = deleteLonghornVolume(ctx, cs, h.VolumeHandle)
+		}
+		// hostPath / local 两种 PV 都指向节点上的 /data/... 目录
+		hostPath := ""
+		if pv.Spec.HostPath != nil {
+			hostPath = pv.Spec.HostPath.Path
+		} else if pv.Spec.Local != nil {
+			hostPath = pv.Spec.Local.Path
+		}
+		if hostPath != "" {
+			_ = cleanupNodeDir(ctx, cs, hostPath)
+		}
+		_ = cli.CoreV1().PersistentVolumes().Delete(ctx, pvName, metav1.DeleteOptions{})
+	}
 	return nil
+}
+
+// cleanupNodeDir 在 PV 所在节点上删掉宿主目录：起一个一次性 Job 把 /data 挂进去执行 rm -rf。
+// 只允许清理 /data/ 下的路径，避免误删。
+func cleanupNodeDir(ctx context.Context, cs *cluster.ClientSet, hostPath string) error {
+	p := strings.TrimSpace(hostPath)
+	if !strings.HasPrefix(p, "/data/") || strings.Contains(p, "..") {
+		return fmt.Errorf("拒绝清理非 /data 下路径: %s", p)
+	}
+	rel := strings.TrimPrefix(p, "/data/")
+	cli := cs.K8sClient.ClientSet
+	// 找到路径所在节点：遍历 PV 的 nodeAffinity 不可靠（这里按路径名匹配节点名兜底）。
+	// 直接用 hostPath /data 挂载 + 删除相对路径，Job 由 hostPath 所在节点调度；
+	// 用 nodeAffinity 保证只在任意一个节点跑（/data 是三节点共有的同名目录，
+	// 但每个节点的目录独立，所以必须对每个 Ready 节点各跑一次）。
+	nodes, err := cli.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	name := "cleanup-" + strings.ToLower(slugLabel(strings.ReplaceAll(rel, "/", "-")))
+	if len(name) > 60 {
+		name = name[:60]
+	}
+	for _, n := range nodes.Items {
+		jobName := name + "-" + n.Name
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: "kube-system"},
+			Spec: batchv1.JobSpec{
+				TTLSecondsAfterFinished: ptrInt32(60),
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						NodeSelector:  map[string]string{"kubernetes.io/hostname": n.Name},
+						RestartPolicy: corev1.RestartPolicyNever,
+						Containers: []corev1.Container{{
+							Name:    "cleanup",
+							Image:   CentralRegistry + "/kubesphereio/busybox:latest",
+							Command: []string{"sh", "-c", "rm -rf /hostdata/" + rel + " && echo cleaned"},
+							VolumeMounts: []corev1.VolumeMount{{
+								Name: "hostdata", MountPath: "/hostdata",
+							}},
+						}},
+						Volumes: []corev1.Volume{{
+							Name: "hostdata",
+							VolumeSource: corev1.VolumeSource{
+								HostPath: &corev1.HostPathVolumeSource{Path: "/data"},
+							},
+						}},
+					},
+				},
+			},
+		}
+		_, _ = cli.BatchV1().Jobs("kube-system").Create(ctx, job, metav1.CreateOptions{})
+	}
+	return nil
+}
+
+func ptrInt32(v int32) *int32 { return &v }
+
+// deleteLonghornVolume 尽力删除 Longhorn 卷（CR 不在或已删都视为成功）。
+func deleteLonghornVolume(ctx context.Context, cs *cluster.ClientSet, name string) error {
+	dyn, err := dynamic.NewForConfig(cs.K8sClient.Configuration)
+	if err != nil {
+		return err
+	}
+	gvr := schema.GroupVersionResource{Group: "longhorn.io", Version: "v1beta2", Resource: "volumes"}
+	return dyn.Resource(gvr).Namespace("longhorn-system").Delete(ctx, name, metav1.DeleteOptions{})
 }
 
 // Stack 定义一个可复用的下发栈（模板的落地单元）：
@@ -441,6 +614,8 @@ func applyManifests(ctx context.Context, cs *cluster.ClientSet, ns, yamls string
 	if err != nil {
 		return err
 	}
+	// Windows 上维护的 YAML 可能是 CRLF，先统一成 LF，否则 "\n---\n" 切不开多文档
+	yamls = strings.ReplaceAll(yamls, "\r\n", "\n")
 	dec := yaml.NewDecodingSerializer(unstructured.UnstructuredJSONScheme)
 	for _, doc := range strings.Split(yamls, "\n---\n") {
 		doc = strings.TrimSpace(doc)
@@ -449,7 +624,14 @@ func applyManifests(ctx context.Context, cs *cluster.ClientSet, ns, yamls string
 		}
 		obj := &unstructured.Unstructured{}
 		if _, _, err := dec.Decode([]byte(doc), nil, obj); err != nil {
+			// 纯注释/空文档（"---\n# xx\n---"）decode 会报 Kind 缺失，直接跳过
+			if strings.Contains(err.Error(), "Kind") && strings.Contains(err.Error(), "missing") {
+				continue
+			}
 			return fmt.Errorf("解析 YAML 失败: %w", err)
+		}
+		if obj.GetKind() == "" {
+			continue
 		}
 		if obj.GetNamespace() == "" {
 			obj.SetNamespace(ns)
@@ -457,7 +639,8 @@ func applyManifests(ctx context.Context, cs *cluster.ClientSet, ns, yamls string
 		gvr := gvrFor(obj)
 		applyOpts := metav1.ApplyOptions{FieldManager: "clusterone", Force: true}
 		var err error
-		if obj.GetKind() == "ClusterRole" || obj.GetKind() == "ClusterRoleBinding" {
+		// 集群级资源不能带 namespace 路径，否则会拼出 namespaces/x/namespaces/y 这种非法路径
+		if clusterScopedKind(obj.GetKind()) {
 			_, err = dyn.Resource(gvr).Apply(ctx, obj.GetName(), obj, applyOpts)
 		} else {
 			_, err = dyn.Resource(gvr).Namespace(obj.GetNamespace()).Apply(ctx, obj.GetName(), obj, applyOpts)
@@ -469,10 +652,32 @@ func applyManifests(ctx context.Context, cs *cluster.ClientSet, ns, yamls string
 	return nil
 }
 
+// clusterScopedKind 判断是否集群级资源（apply 时不能带 namespace）。
+func clusterScopedKind(kind string) bool {
+	switch kind {
+	case "Namespace", "ClusterRole", "ClusterRoleBinding", "CustomResourceDefinition",
+		"PriorityClass", "StorageClass", "PersistentVolume", "Node", "IngressClass",
+		"MutatingWebhookConfiguration", "ValidatingWebhookConfiguration", "APIService",
+		// KubeBlocks 的集群级 CR
+		"Addon", "ComponentDefinition", "ClusterDefinition", "ComponentVersion",
+		"Configuration", "ConfigurationConstraint", "BackupRepo", "StorageProvider":
+		return true
+	}
+	return false
+}
+
 // gvrFor 根据 kind 推断 GVR（内置模板只用少数几种资源）。
 func gvrFor(obj *unstructured.Unstructured) schema.GroupVersionResource {
 	gv := obj.GroupVersionKind().GroupVersion()
 	switch obj.GetKind() {
+	case "CustomResourceDefinition":
+		return gv.WithResource("customresourcedefinitions")
+	case "PriorityClass":
+		return gv.WithResource("priorityclasses")
+	case "StorageClass":
+		return gv.WithResource("storageclasses")
+	case "IngressClass":
+		return gv.WithResource("ingressclasses")
 	case "ClusterRole", "ClusterRoleBinding":
 		return gv.WithResource(strings.ToLower(obj.GetKind()) + "s")
 	case "StatefulSet":
@@ -499,11 +704,90 @@ func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, proje
 	if err != nil {
 		return err
 	}
-	if err := applyManifests(ctx, cs, ns, stripNodePorts(manifest)); err != nil {
+	normal, hooks := splitHookDocs(stripNodePorts(manifest))
+	// CRD 必须先落地，否则同 chart 里依赖这些 CRD 的 CR（如 kubeblocks 的 addon）会 apply 失败
+	crds, rest := splitCRDDocs(normal)
+	if isIsolatedEnv(ctx) {
+		// 单副本隔离环境统一 Recreate：滚动更新会短暂起两个 Pod，auth 这类服务启动时
+		// 两实例同时跑 DB 迁移会撞 Duplicate entry，直接起不来。
+		rest = withRecreateStrategy(rest)
+	}
+	if strings.TrimSpace(crds) != "" {
+		if err := applyManifests(ctx, cs, ns, crds); err != nil {
+			return fmt.Errorf("apply %s CRD 失败: %w", release, err)
+		}
+		time.Sleep(3 * time.Second)
+	}
+	if err := applyManifests(ctx, cs, ns, rest); err != nil {
 		return fmt.Errorf("apply %s 失败: %w", release, err)
+	}
+	if strings.TrimSpace(hooks) != "" {
+		// hook 资源（如 kubeblocks 的 addon）依赖同 chart 里的 CRD，CRD 落地需要时间，
+		// 这里带重试 apply，避免 CRD 未注册就 apply hook 直接失败。
+		var herr error
+		for i := 0; i < 30; i++ {
+			if herr = applyManifests(ctx, cs, ns, hooks); herr == nil {
+				break
+			}
+			time.Sleep(4 * time.Second)
+		}
+		if herr != nil {
+			return fmt.Errorf("apply %s hooks 失败: %w", release, herr)
+		}
 	}
 	logf(log, "  ok %s/%s", project, chartName)
 	return nil
+}
+
+// withRecreateStrategy 给清单里的每个 Deployment 补 strategy: Recreate（单副本隔离环境用）。
+func withRecreateStrategy(manifest string) string {
+	docs := strings.Split(manifest, "\n---\n")
+	for i, d := range docs {
+		if !strings.Contains(d, "kind: Deployment") || strings.Contains(d, "strategy:") {
+			continue
+		}
+		lines := strings.Split(d, "\n")
+		for j, l := range lines {
+			if strings.TrimSpace(l) == "spec:" {
+				lines = append(lines[:j+1], append([]string{"  strategy: {type: Recreate}"}, lines[j+1:]...)...)
+				break
+			}
+		}
+		docs[i] = strings.Join(lines, "\n")
+	}
+	return strings.Join(docs, "\n---\n")
+}
+
+// splitCRDDocs 把普通资源按 CustomResourceDefinition 与非 CRD 拆开，保证 CRD 先创建。
+func splitCRDDocs(manifest string) (crds, rest string) {
+	var c, r []string
+	for _, doc := range strings.Split(manifest, "\n---\n") {
+		if strings.TrimSpace(doc) == "" {
+			continue
+		}
+		if strings.Contains(doc, "kind: CustomResourceDefinition") {
+			c = append(c, doc)
+			continue
+		}
+		r = append(r, doc)
+	}
+	return strings.Join(c, "\n---\n"), strings.Join(r, "\n---\n")
+}
+
+// splitHookDocs 把渲染结果按 helm hook 注解拆成「普通资源」和「hook 资源」两部分。
+func splitHookDocs(manifest string) (normal, hooks string) {
+	var n, h []string
+	for _, doc := range strings.Split(manifest, "\n---\n") {
+		if strings.TrimSpace(doc) == "" {
+			continue
+		}
+		if strings.Contains(doc, "helm.sh/hook") {
+			h = append(h, doc)
+			continue
+		}
+		n = append(n, doc)
+	}
+	return strings.Join(n, "\n---\n"), strings.Join(h, "\n---\n")
 }
 
 // renderChart 只渲染不落库：下发与「下发前资源预估」共用同一套 values，
@@ -588,6 +872,56 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 		if aff := kafkaNodeAffinity(ctx, cs); len(aff) > 0 {
 			values["nodeAffinity"] = aff
 		}
+		// 隔离环境是单套环境：Kafka 只起 1 个 controller（combined），副本/ISR 都是 1。
+		// 共享 middleware 仍按 3 节点现场（3 controller）下发。
+		replicas, rf, minISR := 3, 3, 2
+		if isIsolatedEnv(ctx) {
+			replicas, rf, minISR = 1, 1, 1
+		}
+		values["kafka"] = map[string]interface{}{
+			"fullnameOverride": "kafka-kafka",
+			"kraft": map[string]interface{}{
+				"enabled":                true,
+				"clusterId":              "",
+				"controllerQuorumVoters": "",
+			},
+			"extraConfig": fmt.Sprintf("default.replication.factor=%d\n"+
+				"offsets.topic.replication.factor=%d\n"+
+				"transaction.state.log.replication.factor=%d\n"+
+				"transaction.state.log.min.isr=%d\n"+
+				"min.insync.replicas=%d\n"+
+				"log.retention.hours=48\n"+
+				"log.retention.bytes=5368709120\n"+
+				"log.segment.bytes=1073741824\n"+
+				"log.cleanup.policy=delete\n"+
+				"allow.everyone.if.no.acl.found=true\n", rf, rf, rf, minISR, minISR),
+			"controller": map[string]interface{}{
+				"replicaCount":   replicas,
+				"minId":          0,
+				"controllerOnly": false,
+				"extraConfig":    "metadata.log.dir=/bitnami/kafka/metadata\n",
+				"persistence": map[string]interface{}{
+					"enabled":      true,
+					"storageClass": "local-storage",
+					"mountPath":    "/bitnami/kafka",
+					"size":         "12Gi",
+				},
+				"logPersistence": map[string]interface{}{"enabled": false},
+				"resources": map[string]interface{}{
+					"requests": map[string]interface{}{"cpu": "300m", "memory": "768Mi"},
+					"limits":   map[string]interface{}{"cpu": "1", "memory": "1536Mi"},
+				},
+			},
+			"broker": map[string]interface{}{
+				"replicaCount": 0,
+				"minId":        100,
+			},
+		}
+	}
+	// 业务（pess/tbos）的中间件地址统一用环境变量注入：隔离环境里中间件就在本命名空间，
+	// 既没有 <x>.middleware 命名空间，也没有 redis 哨兵，靠 env 把地址改过来（不动 chart 模板）。
+	if project == "pess" || project == "tbos" {
+		mergeChartEnv(values, loaded.Values["env"], serviceEnv())
 	}
 	// 有的 chart（如 tidb）把 replicas 定义成 map（replicas.pd/tikv/tidb），
 	// 统一塞 replicas: 1 会让模板渲染直接失败，这种情况不覆盖。
@@ -603,7 +937,13 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 		_ = createNamespace(ctx, cs, "middleware")
 	}
 	if imageRepo != "" {
-		imageValues["repository"] = imageRepo
+		if idx := strings.LastIndex(imageRepo, "/"); idx > 0 {
+			imageValues["registry"] = imageRepo[:idx]
+			imageValues["repository"] = imageRepo[idx+1:]
+		} else {
+			// 只给了仓库域名（如 192.168.173.21）：覆盖 registry，repository 保留 chart 默认
+			imageValues["registry"] = imageRepo
+		}
 	}
 	if imageVersion != "" {
 		imageValues["tag"] = imageVersion
@@ -621,13 +961,6 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 	if len(imageValues) > 0 {
 		values["image"] = imageValues
 	}
-	// TBOS 系 chart 的 env 默认指向 TiDB（tidb-tidb.middleware:4000），本方案用 KubeBlocks MySQL，
-	// 端口必须改成 3306；其余 REDIS/KAFKA 地址由 hostAliases 解析，保持 chart 默认即可
-	if project == "tbos" {
-		values["env"] = map[string]interface{}{
-			"MYSQL_ADDR": "mysql-mysql:3306",
-		}
-	}
 	// 统一用 helm template 渲染、剔除 nodePort 行后再 apply：
 	// chart 里写死的 nodePort（80/6080/27481…）与 ClusterIP 类型冲突或超出合法区间，不能直接提交给 API Server
 	rel, err := helmutil.InstallRelease(ctx, cfg, loaded, values, helmutil.InstallReleaseOptions{
@@ -639,7 +972,74 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 	if err != nil || rel == nil || rel.Manifest == "" {
 		return "", nil, fmt.Errorf("渲染 %s 失败: %v", release, err)
 	}
-	return rel.Manifest, values, nil
+	manifest := rel.Manifest
+	if chartName == "administration" {
+		// administration 的模板只用 image.repository 拼镜像（忽略 registry），渲染出来是
+		// `image: "administration:<tag>"`，节点会当 docker.io/library/administration 去拉；
+		// 这里按渲染结果兜底补中心仓前缀（连引号一起匹配，避免留下半个引号）。
+		re := regexp.MustCompile(`image:\s*"?administration:([^"\s]+)"?`)
+		manifest = re.ReplaceAllString(manifest, "image: "+CentralRegistry+"/pess/administration:$1")
+	}
+	return manifest, values, nil
+}
+
+// isolatedEnvKey 标记「单命名空间隔离环境」：副本一律 1、不需要 redis 哨兵、
+// 业务通过环境变量直连本命名空间的中间件（与 173.2 现场的 chart env 键名保持一致）。
+type isolatedEnvKey struct{}
+
+// withIsolatedEnv 标记后续渲染/下发按隔离环境处理（只影响副本数与中间件地址注入）。
+func withIsolatedEnv(ctx context.Context) context.Context {
+	return context.WithValue(ctx, isolatedEnvKey{}, true)
+}
+
+func isIsolatedEnv(ctx context.Context) bool {
+	v, _ := ctx.Value(isolatedEnvKey{}).(bool)
+	return v
+}
+
+// serviceEnv 是注入给业务的中间件地址：隔离环境里中间件就在同一个命名空间。
+func serviceEnv() map[string]string {
+	return map[string]string{
+		"MYSQL_ADDR":           "mysql-mysql:3306",
+		"REDIS_ADDR":           "redis:6379",
+		"REDIS_PASSWORD":       "cnit",
+		"REDIS_SENTINEL_ADDRS": "redis-sentinel:26379",
+		"KAFKA_ADDR":           "kafka-kafka:9092",
+	}
+}
+
+// mergeChartEnv 把中间件地址合并进 chart 的 env：
+// pess 系 chart 的 env 是 [{name,value}] 列表，tbos 系是 map，两种都按原结构改写。
+func mergeChartEnv(values map[string]interface{}, defaultEnv interface{}, want map[string]string) {
+	switch env := defaultEnv.(type) {
+	case []interface{}:
+		out := make([]interface{}, 0, len(env)+len(want))
+		seen := map[string]bool{}
+		for _, item := range env {
+			m, ok := item.(map[string]interface{})
+			if !ok {
+				out = append(out, item)
+				continue
+			}
+			name, _ := m["name"].(string)
+			if v, ok := want[name]; ok {
+				m["value"] = v
+				seen[name] = true
+			}
+			out = append(out, m)
+		}
+		for k, v := range want {
+			if !seen[k] {
+				out = append(out, map[string]interface{}{"name": k, "value": v})
+			}
+		}
+		values["env"] = out
+	case map[string]interface{}:
+		for k, v := range want {
+			env[k] = v
+		}
+		values["env"] = env
+	}
 }
 
 // rewriteChartRefs 重写 chart 模板与默认值：registry.cnit.local → 中心仓；pess-bob → 当前 ns。
@@ -741,7 +1141,8 @@ func resolveImageVersion(ref string) string {
 	return kregistry.NewRegistry().LatestImageVersion(ctx, parts[0], parts[1])
 }
 
-func rewriteMap(v interface{}, ns string) interface{} {	switch x := v.(type) {
+func rewriteMap(v interface{}, ns string) interface{} {
+	switch x := v.(type) {
 	case map[string]interface{}:
 		out := make(map[string]interface{}, len(x))
 		for k, vv := range x {

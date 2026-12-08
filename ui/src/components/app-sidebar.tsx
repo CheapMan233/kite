@@ -148,7 +148,8 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   const isEnvDelivery =
     location.pathname === '/environments' ||
     location.pathname.startsWith('/environments/') ||
-    location.pathname === '/offline-bundle'
+    location.pathname === '/offline-bundle' ||
+    location.pathname === '/baselines'
 
   // Handle menu item click on mobile - close sidebar
   const handleMenuItemClick = () => {
@@ -306,6 +307,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
                 { url: '/environments?section=scripts', label: '脚本管理', Icon: FileCode2 },
                 { url: '/environments?section=tasks', label: '工单管理', Icon: ClipboardList },
                 { url: '/offline-bundle', label: '离线包构建', Icon: Package },
+                { url: '/baselines', label: '基线管理', Icon: Layers },
               ].map(({ url, label, Icon }) => (
                 <SidebarMenuItem key={url}>
                   <SidebarMenuButton tooltip={label} asChild isActive={isActive(url)}>

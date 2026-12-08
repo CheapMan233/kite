@@ -60,9 +60,14 @@ var (
 func scanImages(manifest string) []string {
 	seen := map[string]bool{}
 	var out []string
+	validImage := regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/-]*(:[a-zA-Z0-9._-]+)?$`)
 	add := func(ref string) {
 		ref = strings.TrimSpace(ref)
 		if ref == "" || seen[ref] {
+			return
+		}
+		// 渲染结果里的配置文本（如 values 中的 type:/minLength:/description:）不是镜像，跳过
+		if !validImage.MatchString(ref) {
 			return
 		}
 		seen[ref] = true
@@ -94,6 +99,8 @@ func scanImages(manifest string) []string {
 
 // splitImageRef 拆分 host/ns/name:tag 为 (project, repo, tag)。
 // 中心仓只支持一层 project，所以 project 取路径第一段，其余作为 repo。
+// 外部 registry 前缀（quay.io/docker.io/ghcr.io/registry.k8s.io）会先被跳过，
+// 否则会拿 host 名当 Harbor 项目名。
 func splitImageRef(ref string) (project, repo, tag string, ok bool) {
 	ref = strings.TrimPrefix(ref, CentralRegistry+"/")
 	ref = strings.TrimPrefix(ref, LocalRegistry+"/")
@@ -105,6 +112,13 @@ func splitImageRef(ref string) (project, repo, tag string, ok bool) {
 	parts := strings.SplitN(ref, "/", 2)
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return "", "", "", false
+	}
+	if strings.Contains(parts[0], ".") || strings.Contains(parts[0], ":") || parts[0] == "localhost" {
+		ref = parts[1]
+		parts = strings.SplitN(ref, "/", 2)
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			return "", "", "", false
+		}
 	}
 	return parts[0], parts[1], tag, true
 }

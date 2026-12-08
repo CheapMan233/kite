@@ -41,11 +41,21 @@ func syncMenus(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Wri
 	}
 
 	podName := ""
-	for i := 0; i < 30; i++ {
+	// 等 auth 真正 Ready（刚滚动重启时 Running 但还没起 HTTP，直接 POST 会 EOF）
+	for i := 0; i < 60; i++ {
 		pods, err := cs.K8sClient.ClientSet.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/name=auth"})
 		if err == nil {
 			for _, p := range pods.Items {
-				if p.Status.Phase == corev1.PodRunning {
+				if p.Status.Phase != corev1.PodRunning {
+					continue
+				}
+				ready := true
+				for _, c := range p.Status.Conditions {
+					if c.Type == corev1.PodReady && c.Status != corev1.ConditionTrue {
+						ready = false
+					}
+				}
+				if ready {
 					podName = p.Name
 					break
 				}
@@ -104,16 +114,38 @@ func syncMenus(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Wri
 		return
 	}
 	target := fmt.Sprintf("http://127.0.0.1:%d%s", localPort, u.Path)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(spec.Body))
-	if err != nil {
+	client := &http.Client{Timeout: 30 * time.Second}
+	var lastErr error
+	status := 0
+	// auth 刚起来时 8000 端口/路由可能还没就绪，POST 会 EOF 或 502，重试几次
+	for i := 0; i < 8; i++ {
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(spec.Body))
+		if err != nil {
+			return
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			lastErr = err
+			status = 0
+		} else {
+			status = resp.StatusCode
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			lastErr = nil
+			if status < 500 {
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+	}
+	if lastErr != nil {
+		logf(log, "  警告: 菜单同步请求失败: %v", lastErr)
 		return
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(httpReq)
-	if err != nil {
-		logf(log, "  警告: 菜单同步请求失败: %v", err)
-		return
-	}
-	defer resp.Body.Close()
-	logf(log, "  菜单同步完成: HTTP %d", resp.StatusCode)
+	logf(log, "  菜单同步完成: HTTP %d", status)
 }

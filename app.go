@@ -8,6 +8,7 @@ import (
 	"github.com/zxh326/kite/internal"
 	"github.com/zxh326/kite/pkg/cluster"
 	"github.com/zxh326/kite/pkg/common"
+	"github.com/zxh326/kite/pkg/environment"
 	"github.com/zxh326/kite/pkg/middleware"
 	"github.com/zxh326/kite/pkg/model"
 	"github.com/zxh326/kite/pkg/rbac"
@@ -25,12 +26,18 @@ func initializeApp(ctx context.Context) (*cluster.ClusterManager, error) {
 	}
 
 	model.InitDB()
+	// 上次进程残留的「下发任务」标记为中断（进程已不在，不能假装还在跑）
+	cluster.MarkInterruptedProvisionTasks()
 	if _, err := model.GetGeneralSetting(); err != nil {
 		klog.Warningf("Failed to load general setting: %v", err)
 	}
 
 	rbac.InitRBAC()
 	templates.InitTemplates()
+	// 导出内置清单（longhorn/CRD）到 /data/clusterone/assets，供「新建基线」自动收集资产
+	if err := environment.ExportBaselineAssets(); err != nil {
+		klog.Warningf("Failed to export baseline assets: %v", err)
+	}
 	internal.LoadConfigFromFile(common.ConfigFilePath)
 	if common.ConfigFilePath == "" {
 		internal.LoadConfigFromEnv()

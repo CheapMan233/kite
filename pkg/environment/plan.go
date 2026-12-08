@@ -43,8 +43,8 @@ type PlanStep struct {
 
 // PlanResult 下发前的资源预估结果。
 type PlanResult struct {
-	Namespace string     `json:"namespace"`
-	Steps     []PlanStep `json:"steps"`
+	Namespace string        `json:"namespace"`
+	Steps     []PlanStep    `json:"steps"`
 	Total     ResourceUsage `json:"total"`
 	Cluster   struct {
 		AllocatableCPU    float64 `json:"allocatableCpu"`

@@ -107,6 +107,7 @@ func InitDB() {
 		EnvironmentTemplate{},
 		EnvScript{},
 		DeployTask{},
+		ProvisionTask{},
 		ExportTask{},
 		RegistrySnapshot{},
 	}
@@ -116,6 +117,12 @@ func InitDB() {
 			panic("failed to migrate database: " + err.Error())
 		}
 	}
+	// 进程重启后，之前正在跑的工单已随进程消失，不可能再更新状态；
+	// 把它们标成中断，避免页面上永远显示 running（僵尸任务）。
+	DB.Model(&DeployTask{}).Where("status = ?", "running").
+		Updates(map[string]interface{}{"status": "failed", "log": gorm.Expr("log || ?", "\n[服务重启] 任务被中断")})
+	DB.Model(&ProvisionTask{}).Where("status = ?", "running").
+		Updates(map[string]interface{}{"status": "failed"})
 	sqldb, err := DB.DB()
 	if err == nil {
 		sqldb.SetMaxOpenConns(common.DBMaxOpenConns)

@@ -178,6 +178,11 @@ if dpkg --audit | grep -q .; then
   dpkg --audit
   exit 1
 fi
+# Longhorn 需要 iscsid 常驻：装了但没启动会让 longhorn-manager/引擎报不健康
+if command -v iscsid >/dev/null 2>&1; then
+  systemctl enable --now iscsid >/dev/null 2>&1 || true
+  echo "iscsid: $(systemctl is-active iscsid 2>/dev/null)"
+fi
 echo "deb 依赖安装完成"
 `
 }

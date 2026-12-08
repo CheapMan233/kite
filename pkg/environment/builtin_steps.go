@@ -2,33 +2,62 @@ package environment
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/zxh326/kite/pkg/cluster"
 	"github.com/zxh326/kite/pkg/model"
+	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apiextensionsclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
 )
+
+// longhornManifest 是 Longhorn 的部署清单（来自 k8s-deploy 的 assets/manifests/longhorn.yaml）。
+// Longhorn 没有官方 helm chart，统一用清单 apply，作为独立基线。
+//
+//go:embed assets/longhorn.yaml
+var longhornManifest string
+
+// kubeblocksCRDs 是 KubeBlocks 的完整 CRD 包（来自 k8s-deploy 的 kubeblocks_crds.yaml）。
+// chart 里不含 addons.extensions.kubeblocks.io 等 CRD，必须先单独 apply，否则 chart 的
+// addon 资源会因 CRD 未注册而失败。仅 MySQL 方案（KubeBlocks）需要，TiDB 不用。
+//
+//go:embed assets/kubeblocks_crds.yaml
+var kubeblocksCRDs string
+
+// tidbOperatorCRDs 是 TiDB Operator 的 CRD 包（来自 k8s-deploy 的 tidb-operator-crds/crds.yaml）。
+// tidb-operator chart 不自带 CRD，必须先 apply，否则 tidb chart 的 TidbCluster 会失败。
+//
+//go:embed assets/tidb_operator_crds.yaml
+var tidbOperatorCRDs string
 
 // 内置动作的名字（模板步骤展示用）。
 var builtinStepNames = map[string]string{
-	"middleware":          "下发中间件（MySQL/ES/Kafka/Redis/TDengine）",
-	"middleware-mysql":          "数据库（TiDB/MySQL）",
-	"middleware-kafka":          "Kafka（KubeBlocks）",
-	"middleware-redis":          "Redis 单实例 + 哨兵",
-	"middleware-elasticsearch":  "Elasticsearch",
-	"middleware-tdengine":       "TDengine",
-	"mysql-root-password": "重置 MySQL root 密码",
-	"init-databases":      "建业务库与 yjtbos 用户",
-	"tbos-ddl":            "TBOS 库表初始化",
-	"default-license":     "写入默认 license",
-	"rbac":                "下发 RBAC",
-	"kafka-topics":        "Kafka topic 预建",
-	"host-aliases":        "注入中间件 hostAliases",
-	"expose-ports":        "暴露 web-client / web 端口",
-	"restart-deployments": "重启业务 Deployment",
-	"sync-menus":          "同步菜单到 auth",
+	"longhorn":                 "Longhorn 分布式存储（清单 apply）",
+	"middleware":               "下发中间件（MySQL/ES/Kafka/Redis/TDengine）",
+	"middleware-mysql":         "数据库（TiDB/MySQL）",
+	"middleware-kafka":         "Kafka（chart，combined）",
+	"middleware-redis":         "Redis 主从",
+	"middleware-elasticsearch": "Elasticsearch",
+	"middleware-tdengine":      "TDengine",
+	"mysql-root-password":      "重置 MySQL root 密码",
+	"init-databases":           "建业务库与 yjtbos 用户",
+	"tbos-ddl":                 "TBOS 库表初始化",
+	"default-license":          "写入默认 license",
+	"rbac":                     "下发 RBAC",
+	"kafka-topics":             "Kafka topic 预建",
+	"host-aliases":             "注入中间件 hostAliases",
+	"expose-ports":             "暴露 web-client / web 端口",
+	"restart-deployments":      "重启业务 Deployment",
+	"sync-menus":               "同步菜单到 auth",
 }
 
 // builtinPreKeys 只依赖中间件、不碰业务 Pod/Service 的动作，排在业务 Helm 之前：
@@ -44,7 +73,7 @@ var builtinPreKeys = []string{
 
 // builtinPostKeys 依赖业务 Deployment/Service/Pod 的动作，只能排在业务 Helm 之后。
 // default-license 放在最后：base.license 表由 auth 服务启动时自己建
-//（init-databases.sh 只建空库、不含建表），等前面步骤把服务都拉起来、表确实存在后再写。
+// （init-databases.sh 只建空库、不含建表），等前面步骤把服务都拉起来、表确实存在后再写。
 var builtinPostKeys = []string{
 	"host-aliases",
 	"expose-ports",
@@ -78,10 +107,188 @@ func builtinPostSteps() []model.TemplateStep {
 }
 
 // runBuiltinStep 执行一个内置动作。params 是模板步骤上配置的参数（如中间件的 db=mysql|tidb）。
+// disableLonghornConversionWebhook 把 Longhorn 的 CRD conversion 策略置为 None。
+// manager 启动时会等 conversion webhook 就绪，webhook 在 manager 自己里面时就会死锁：
+// 自检失败 → fatal → 重启 → 自检失败。置 None 后 manager 直接启动，Longhorn 功能不受影响
+// （代价是 CRD 版本之间的自动转换不生效，当前只有一个版本，无影响）。
+func disableLonghornConversionWebhook(ctx context.Context, cs *cluster.ClientSet, log io.Writer) error {
+	cli, err := apiextensionsclient.NewForConfig(cs.K8sClient.Configuration)
+	if err != nil {
+		return err
+	}
+	list, err := cli.ApiextensionsV1().CustomResourceDefinitions().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	patched := 0
+	for i := range list.Items {
+		crd := &list.Items[i]
+		if !strings.HasSuffix(crd.Name, ".longhorn.io") {
+			continue
+		}
+		if crd.Spec.Conversion == nil || crd.Spec.Conversion.Strategy == apiextensionsv1.NoneConverter {
+			continue
+		}
+		crd.Spec.Conversion = &apiextensionsv1.CustomResourceConversion{Strategy: apiextensionsv1.NoneConverter}
+		if _, err := cli.ApiextensionsV1().CustomResourceDefinitions().Update(ctx, crd, metav1.UpdateOptions{}); err != nil {
+			return fmt.Errorf("更新 CRD %s 失败: %w", crd.Name, err)
+		}
+		patched++
+	}
+	fmt.Fprintf(log, "[基线] 已关闭 Longhorn CRD conversion webhook（%d 个）\n", patched)
+	return nil
+}
+
+// hasStorageClass 判断集群是否有指定 StorageClass。
+func hasStorageClass(ctx context.Context, cs *cluster.ClientSet, name string) bool {
+	_, err := cs.K8sClient.ClientSet.StorageV1().StorageClasses().Get(ctx, name, metav1.GetOptions{})
+	return err == nil
+}
+
+// addonReady 判断 KubeBlocks 是否已有 addon（Cluster CR 引用的 componentDef 来自 addon）。
+func addonReady(ctx context.Context, cs *cluster.ClientSet) bool {
+	dyn, err := dynamic.NewForConfig(cs.K8sClient.Configuration)
+	if err != nil {
+		return false
+	}
+	gvr := schema.GroupVersionResource{Group: "extensions.kubeblocks.io", Version: "v1alpha1", Resource: "addons"}
+	l, err := dyn.Resource(gvr).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return false
+	}
+	return len(l.Items) > 0
+}
+
+// installKubeBlocksChart 安装 KubeBlocks chart；onlyHooks=true 时只重放 chart 的 hook 资源
+// （addon 定义在 hook 里，operator 装好但 addon 缺失时用它补齐）。
+func installKubeBlocksChart(ctx context.Context, cs *cluster.ClientSet, log io.Writer, onlyHooks bool) error {
+	if !onlyHooks {
+		return installChart(ctx, cs, "kb-system", "kubeblocks", "middleware", "kubeblocks", "1.0.2", "", CentralRegistry, log)
+	}
+	manifest, err := renderChart(ctx, cs, "kb-system", "kubeblocks", "middleware", "kubeblocks", "1.0.2", "", CentralRegistry, log)
+	if err != nil {
+		return err
+	}
+	// addon 是 chart 里 templates/addons/*.yaml 的普通资源（不带 helm hook），
+	// 这里按 kind: Addon 过滤后单独 apply，补齐缺失的 addon。
+	var docs []string
+	for _, doc := range strings.Split(stripNodePorts(manifest), "\n---\n") {
+		if strings.Contains(doc, "kind: Addon\n") {
+			docs = append(docs, doc)
+		}
+	}
+	if len(docs) == 0 {
+		return fmt.Errorf("chart 里没有找到 Addon 定义")
+	}
+	if err := applyManifests(ctx, cs, "kb-system", strings.Join(docs, "\n---\n")); err != nil {
+		return fmt.Errorf("apply KubeBlocks addon 失败: %w", err)
+	}
+	logf(log, "  KubeBlocks addon 已补齐（%d 个）", len(docs))
+	return nil
+}
+
+// mirrorApecloudImages 把 workload 里 docker.io/apecloud、apecloud/ 前缀的镜像改到中心仓。
+func mirrorApecloudImages(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
+	rewrite := func(img string) (string, bool) {
+		prefix := CentralRegistry + "/"
+		switch {
+		case strings.HasPrefix(img, "apecloud/"):
+			return prefix + img, true
+		case strings.HasPrefix(img, "docker.io/apecloud/"):
+			return prefix + strings.TrimPrefix(img, "docker.io/"), true
+		}
+		return img, false
+	}
+	patchOf := func(name string, cs []corev1.Container) ([]byte, bool) {
+		var items []string
+		for i := range cs {
+			if img, ok := rewrite(cs[i].Image); ok {
+				items = append(items, fmt.Sprintf(`{"name":%q,"image":%q}`, cs[i].Name, img))
+				logf(log, "  镜像改中心仓: %s:%s", name, img)
+			}
+		}
+		if len(items) == 0 {
+			return nil, false
+		}
+		return []byte(fmt.Sprintf(`{"spec":{"template":{"spec":{"containers":[%s]}}}}`, strings.Join(items, ","))), true
+	}
+	deps, err := cs.K8sClient.ClientSet.AppsV1().Deployments(ns).List(ctx, metav1.ListOptions{})
+	if err == nil {
+		for i := range deps.Items {
+			d := &deps.Items[i]
+			if patch, ok := patchOf(d.Name, d.Spec.Template.Spec.Containers); ok {
+				_, _ = cs.K8sClient.ClientSet.AppsV1().Deployments(ns).Patch(ctx, d.Name, types.StrategicMergePatchType, patch, metav1.PatchOptions{})
+			}
+		}
+	}
+	stss, err := cs.K8sClient.ClientSet.AppsV1().StatefulSets(ns).List(ctx, metav1.ListOptions{})
+	if err == nil {
+		for i := range stss.Items {
+			s := &stss.Items[i]
+			if patch, ok := patchOf(s.Name, s.Spec.Template.Spec.Containers); ok {
+				_, _ = cs.K8sClient.ClientSet.AppsV1().StatefulSets(ns).Patch(ctx, s.Name, types.StrategicMergePatchType, patch, metav1.PatchOptions{})
+			}
+		}
+	}
+	return nil
+}
+
+// ensureKubeBlocks 确保 KubeBlocks operator 已安装（仅 MySQL 方案需要；TiDB 方案不装）。
+func ensureKubeBlocks(ctx context.Context, cs *cluster.ClientSet, log io.Writer) error {
+	const gv = "apps.kubeblocks.io/v1"
+	if _, err := cs.K8sClient.ClientSet.Discovery().ServerResourcesForGroupVersion(gv); err == nil {
+		// operator 已装，但 addon（componentDef）可能没落地：addon 定义在 chart 的 hook 里
+		if addonReady(ctx, cs) {
+			return nil
+		}
+		logf(log, "  KubeBlocks 已安装但缺少 addon，重新应用 chart 补齐…")
+		return installKubeBlocksChart(ctx, cs, log, true)
+	}
+	logf(log, "  未检测到 KubeBlocks，先安装 operator（kb-system）…")
+	if err := createNamespace(ctx, cs, "kb-system"); err != nil {
+		return fmt.Errorf("创建 kb-system 命名空间失败: %w", err)
+	}
+	// 先铺 CRD（chart 不含 addons 等 CRD），否则 chart 的 addon 资源 apply 会失败
+	logf(log, "  apply KubeBlocks CRD（%d KB）…", len(kubeblocksCRDs)/1024)
+	if err := applyManifests(ctx, cs, "", kubeblocksCRDs); err != nil {
+		return fmt.Errorf("apply KubeBlocks CRD 失败: %w", err)
+	}
+	time.Sleep(5 * time.Second)
+	if err := installKubeBlocksChart(ctx, cs, log, false); err != nil {
+		return fmt.Errorf("安装 KubeBlocks 失败: %w", err)
+	}
+	for i := 0; i < 60; i++ {
+		if _, err := cs.K8sClient.ClientSet.Discovery().ServerResourcesForGroupVersion(gv); err == nil {
+			logf(log, "  KubeBlocks CRD 已就绪")
+			return nil
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return fmt.Errorf("KubeBlocks CRD 超时未就绪")
+}
+
 func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, params map[string]string, log io.Writer) error {
 	switch key {
 	case "base":
-		return fmt.Errorf("基础底座由离线包 install.sh 安装（K8s + Longhorn），不支持在集群内下发")
+		// K8s 由「下发集群」（provision）安装；这里只做基线核对，不重复装集群。
+		// Longhorn 已独立成模板，不再混在底座里。
+		fmt.Fprintf(log, "[基线] K8s 底座由下发集群（provision）安装，集群内步骤跳过\n")
+		return nil
+	case "longhorn":
+		// Longhorn 无官方 helm chart，直接 apply 内置清单（幂等）。
+		// 清单里镜像是 registry.cnit.local/longhornio/*，这里改指向中心仓 Harbor。
+		mfs := strings.ReplaceAll(longhornManifest, "registry.cnit.local/longhornio/", CentralRegistry+"/longhornio/")
+		fmt.Fprintf(log, "[基线] 下发 Longhorn 清单（%d KB）\n", len(mfs)/1024)
+		if err := applyManifests(ctx, cs, "longhorn-system", mfs); err != nil {
+			return fmt.Errorf("Longhorn 清单下发失败: %w", err)
+		}
+		fmt.Fprintln(log, "[基线] Longhorn 清单已应用")
+		// manager 启动时会自检 conversion webhook，webhook 未就绪就 fatal 形成死循环；
+		// 把 Longhorn CRD 的 conversion 策略置 None 来跳过自检（版本内升级不做自动转换）。
+		if err := disableLonghornConversionWebhook(ctx, cs, log); err != nil {
+			logf(log, "  [警告] 关闭 Longhorn conversion webhook 失败: %v", err)
+		}
+		return nil
 	case "middleware":
 		db := strings.ToLower(strings.TrimSpace(params["db"]))
 		if db == "" {
@@ -93,15 +300,56 @@ func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, 
 		if !ok {
 			return fmt.Errorf("未知的中间件组件: %s", key)
 		}
+		// 数据库：db=tidb 走 TiDB Operator；其余下发普通 MySQL StatefulSet（不依赖 KubeBlocks）。
 		if key == "middleware-mysql" {
 			db := strings.ToLower(strings.TrimSpace(params["db"]))
 			if db == "tidb" {
-				logf(log, "  数据库类型: TiDB（跳过 KubeBlocks MySQL）")
+				logf(log, "  数据库类型: TiDB（不依赖 KubeBlocks）")
 				return installTiDB(ctx, cs, ns, log)
 			}
+			// 不 return：继续走下面的通用清单下发（版本覆盖 + 存储类兜底）
+			logf(log, "  数据库类型: MySQL（StatefulSet，不依赖 KubeBlocks）")
+		} else if key == "middleware-kafka" {
+			// Kafka 走 helm chart（与 k8s-deploy 的 assets/charts/kafka 一致，combined 拓扑）。
+			logf(log, "  Kafka 使用 chart 方式下发（deploy 同款 values，combined 拓扑）")
+			if err := ensureLocalStorageClass(ctx, cs); err != nil {
+				return fmt.Errorf("创建 local-storage 存储类失败: %w", err)
+			}
+			// combined 模式：3 个 controller 同时充当 broker，每节点 1 块 12Gi 本地盘
+			if err := ensureLocalPVs(ctx, cs, ns, "kafka", "12Gi", 1, log); err != nil {
+				return fmt.Errorf("创建 kafka 本地 PV 失败: %w", err)
+			}
+			if err := installChart(ctx, cs, ns, "kafka", "middleware", "kafka", chartVersionOrDefault("middleware/kafka", "kafka", "0.1.0"), "", CentralRegistry+"/apecloud/kafka", log); err != nil {
+				return fmt.Errorf("下发 kafka chart 失败: %w", err)
+			}
+			if err := ensureKafkaWritable(ctx, cs, ns, log); err != nil {
+				logf(log, "  [警告] 修正 kafka 数据目录权限失败: %v", err)
+			}
+			return mirrorApecloudImages(ctx, cs, ns, log)
 		}
 		mfs := selectDocs(middlewareManifests(ns), comp.Objects)
+		if isIsolatedEnv(ctx) {
+			// 隔离环境单副本（组件步骤也会被单独点/被模板重复下发，这里再压一次）
+			mfs = singleReplicaManifests(mfs)
+		}
+		// Elasticsearch 用本地盘（每节点一块 10Gi），三副本各落一棵节点，
+		// 不再依赖 Longhorn 的副本调度（三节点小盘 + 多卷时容易调度失败）。
+		if key == "middleware-elasticsearch" {
+			if err := ensureLocalStorageClass(ctx, cs); err != nil {
+				return fmt.Errorf("创建 local-storage 存储类失败: %w", err)
+			}
+			if err := ensureLocalPVs(ctx, cs, ns, "elasticsearch", "10Gi", 1, log); err != nil {
+				return fmt.Errorf("创建 elasticsearch 本地 PV 失败: %w", err)
+			}
+		}
 		mfs = replaceImageTag(mfs, comp.ImageRepos, params["version"])
+		// 清单里写死 storageClassName: longhorn-1，集群没有 Longhorn 时去掉，
+		// 让它落到集群默认 StorageClass（没有默认 SC 时 k8s 会明确报错，比 Pending 好排查）
+		if !hasStorageClass(ctx, cs, "longhorn-1") {
+			mfs = strings.ReplaceAll(mfs, "        storageClassName: longhorn-1\n", "")
+			mfs = strings.ReplaceAll(mfs, "storageClassName: longhorn-1", "")
+			logf(log, "  未检测到 StorageClass longhorn-1，改用集群默认存储类")
+		}
 		return applyManifests(ctx, cs, ns, mfs)
 	case "mysql-root-password":
 		return initMySQL(ctx, cs, ns, log)

@@ -8,16 +8,20 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
+	"github.com/zxh326/kite/pkg/baseline"
 	"github.com/zxh326/kite/pkg/cluster"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/remotecommand"
 	"sigs.k8s.io/yaml"
@@ -77,11 +81,43 @@ var tbosCharts = []chartSpec{
 	{release: "web", project: "tbos", chart: "web"},
 }
 
-// middlewareManifests 返回中间件 YAML（镜像全部指向中心仓）。
-// 覆盖 TDengine（StatefulSet）+ Redis（Deployment）。MySQL/Kafka/ES 由 KubeBlocks
-// 集群对象承载，后续按中心仓补齐其 cluster 模板。
+// middlewareManifests 返回中间件 YAML（镜像全部指向中心仓）：
+// MySQL（普通 StatefulSet：mysql-mysql:3306）、ES（StatefulSet 3 副本 + 本地盘）、
+// Redis（master + replica）、TDengine（StatefulSet）。
+// db=tidb 时 MySQL 清单会被去掉、改由 TiDB Operator 下发；Kafka 走 helm chart，不在清单里。
 func middlewareManifests(ns string) string {
 	return rewriteManifest(strings.ReplaceAll(middlewareTpl, "__NS__", ns), ns)
+}
+
+// singleReplicaManifests 把中间件清单压成单副本（隔离环境用）：
+// ES 3→1 且 discovery 改 single-node，TDengine 3→1，redis replica 2→1。
+// 共享 middleware 仍用原清单（多副本）。
+func singleReplicaManifests(m string) string {
+	m = strings.ReplaceAll(m, "replicas: 3", "replicas: 1")
+	m = strings.ReplaceAll(m, "replicas: 2", "replicas: 1")
+	// ES 的 discovery.type 是 `- {name: discovery.type, value: multi-node}` 这种内联写法
+	m = strings.ReplaceAll(m, "{name: discovery.type, value: multi-node}", "{name: discovery.type, value: single-node}")
+	// single-node 下不需要引导三个 master，留着会让 ES 一直等不存在的节点
+	return dropLinesContaining(m, "discovery.seed_hosts", "cluster.initial_master_nodes")
+}
+
+// dropLinesContaining 删掉包含任一关键字的整行（用于按形态精简 YAML）。
+func dropLinesContaining(m string, needles ...string) string {
+	lines := strings.Split(m, "\n")
+	out := make([]string, 0, len(lines))
+	for _, l := range lines {
+		skip := false
+		for _, n := range needles {
+			if strings.Contains(l, n) {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			out = append(out, l)
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 // stripDoc 从多文档 YAML 里去掉匹配 kind + name 的那一段（用于按数据库类型取舍 mysql Cluster）。
@@ -94,6 +130,18 @@ func stripDoc(manifest, kind, name string) string {
 		out = append(out, d)
 	}
 	return strings.Join(out, "\n---")
+}
+
+// stripMySQLDocs 去掉 MySQL 的清单（StatefulSet + 两个 Service），用于 db=tidb 时避免两套库并存。
+func stripMySQLDocs(manifest string) string {
+	for _, ref := range [][2]string{
+		{"StatefulSet", "mysql-mysql"},
+		{"Service", "mysql-mysql"},
+		{"Service", "mysql-mysql-headless"},
+	} {
+		manifest = stripDoc(manifest, ref[0], ref[1])
+	}
+	return manifest
 }
 
 // selectDocs 只保留 kind + name 命中的文档（中间件按组件拆成独立步骤用）。
@@ -151,14 +199,16 @@ type middlewareComponent struct {
 
 // 中间件组件拆分：每个组件的对象与原先合并下发时完全一致，只是变成可单独增删/排序的步骤。
 var middlewareComponents = []middlewareComponent{
-	{"middleware-mysql", "MySQL（KubeBlocks）", [][2]string{{"Cluster", "mysql"}}, nil},
-	{"middleware-kafka", "Kafka（KubeBlocks）", [][2]string{{"Cluster", "kafka"}, {"Service", "kafka"}}, nil},
-	// 隔离环境用「单实例 Redis + 哨兵」：Redis 本身单实例，但 TBOS 的 tRPC 配置通过
-	// redis-sentinel:26379 做服务发现（REDIS_SENTINEL_ADDRS），所以哨兵必须保留。
-	{"middleware-redis", "Redis 单实例 + 哨兵", [][2]string{
-		{"Deployment", "redis"}, {"Service", "redis"},
-		{"ConfigMap", "redis-sentinel-config"},
-		{"Deployment", "redis-sentinel"}, {"Service", "redis-sentinel"},
+	{"middleware-mysql", "数据库（MySQL/TiDB）", [][2]string{
+		{"StatefulSet", "mysql-mysql"}, {"Service", "mysql-mysql"}, {"Service", "mysql-mysql-headless"},
+	}, []string{"apecloud/mysql"}},
+	{"middleware-kafka", "Kafka（chart，combined）", nil, nil},
+	// Redis 主从 + 哨兵：业务通过哨兵发现主库（REDIS_SENTINEL_ADDRS），隔离环境也保留 1 个哨兵。
+	{"middleware-redis", "Redis 主从 + 哨兵", [][2]string{
+		{"StatefulSet", "redis-master"}, {"Service", "redis-master"}, {"Service", "redis-master-headless"},
+		{"StatefulSet", "redis-replica"}, {"Service", "redis-replica-headless"},
+		{"Service", "redis"},
+		{"ConfigMap", "redis-sentinel-config"}, {"Deployment", "redis-sentinel"}, {"Service", "redis-sentinel"},
 	}, []string{"bitnamilegacy/redis", "bitnamilegacy/redis-sentinel"}},
 	{"middleware-elasticsearch", "Elasticsearch", [][2]string{
 		{"Service", "elasticsearch"}, {"StatefulSet", "elasticsearch"},
@@ -191,15 +241,28 @@ func middlewareComponentByKey(key string) (middlewareComponent, bool) {
 	return middlewareComponent{}, false
 }
 
-// applyMiddleware 下发中间件。db=mysql 用 KubeBlocks MySQL Cluster；
-// db=tidb 则去掉 mysql Cluster，改为下发 tidb-operator + tidb（TiDB Operator 纳管）。
+// applyMiddleware 下发中间件。db=tidb 走 TiDB Operator；其余下发普通 MySQL StatefulSet
+// （不再依赖 KubeBlocks，单隔离环境不需要 operator + addon + 一堆旁路镜像）。
+// 合并步骤（builtin=middleware）要等价于各组件单独下发：ES 的本地盘 PV、Kafka 的 chart 都得在这里补齐，
+// 否则 ES 只剩 node1 那块老 PV 能绑（es-1/es-2 Pending）、Kafka 根本不存在。
 func applyMiddleware(ctx context.Context, cs *cluster.ClientSet, ns, db string, log io.Writer) error {
 	manifests := middlewareManifests(ns)
 	if db == "tidb" {
-		manifests = stripDoc(manifests, "Cluster", "mysql")
-		logf(log, "  数据库类型: TiDB（跳过 KubeBlocks MySQL）")
+		manifests = stripMySQLDocs(manifests)
+		logf(log, "  数据库类型: TiDB（不依赖 KubeBlocks）")
 	} else {
-		logf(log, "  数据库类型: MySQL（KubeBlocks）")
+		logf(log, "  数据库类型: MySQL（StatefulSet，不依赖 KubeBlocks）")
+	}
+	// 隔离环境只有一套：ES/TDengine/redis 副本都压到 1，ES 用 single-node（否则 1 副本等不到
+	// 另外两个 master 起不来），Kafka 也在渲染时按单 broker 处理。
+	ctx = withIsolatedEnv(ctx)
+	manifests = singleReplicaManifests(manifests)
+	// ES 用静态本地盘：每节点一块 10Gi，三副本各落一棵节点
+	if err := ensureLocalStorageClass(ctx, cs); err != nil {
+		logf(log, "  [警告] 创建 local-storage 存储类失败: %v", err)
+	}
+	if err := ensureLocalPVs(ctx, cs, ns, "elasticsearch", "10Gi", 1, log); err != nil {
+		logf(log, "  [警告] 创建 elasticsearch 本地 PV 失败: %v", err)
 	}
 	if err := applyManifests(ctx, cs, ns, manifests); err != nil {
 		return err
@@ -207,17 +270,225 @@ func applyMiddleware(ctx context.Context, cs *cluster.ClientSet, ns, db string, 
 	if db == "tidb" {
 		return installTiDB(ctx, cs, ns, log)
 	}
-	return nil
+	// Kafka 走 chart（与 middleware-kafka 步骤一致）
+	if err := ensureLocalPVs(ctx, cs, ns, "kafka", "12Gi", 1, log); err != nil {
+		logf(log, "  [警告] 创建 kafka 本地 PV 失败: %v", err)
+	}
+	if err := installChart(ctx, cs, ns, "kafka", "middleware", "kafka", chartVersionOrDefault("middleware/kafka", "kafka", "0.1.0"), "", CentralRegistry+"/apecloud/kafka", log); err != nil {
+		return fmt.Errorf("下发 kafka chart 失败: %w", err)
+	}
+	if err := ensureKafkaWritable(ctx, cs, ns, log); err != nil {
+		logf(log, "  [警告] 修正 kafka 数据目录权限失败: %v", err)
+	}
+	return mirrorApecloudImages(ctx, cs, ns, log)
+}
+
+// ensureKafkaWritable 给 chart 下发的 Kafka StatefulSet 补一个 root initContainer：
+// 本地盘 PV（hostPath）由 kubelet 以 root 创建，bitnami 镜像以 uid 1001 运行，
+// 入口脚本 mkdir /bitnami/kafka/config 会直接 Permission denied，必须先把挂载点 chown 过去。
+// fsGroup 对 hostPath 卷不生效，所以只能靠 initContainer。
+func ensureKafkaWritable(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
+	const stsName = "kafka-kafka-controller"
+	api := cs.K8sClient.ClientSet.AppsV1().StatefulSets(ns)
+	// chart 刚 apply 完时 StatefulSet 还在被 controller 改（加 status/默认值），
+	// 直接 Update 会撞 "the object has been modified"，这里重取重试。
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		sts, err := api.Get(ctx, stsName, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return err
+		}
+		found := false
+		for _, c := range sts.Spec.Template.Spec.InitContainers {
+			if c.Name == "fix-data-dir" {
+				found = true
+				break
+			}
+		}
+		if found {
+			return nil
+		}
+		root := int64(0)
+		fix := corev1.Container{
+			Name:            "fix-data-dir",
+			Image:           CentralRegistry + "/kubesphereio/busybox:latest",
+			Command:         []string{"sh", "-c", "chown -R 1001:1001 /bitnami/kafka"},
+			SecurityContext: &corev1.SecurityContext{RunAsUser: &root},
+			VolumeMounts:    []corev1.VolumeMount{{Name: "data", MountPath: "/bitnami/kafka"}},
+		}
+		sts.Spec.Template.Spec.InitContainers = append(
+			[]corev1.Container{fix}, sts.Spec.Template.Spec.InitContainers...)
+		if _, err := api.Update(ctx, sts, metav1.UpdateOptions{}); err != nil {
+			lastErr = err
+			time.Sleep(time.Second)
+			continue
+		}
+		logf(log, "  已给 kafka 补 fix-data-dir（本地盘 chown 1001）")
+		return nil
+	}
+	return lastErr
+}
+
+// chartVersionOrDefault 优先用「当前生效基线」里记录的 chart 版本，回退到默认值。
+// 这样在页面把 middlewar/<x> 基线回退后，下发就会用旧 chart。
+func chartVersionOrDefault(baselineKind, chart, def string) string {
+	if v := baseline.EffectiveChartVersion(baselineKind, chart); v != "" {
+		return v
+	}
+	return def
 }
 
 // installTiDB 下发 TiDB Operator 与 TiDB 集群。
 func installTiDB(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
-	if err := installChart(ctx, cs, ns, "tidb-operator", "middleware", "tidb-operator", "v1-canary", "", "", log); err != nil {
+	// tidb-operator chart 不自带 CRD，先 apply（否则 tidb chart 的 TidbCluster 会 404）
+	if err := applyManifests(ctx, cs, "", tidbOperatorCRDs); err != nil {
+		return fmt.Errorf("apply TiDB Operator CRD 失败: %w", err)
+	}
+	time.Sleep(3 * time.Second)
+	opVer := chartVersionOrDefault("middleware/mysql", "tidb-operator", "v1-canary")
+	tidbVer := chartVersionOrDefault("middleware/mysql", "tidb", "0.1.0")
+	if err := installChart(ctx, cs, ns, "tidb-operator", "middleware", "tidb-operator", opVer, "", CentralRegistry+"/pingcap", log); err != nil {
 		return fmt.Errorf("下发 tidb-operator 失败: %w", err)
 	}
-	if err := installChart(ctx, cs, ns, "tidb", "middleware", "tidb", "0.1.0", "", "", log); err != nil {
+	if err := mirrorPingcapImages(ctx, cs, ns, log); err != nil {
+		logf(log, "  [警告] 改写 tidb-operator 镜像仓库失败: %v", err)
+	}
+	if err := installChart(ctx, cs, ns, "tidb", "middleware", "tidb", tidbVer, "", CentralRegistry+"/pingcap", log); err != nil {
 		return fmt.Errorf("下发 tidb 失败: %w", err)
 	}
+	if err := mirrorPingcapImages(ctx, cs, ns, log); err != nil {
+		logf(log, "  [警告] 改写 tidb 镜像仓库失败: %v", err)
+	}
+	if err := patchTiDBCluster(ctx, cs, ns, log); err != nil {
+		logf(log, "  [警告] 修正 TidbCluster 镜像/存储类失败: %v", err)
+	}
+	// 业务配置（TBOS/PESS）里数据库地址写死成 mysql-mysql:3306，
+	// TiDB 的 Service 叫 mysql，这里补一个同名别名 Service，避免业务连不上。
+	if err := ensureMySQLAliasService(ctx, cs, ns); err != nil {
+		logf(log, "  [警告] 创建 mysql-mysql 别名 Service 失败: %v", err)
+	}
+	return nil
+}
+
+// ensureMySQLAliasService 创建 mysql-mysql Service（3306 → TiDB 4000），与业务侧写死的 mysql-mysql:3306 对齐。
+func ensureMySQLAliasService(ctx context.Context, cs *cluster.ClientSet, ns string) error {
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "mysql-mysql", Namespace: ns},
+		Spec: corev1.ServiceSpec{
+			Selector: map[string]string{
+				"app.kubernetes.io/component": "tidb",
+				"app.kubernetes.io/instance":  "tidb",
+			},
+			Ports: []corev1.ServicePort{{Name: "mysql", Port: 3306, TargetPort: intstr.FromInt(4000)}},
+		},
+	}
+	_, err := cs.K8sClient.ClientSet.CoreV1().Services(ns).Create(ctx, svc, metav1.CreateOptions{})
+	if err != nil && !apierrors.IsAlreadyExists(err) {
+		return err
+	}
+	return nil
+}
+
+// mirrorPingcapImages 把 chart 里写死的公网镜像（pingcap/xxx、docker.io/pingcap/xxx）改成中心仓地址。
+func mirrorPingcapImages(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
+	rewrite := func(img string) (string, bool) {
+		prefix := CentralRegistry + "/"
+		switch {
+		case strings.HasPrefix(img, "pingcap/"):
+			return prefix + img, true
+		case strings.HasPrefix(img, "docker.io/pingcap/"):
+			return prefix + strings.TrimPrefix(img, "docker.io/"), true
+		}
+		return img, false
+	}
+	patchContainers := func(name string, cs []corev1.Container) ([]byte, bool) {
+		var items []string
+		for i := range cs {
+			if img, ok := rewrite(cs[i].Image); ok {
+				items = append(items, fmt.Sprintf(`{"name":%q,"image":%q}`, cs[i].Name, img))
+				logf(log, "  镜像改中心仓: %s:%s", name, img)
+			}
+		}
+		if len(items) == 0 {
+			return nil, false
+		}
+		return []byte(fmt.Sprintf(`{"spec":{"template":{"spec":{"containers":[%s]}}}}`, strings.Join(items, ","))), true
+	}
+	deps, err := cs.K8sClient.ClientSet.AppsV1().Deployments(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	for i := range deps.Items {
+		d := &deps.Items[i]
+		if patch, ok := patchContainers(d.Name, d.Spec.Template.Spec.Containers); ok {
+			if _, err := cs.K8sClient.ClientSet.AppsV1().Deployments(ns).Patch(ctx, d.Name, types.StrategicMergePatchType, patch, metav1.PatchOptions{}); err != nil {
+				logf(log, "  [警告] 更新 Deployment %s 镜像失败: %v", d.Name, err)
+			}
+		}
+	}
+	stss, err := cs.K8sClient.ClientSet.AppsV1().StatefulSets(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	for i := range stss.Items {
+		s := &stss.Items[i]
+		if patch, ok := patchContainers(s.Name, s.Spec.Template.Spec.Containers); ok {
+			if _, err := cs.K8sClient.ClientSet.AppsV1().StatefulSets(ns).Patch(ctx, s.Name, types.StrategicMergePatchType, patch, metav1.PatchOptions{}); err != nil {
+				logf(log, "  [警告] 更新 StatefulSet %s 镜像失败: %v", s.Name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// patchTiDBCluster 修正 TidbCluster 的镜像与存储类：operator 默认镜像是 pingcap/xxx（公网），
+// 存储类默认 local-storage（只有 KubeKey 环境才有）。
+func patchTiDBCluster(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
+	dyn, err := dynamic.NewForConfig(cs.K8sClient.Configuration)
+	if err != nil {
+		return err
+	}
+	gvr := schema.GroupVersionResource{Group: "pingcap.com", Version: "v1alpha1", Resource: "tidbclusters"}
+	obj, err := dyn.Resource(gvr).Namespace(ns).Get(ctx, "tidb", metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	spec, _ := obj.Object["spec"].(map[string]interface{})
+	if spec == nil {
+		return fmt.Errorf("TidbCluster spec 为空")
+	}
+	version, _ := spec["version"].(string)
+	img := func(name string) string {
+		return fmt.Sprintf("%s/pingcap/%s:%s", CentralRegistry, name, version)
+	}
+	if d, ok := spec["discovery"].(map[string]interface{}); ok {
+		d["image"] = img("tidb-operator")
+	} else {
+		spec["discovery"] = map[string]interface{}{"image": img("tidb-operator")}
+	}
+	// 存储类优先级：longhorn（动态供给）> local-path（本地静态）> local-storage（本地静态）
+	sc := ""
+	for _, cand := range []string{"longhorn", "local-path", "local-storage"} {
+		if hasStorageClass(ctx, cs, cand) {
+			sc = cand
+			break
+		}
+	}
+	for _, comp := range []string{"pd", "tikv", "tidb"} {
+		if c, ok := spec[comp].(map[string]interface{}); ok {
+			c["image"] = img(comp)
+			if sc != "" {
+				c["storageClassName"] = sc
+			}
+		}
+	}
+	if _, err := dyn.Resource(gvr).Namespace(ns).Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
+		return err
+	}
+	logf(log, "  TidbCluster 已修正：镜像 -> %s/pingcap/*:%s，存储类 -> %s", CentralRegistry, version, sc)
 	return nil
 }
 
@@ -250,7 +521,7 @@ kind: StatefulSet
 metadata: {name: tdengine, namespace: __NS__, labels: {app: tdengine}}
 spec:
   serviceName: tdengine
-  replicas: 1
+  replicas: 3
   selector: {matchLabels: {app: tdengine}}
   template:
     metadata: {labels: {app: tdengine}}
@@ -290,32 +561,102 @@ spec:
     spec:
       accessModes: [ReadWriteOnce]
       resources: {requests: {storage: 10Gi}}
+  - metadata: {name: log}
+    spec:
+      accessModes: [ReadWriteOnce]
+      resources: {requests: {storage: 5Gi}}
 ---
 apiVersion: apps/v1
-kind: Deployment
-metadata: {name: redis, namespace: __NS__}
+kind: StatefulSet
+metadata: {name: redis-master, namespace: __NS__, labels: {app: redis, role: master}}
 spec:
+  serviceName: redis-master-headless
   replicas: 1
-  selector: {matchLabels: {app: redis}}
+  selector: {matchLabels: {app: redis, role: master}}
   template:
-    metadata: {labels: {app: redis}}
+    metadata: {labels: {app: redis, role: master}}
     spec:
+      securityContext: {fsGroup: 1001}
       containers:
       - name: redis
         image: registry.cnit.local:5000/bitnamilegacy/redis:7.2.4-debian-12-r9
-        args: ["redis-server", "--requirepass", "cnit", "--appendonly", "no", "--save", ""]
-        ports: [{containerPort: 6379}]
+        env:
+        - {name: REDIS_REPLICATION_MODE, value: master}
+        - {name: REDIS_PASSWORD, value: cnit}
+        - {name: ALLOW_EMPTY_PASSWORD, value: "no"}
+        - {name: TZ, value: Asia/Shanghai}
+        ports: [{name: redis, containerPort: 6379}]
         resources:
           requests: {cpu: "200m", memory: "128Mi"}
           limits: {cpu: "1", memory: "1Gi"}
+        volumeMounts: [{name: data, mountPath: /bitnami/redis/data}]
+  volumeClaimTemplates:
+  - metadata: {name: data}
+    spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 5Gi}}}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: redis-replica, namespace: __NS__, labels: {app: redis, role: replica}}
+spec:
+  serviceName: redis-replica-headless
+  replicas: 2
+  selector: {matchLabels: {app: redis, role: replica}}
+  template:
+    metadata: {labels: {app: redis, role: replica}}
+    spec:
+      securityContext: {fsGroup: 1001}
+      containers:
+      - name: redis
+        image: registry.cnit.local:5000/bitnamilegacy/redis:7.2.4-debian-12-r9
+        env:
+        - {name: REDIS_REPLICATION_MODE, value: slave}
+        - {name: REDIS_MASTER_HOST, value: redis-master.__NS__.svc.cluster.local}
+        - {name: REDIS_MASTER_PORT_NUMBER, value: "6379"}
+        - {name: REDIS_PASSWORD, value: cnit}
+        - {name: REDIS_MASTER_PASSWORD, value: cnit}
+        - {name: ALLOW_EMPTY_PASSWORD, value: "no"}
+        - {name: TZ, value: Asia/Shanghai}
+        ports: [{name: redis, containerPort: 6379}]
+        resources:
+          requests: {cpu: "200m", memory: "128Mi"}
+          limits: {cpu: "1", memory: "1Gi"}
+        volumeMounts: [{name: data, mountPath: /bitnami/redis/data}]
+  volumeClaimTemplates:
+  - metadata: {name: data}
+    spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 5Gi}}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: redis-master-headless, namespace: __NS__}
+spec:
+  clusterIP: None
+  selector: {app: redis, role: master}
+  ports: [{name: redis, port: 6379, targetPort: 6379}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: redis-master, namespace: __NS__}
+spec:
+  selector: {app: redis, role: master}
+  ports: [{name: redis, port: 6379, targetPort: 6379}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: redis-replica-headless, namespace: __NS__}
+spec:
+  clusterIP: None
+  selector: {app: redis, role: replica}
+  ports: [{name: redis, port: 6379, targetPort: 6379}]
 ---
 apiVersion: v1
 kind: Service
 metadata: {name: redis, namespace: __NS__}
 spec:
-  selector: {app: redis}
+  selector: {app: redis, role: master}
   ports: [{port: 6379, targetPort: 6379}]
 ---
+# 隔离环境也用哨兵：业务二进制的 redis 客户端写死了哨兵发现（REDIS_SENTINEL_ADDRS），
+# 没有哨兵会直接 panic。这里只起 1 个哨兵（副本 1，无 HA），监控上面的 redis 主库。
 apiVersion: v1
 kind: ConfigMap
 metadata: {name: redis-sentinel-config, namespace: __NS__}
@@ -373,12 +714,21 @@ kind: StatefulSet
 metadata: {name: elasticsearch, namespace: __NS__, labels: {app: elasticsearch}}
 spec:
   serviceName: elasticsearch
-  replicas: 1
+  replicas: 3
   selector: {matchLabels: {app: elasticsearch}}
   template:
     metadata: {labels: {app: elasticsearch}}
     spec:
       securityContext: {fsGroup: 1000}
+      # hostPath 的本地盘目录由 kubelet 以 root 创建，ES 以 uid 1000 运行会拿不到
+      # node.lock 的写权限（failed to obtain node locks / AccessDeniedException），
+      # 这里先用 root 把挂载点改成 ES 用户可写。
+      initContainers:
+      - name: fix-data-perms
+        image: registry.cnit.local:5000/kubesphereio/busybox:latest
+        command: ["sh", "-c", "chown -R 1000:1000 /usr/share/elasticsearch/data 2>/dev/null || chmod -R 777 /usr/share/elasticsearch/data"]
+        securityContext: {runAsUser: 0}
+        volumeMounts: [{name: data, mountPath: /usr/share/elasticsearch/data}]
       containers:
       - name: elasticsearch
         image: registry.cnit.local:5000/middleware/elasticsearch-ik:8.15.0
@@ -388,9 +738,12 @@ spec:
         - {name: transport, containerPort: 9300}
         env:
         - {name: cluster.name, value: es-__NS__}
-        - {name: node.name, value: elasticsearch-0}
+        - name: node.name
+          valueFrom: {fieldRef: {fieldPath: metadata.name}}
         - {name: network.host, value: 0.0.0.0}
-        - {name: discovery.type, value: single-node}
+        - {name: discovery.type, value: multi-node}
+        - {name: discovery.seed_hosts, value: "elasticsearch-0.elasticsearch.__NS__.svc.cluster.local:9300,elasticsearch-1.elasticsearch.__NS__.svc.cluster.local:9300,elasticsearch-2.elasticsearch.__NS__.svc.cluster.local:9300"}
+        - {name: cluster.initial_master_nodes, value: "elasticsearch-0,elasticsearch-1,elasticsearch-2"}
         - {name: xpack.security.enabled, value: "false"}
         - {name: xpack.security.enrollment.enabled, value: "false"}
         - {name: xpack.security.http.ssl.enabled, value: "false"}
@@ -411,60 +764,68 @@ spec:
   - metadata: {name: data}
     spec:
       accessModes: [ReadWriteOnce]
-      resources: {requests: {storage: 20Gi}}
----
-apiVersion: apps.kubeblocks.io/v1
-kind: Cluster
-metadata: {name: mysql, namespace: __NS__}
-spec:
-  clusterDef: mysql
-  topology: semisync
-  terminationPolicy: Delete
-  componentSpecs:
-  - name: mysql
-    componentDef: mysql-5.7-1.0.2
-    serviceVersion: "5.7.44"
-    replicas: 1
-    resources:
-      requests: {cpu: 500m, memory: 2Gi}
-      limits: {cpu: "1", memory: 4Gi}
-    volumeClaimTemplates:
-    - name: data
-      spec:
-        accessModes: [ReadWriteOnce]
-        storageClassName: longhorn-1
-        resources: {requests: {storage: 10Gi}}
----
-apiVersion: apps.kubeblocks.io/v1
-kind: Cluster
-metadata: {name: kafka, namespace: __NS__}
-spec:
-  clusterDef: kafka
-  topology: combined
-  terminationPolicy: Delete
-  componentSpecs:
-  - name: kafka-combine
-    componentDef: kafka-combine-1.0.2
-    serviceVersion: "3.3.2"
-    replicas: 1
-    resources:
-      requests: {cpu: 500m, memory: 1Gi}
-      limits: {cpu: "1", memory: 2Gi}
-    volumeClaimTemplates:
-    - name: data
-      spec:
-        accessModes: [ReadWriteOnce]
-        storageClassName: longhorn-1
-        resources: {requests: {storage: 10Gi}}
+      storageClassName: local-storage
+      resources: {requests: {storage: 10Gi}}
 ---
 apiVersion: v1
 kind: Service
-metadata: {name: kafka, namespace: __NS__}
+metadata: {name: mysql-mysql, namespace: __NS__, labels: {app: mysql-mysql}}
 spec:
-  selector:
-    app.kubernetes.io/instance: kafka
-    apps.kubeblocks.io/component-name: kafka-combine
-  ports: [{name: kafka, port: 9092, targetPort: 9092}]
+  selector: {app: mysql-mysql}
+  ports: [{name: mysql, port: 3306, targetPort: 3306}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: mysql-mysql-headless, namespace: __NS__, labels: {app: mysql-mysql}}
+spec:
+  clusterIP: None
+  selector: {app: mysql-mysql}
+  ports: [{name: mysql, port: 3306, targetPort: 3306}]
+---
+# MySQL 用普通 StatefulSet（镜像来自中心仓），不再依赖 KubeBlocks：
+# 单隔离环境不需要 operator + addon + 一堆旁路镜像，业务只认 mysql-mysql:3306。
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: mysql-mysql, namespace: __NS__, labels: {app: mysql-mysql}}
+spec:
+  serviceName: mysql-mysql-headless
+  replicas: 1
+  selector: {matchLabels: {app: mysql-mysql}}
+  template:
+    metadata: {labels: {app: mysql-mysql}}
+    spec:
+      # Longhorn/本地卷的根目录自带 lost+found，MySQL 入口脚本会判成「数据目录非空」而退出，
+      # 先清掉并 chown 给容器里的 mysql 用户（uid 999）。
+      initContainers:
+      - name: fix-data-dir
+        image: registry.cnit.local:5000/kubesphereio/busybox:latest
+        command: ["sh", "-c", "rm -rf /var/lib/mysql/lost+found && chown -R 999:999 /var/lib/mysql"]
+        securityContext: {runAsUser: 0}
+        volumeMounts: [{name: data, mountPath: /var/lib/mysql}]
+      containers:
+      - name: mysql
+        image: registry.cnit.local:5000/apecloud/mysql:5.7.44
+        imagePullPolicy: IfNotPresent
+        env:
+        - {name: MYSQL_ROOT_PASSWORD, value: cnit}
+        - {name: TZ, value: Asia/Shanghai}
+        ports: [{name: mysql, containerPort: 3306}]
+        args: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_general_ci", "--lower_case_table_names=1"]
+        # 就绪探针即 3306 可登录：后面的「重置 root 密码 / 建库」等步骤靠它判断
+        readinessProbe:
+          exec: {command: ["sh", "-c", "mysqladmin -h127.0.0.1 -uroot -pcnit ping"]}
+          initialDelaySeconds: 15
+          periodSeconds: 5
+          failureThreshold: 60
+        resources:
+          requests: {cpu: 500m, memory: 2Gi}
+          limits: {cpu: "1", memory: 4Gi}
+        volumeMounts: [{name: data, mountPath: /var/lib/mysql}]
+  volumeClaimTemplates:
+  - metadata: {name: data}
+    spec:
+      accessModes: [ReadWriteOnce]
+      resources: {requests: {storage: 10Gi}}
 `
 
 const rbacTpl = `apiVersion: rbac.authorization.k8s.io/v1
@@ -510,14 +871,15 @@ func initMySQL(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Wri
 		case <-time.After(5 * time.Second):
 		}
 	}
-	secret, err := cli.CoreV1().Secrets(ns).Get(ctx, "mysql-mysql-account-root", metav1.GetOptions{})
-	if err != nil {
-		return err
+	// 候选密码：老的 KubeBlocks 环境有 account secret，普通 StatefulSet 环境是初始化时定的 cnit。
+	// secret 不存在时不再直接报错（否则「重置密码」看起来像密钥丢了，把真实原因藏掉）。
+	pwdCandidates := make([]string, 0, 2)
+	if secret, err := cli.CoreV1().Secrets(ns).Get(ctx, "mysql-mysql-account-root", metav1.GetOptions{}); err == nil {
+		if p := string(secret.Data["password"]); p != "" {
+			pwdCandidates = append(pwdCandidates, p)
+		}
 	}
-	rootPwd := string(secret.Data["password"])
-	// 重复下发时 root 密码可能已经是 cnit，两个候选都试一次，避免白等 3 分钟
-	pwdCandidates := []string{rootPwd}
-	if rootPwd != "cnit" {
+	if len(pwdCandidates) == 0 || pwdCandidates[0] != "cnit" {
 		pwdCandidates = append(pwdCandidates, "cnit")
 	}
 	// Pod 4/4 Ready 不等于 3306 已经监听，需要重试等待
@@ -544,7 +906,7 @@ func initMySQL(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Wri
 		}
 	}
 	if lastErr != nil {
-		return fmt.Errorf("重置 MySQL root 密码失败: %w", lastErr)
+		return fmt.Errorf("重置 MySQL root 密码失败（MySQL 未就绪或候选密码都不匹配）: %w", lastErr)
 	}
 	logf(log, "  MySQL root 密码已重置为 cnit")
 	return nil
@@ -773,8 +1135,10 @@ func writeDefaultLicense(ctx context.Context, cs *cluster.ClientSet, ns string, 
 	if lic == "" {
 		return nil
 	}
-	// 经 base64 传输，避免长串/特殊字符在 /bin/sh -c 里被转义出错
-	sql := "INSERT INTO base.license " +
+	// 经 base64 传输，避免长串/特殊字符在 /bin/sh -c 里被转义出错。
+	// 先关掉严格模式：build_at 用的是 '0000-00-00 00:00:00'，MySQL 5.7 默认 sql_mode 含
+	// NO_ZERO_DATE，会直接报 Incorrect datetime value 让整条 license 写不进去。
+	sql := "SET SESSION sql_mode='';\n" + "INSERT INTO base.license " +
 		"(created_at,updated_at,license,name,app,version,type,services,policy,license_id,build_at,effected_at,expired_at) " +
 		"SELECT NOW(3),NOW(3),'" + lic + "','','','','general','[]'," +
 		"'{\"migrationAllowed\": false, \"authUnavailableMode\": \"useLastKnownGood\", \"machineCodeMismatchAction\": \"block\"}'," +
@@ -860,7 +1224,6 @@ func provisionEnvironmentAfterInstall(ctx context.Context, cs *cluster.ClientSet
 	syncMenus(ctx, cs, ns, log)
 }
 
-
 func restartDeployments(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) {
 	cli := cs.K8sClient.ClientSet
 	deps, err := cli.AppsV1().Deployments(ns).List(ctx, metav1.ListOptions{})
@@ -880,27 +1243,56 @@ func restartDeployments(ctx context.Context, cs *cluster.ClientSet, ns string, l
 // injectHostAliases 把中间件/共享域名以 hostAliases 注入所有 Deployment。
 func injectHostAliases(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
 	cli := cs.K8sClient.ClientSet
-	type alias struct{ ip string; hosts []string }
-	var aliases []alias
-	addSvc := func(svc string, hosts ...string) {
-		s, err := cli.CoreV1().Services(ns).Get(ctx, svc, metav1.GetOptions{})
-		if err != nil || s.Spec.ClusterIP == "" {
-			return
-		}
-		aliases = append(aliases, alias{ip: s.Spec.ClusterIP, hosts: hosts})
+	type alias struct {
+		ip    string
+		hosts []string
 	}
-	// TBOS 的 chart 默认连 tidb-tidb.middleware（TiDB），本方案用 KubeBlocks MySQL，一并指向 mysql
+	var aliases []alias
+	// serviceAliasIP 返回可用于 hostAliases 的 IP：普通 Service 用 ClusterIP；
+	// headless（clusterIP=None，如 ES/redis-master）没有 ClusterIP，退回第一个后端 Pod IP。
+	serviceAliasIP := func(svc string) string {
+		s, err := cli.CoreV1().Services(ns).Get(ctx, svc, metav1.GetOptions{})
+		if err != nil {
+			return ""
+		}
+		if s.Spec.ClusterIP != "" && s.Spec.ClusterIP != "None" {
+			return s.Spec.ClusterIP
+		}
+		sel := metav1.FormatLabelSelector(&metav1.LabelSelector{MatchLabels: s.Spec.Selector})
+		if sel == "" {
+			return ""
+		}
+		pods, err := cli.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{LabelSelector: sel})
+		if err != nil {
+			return ""
+		}
+		for _, p := range pods.Items {
+			if p.Status.PodIP != "" {
+				return p.Status.PodIP
+			}
+		}
+		return ""
+	}
+	addSvc := func(svc string, hosts ...string) {
+		if ip := serviceAliasIP(svc); ip != "" {
+			aliases = append(aliases, alias{ip: ip, hosts: hosts})
+		}
+	}
+	// TBOS 的 chart 默认连 tidb-tidb.middleware（TiDB），业务写死的是 mysql-mysql，一并指向它
 	addSvc("mysql-mysql", "mysql", "mysql.middleware", "tidb-tidb.middleware")
 	addSvc("redis", "redis", "redis.middleware")
-	addSvc("redis-sentinel", "redis-sentinel.middleware", "redis-redis-sentinel-redis-sentinel.middleware")
+	// 业务走哨兵发现主库：KubeBlocks 时代的服务名是 redis-redis-sentinel-redis-sentinel，一并指过去
+	addSvc("redis-sentinel", "redis-sentinel", "redis-sentinel.middleware",
+		"redis-redis-sentinel.middleware", "redis-redis-sentinel-redis-sentinel.middleware")
 	addSvc("tdengine-rest", "tdengine-rest.middleware")
-	addSvc("kafka", "kafka.middleware")
-	// Kafka 单 broker 场景：0/1/2 三个 advertised-listener 域名都映射到同一 advertised listener IP
-	addSvc("kafka-kafka-combine-advertised-listener-0",
+	addSvc("elasticsearch", "elasticsearch", "elasticsearch.middleware")
+	// Kafka：chart 形态的服务叫 kafka-kafka，KubeBlocks 形态叫 kafka；业务统一连 kafka.middleware。
+	// 另外业务（gateway/alarm…）还会按 KubeBlocks 时代的 advertised-listener 域名连，一并指到 broker 服务。
+	addSvc("kafka-kafka", "kafka", "kafka.middleware",
 		"kafka-kafka-broker-advertised-listener-0.middleware.svc.cluster.local",
 		"kafka-kafka-broker-advertised-listener-1.middleware.svc.cluster.local",
-		"kafka-kafka-broker-advertised-listener-2.middleware.svc.cluster.local",
-	)
+		"kafka-kafka-broker-advertised-listener-2.middleware.svc.cluster.local")
+	addSvc("kafka", "kafka", "kafka.middleware")
 	// TBOS 服务 <name>.tbos
 	for _, name := range []string{"agent", "cgi", "cmdb", "collector", "data-cache", "data-compute", "data-query", "scheduler", "web"} {
 		addSvc(name, name+".tbos")
@@ -956,16 +1348,34 @@ func injectHostAliases(ctx context.Context, cs *cluster.ClientSet, ns string, lo
 	return nil
 }
 
+// kafkaPodCandidates 兼容两种 Kafka 形态：chart（kafka-kafka-controller-0）与老的 KubeBlocks
+// （kafka-kafka-combine-0）。以前写死成 KubeBlocks 的名字，换成 chart 后永远等不到、topic 直接被跳过。
+var kafkaPodCandidates = []string{"kafka-kafka-controller-0", "kafka-kafka-combine-0"}
+
+// findKafkaPod 返回当前存在的 Kafka broker Pod 名（优先 chart 形态）；都没有时返回空串。
+func findKafkaPod(ctx context.Context, cs *cluster.ClientSet, ns string) string {
+	for _, name := range kafkaPodCandidates {
+		if _, err := cs.K8sClient.ClientSet.CoreV1().Pods(ns).Get(ctx, name, metav1.GetOptions{}); err == nil {
+			return name
+		}
+	}
+	return ""
+}
+
 // createKafkaTopics 单 broker 环境预建全部 topic（RF=1 + min.insync.replicas=1），
 // 覆盖 PESS 与 TBOS 所需，避免服务自动按 RF=3 建失败。
 func createKafkaTopics(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) {
-	// 等 Kafka 真正可连（Pod Running 不代表 9092 已监听），否则所有 topic 都会被跳过
+	// 等 Kafka 真正可连（Pod Running 不代表 9092 已监听），否则所有 topic 都会被跳过；
+	// 单 broker + 本地盘首次启动要初始化元数据，给足 5 分钟。
 	ready := false
-	for i := 0; i < 36; i++ {
+	pod := ""
+	for i := 0; i < 60; i++ {
 		probe := "env -u JMX_PORT kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"
-		if err := execInPod(ctx, cs, ns, "kafka-kafka-combine-0", "kafka", probe); err == nil {
-			ready = true
-			break
+		if pod = findKafkaPod(ctx, cs, ns); pod != "" {
+			if err := execInPod(ctx, cs, ns, pod, "kafka", probe); err == nil {
+				ready = true
+				break
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -977,7 +1387,10 @@ func createKafkaTopics(ctx context.Context, cs *cluster.ClientSet, ns string, lo
 		logf(log, "  警告: Kafka 未就绪，跳过 topic 预建")
 		return
 	}
-	base := []struct{ topic string; partitions int }{
+	base := []struct {
+		topic      string
+		partitions int
+	}{
 		{"alarm", 10},
 		{"gateway_log", 10},
 		{"ASSET_SPACE_DELETE", 1},
@@ -990,25 +1403,23 @@ func createKafkaTopics(ctx context.Context, cs *cluster.ClientSet, ns string, lo
 		{"SUBSYSTEM_OPERATION_LOG", 10},
 		{"TBOSADAPTER_OPERATION_LOG", 10},
 	}
-	ok := 0
+	// 每个 kafka-topics.sh 都是一次 JVM 启动（单 broker 环境实测 15-25s），
+	// 11 个 topic 逐个 exec 会让这一步白跑 8 分钟；合并成一段脚本只起一次 JVM。
+	var sb strings.Builder
+	sb.WriteString("set +e\n")
 	for _, t := range base {
-		// 必须清掉 JMX_PORT，否则 kafka-topics.sh 会去连 JMX(5555) 而不是 9092
-		cmd := fmt.Sprintf("env -u JMX_PORT kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic %s --partitions %d --replication-factor 1", t.topic, t.partitions)
-		if err := execInPod(ctx, cs, ns, "kafka-kafka-combine-0", "kafka", cmd); err != nil {
-			logf(log, "  预建 Kafka topic %s 跳过: %v", t.topic, err)
-			continue
-		}
-		insync := fmt.Sprintf("env -u JMX_PORT kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type topics --entity-name %s --add-config min.insync.replicas=1", t.topic)
-		_ = execInPod(ctx, cs, ns, "kafka-kafka-combine-0", "kafka", insync)
-		ok++
+		// 必须清掉 JMX_PORT，否则 kafka-topics.sh 会去连 JMX(5555) 而不是 9092。
+		// min.insync.replicas 已经在 kafka chart 的 extraConfig 里按环境定好了（单副本=1），
+		// 这里不再逐 topic 调 kafka-configs.sh，少起一半 JVM。
+		fmt.Fprintf(&sb, "env -u JMX_PORT kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic %s --partitions %d --replication-factor 1 >/dev/null 2>&1 || true\n", t.topic, t.partitions)
 	}
-	offsets := "env -u JMX_PORT kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic __consumer_offsets --partitions 50 --replication-factor 1 --config cleanup.policy=compact --config segment.bytes=104857600"
-	if err := execInPod(ctx, cs, ns, "kafka-kafka-combine-0", "kafka", offsets); err == nil {
-		_ = execInPod(ctx, cs, ns, "kafka-kafka-combine-0", "kafka",
-			"env -u JMX_PORT kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type topics --entity-name __consumer_offsets --add-config min.insync.replicas=1")
-		ok++
+	sb.WriteString("env -u JMX_PORT kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic __consumer_offsets --partitions 50 --replication-factor 1 --config cleanup.policy=compact --config segment.bytes=104857600 >/dev/null 2>&1 || true\n")
+	sb.WriteString("env -u JMX_PORT kafka-topics.sh --bootstrap-server localhost:9092 --list 2>/dev/null | wc -l\n")
+	if err := execInPod(ctx, cs, ns, pod, "kafka", sb.String()); err != nil {
+		logf(log, "  警告: Kafka topic 预建失败: %v", err)
+		return
 	}
-	logf(log, "  Kafka topic 预建完成（%d 个成功，共 %d 个）", ok, len(base)+1)
+	logf(log, "  Kafka topic 预建完成（共 %d 个）", len(base)+1)
 }
 
 // hostAliasesJSON 用字符串拼 JSON（hostAliases 数量少，可控）。

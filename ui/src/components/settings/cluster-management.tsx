@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { IconEdit, IconPlus, IconServer, IconTrash } from '@tabler/icons-react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { ColumnDef } from '@tanstack/react-table'
@@ -9,6 +9,8 @@ import { Cluster } from '@/types/api'
 import { naturalSortBy } from '@/lib/natural-sort'
 import { CLUSTERS_CHANGED_EVENT } from '@/contexts/cluster-context'
 import {
+  getProvisionStatus,
+  listProvisionTasks,
   ClusterUpdateRequest,
   createCluster,
   createClusterViaSSH,
@@ -19,6 +21,12 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import {
   Tooltip,
   TooltipContent,
@@ -49,6 +57,40 @@ export function ClusterManagement() {
   const [uninstallingCluster, setUninstallingCluster] = useState<Cluster | null>(
     null
   )
+  // 下发任务（provision）列表：落库后页面关掉/刷新都能看到
+  const [provTasks, setProvTasks] = useState<
+    { id: number; name: string; status: string; createdAt: string }[]
+  >([])
+  const [provLogTask, setProvLogTask] = useState<{ id: number; name: string } | null>(null)
+  const [provLog, setProvLog] = useState('')
+  const [provLogStatus, setProvLogStatus] = useState('')
+
+  const refreshProvTasks = useCallback(async () => {
+    try {
+      setProvTasks(await listProvisionTasks())
+    } catch {
+      /* ignore */
+    }
+  }, [])
+
+  useEffect(() => {
+    void refreshProvTasks()
+    const timer = window.setInterval(() => void refreshProvTasks(), 10000)
+    return () => window.clearInterval(timer)
+  }, [refreshProvTasks])
+
+  const openProvLog = async (id: number, name: string) => {
+    setProvLogTask({ id, name })
+    setProvLog('')
+    setProvLogStatus('')
+    try {
+      const s = await getProvisionStatus(String(id))
+      setProvLog(s.log || '')
+      setProvLogStatus(s.status)
+    } catch (e) {
+      toast.error((e as Error)?.message || '加载日志失败')
+    }
+  }
 
   const getClusterTypeBadge = useCallback(
     (cluster: Cluster) => {
@@ -370,6 +412,90 @@ export function ClusterManagement() {
           )}
         </CardContent>
       </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <IconServer className="h-5 w-5" />
+            下发任务
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          {provTasks.length === 0 ? (
+            <div className="py-4 text-center text-sm text-muted-foreground">
+              暂无下发任务
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {provTasks.map((task) => (
+                <div
+                  key={task.id}
+                  className="flex items-center justify-between rounded-md border px-3 py-2 text-sm"
+                >
+                  <div className="flex items-center gap-3">
+                    <span className="font-mono text-xs text-muted-foreground">
+                      #{task.id}
+                    </span>
+                    <span className="font-medium">{task.name}</span>
+                    <Badge
+                      variant="outline"
+                      className={
+                        task.status === 'success'
+                          ? 'border-green-200 bg-green-50 text-green-700'
+                          : task.status === 'failed'
+                            ? 'border-red-200 bg-red-50 text-red-700'
+                            : task.status === 'interrupted'
+                              ? 'border-gray-200 bg-gray-50 text-gray-700'
+                              : 'border-blue-200 bg-blue-50 text-blue-700'
+                      }
+                    >
+                      {task.status === 'running'
+                        ? '进行中'
+                        : task.status === 'success'
+                          ? '成功'
+                          : task.status === 'failed'
+                            ? '失败'
+                            : task.status === 'interrupted'
+                              ? '已中断'
+                              : task.status}
+                    </Badge>
+                    <span className="text-xs text-muted-foreground">
+                      {task.createdAt ? new Date(task.createdAt).toLocaleString() : ''}
+                    </span>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void openProvLog(task.id, task.name)}
+                  >
+                    查看日志
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      <Dialog open={!!provLogTask} onOpenChange={(o) => !o && setProvLogTask(null)}>
+        <DialogContent className="sm:max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>
+              下发任务 #{provLogTask?.id} · {provLogTask?.name} ·{' '}
+              {provLogStatus === 'success'
+                ? '成功'
+                : provLogStatus === 'failed'
+                  ? '失败'
+                  : provLogStatus === 'interrupted'
+                    ? '已中断'
+                    : '进行中'}
+            </DialogTitle>
+          </DialogHeader>
+          <pre className="max-h-[60vh] overflow-auto rounded bg-muted/40 p-3 text-[11px] leading-relaxed">
+            {provLog || '（暂无日志）'}
+          </pre>
+        </DialogContent>
+      </Dialog>
 
       {/* Cluster Dialog (Add/Edit) */}
       <ClusterDialog

@@ -1,0 +1,722 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; line-height: 1.6; max-width: 900px; margin: 0 auto; padding: 20px; color: #333; }
+h1 { color: #1a1a1a; border-bottom: 2px solid #e0e0e0; padding-bottom: 10px; }
+h2 { color: #2c2c2c; margin-top: 30px; border-bottom: 1px solid #e8e8e8; padding-bottom: 8px; }
+h3 { color: #444; margin-top: 20px; }
+table { border-collapse: collapse; width: 100%; margin: 15px 0; }
+th, td { border: 1px solid #ddd; padding: 8px 12px; text-align: left; }
+th { background-color: #f5f5f5; font-weight: 600; }
+tr:nth-child(even) { background-color: #fafafa; }
+code { background-color: #f4f4f4; padding: 2px 6px; border-radius: 3px; font-family: 'Consolas', monospace; font-size: 0.9em; }
+pre { background-color: #f8f8f8; padding: 15px; border-radius: 5px; overflow-x: auto; border: 1px solid #e0e0e0; }
+pre code { background: none; padding: 0; }
+blockquote { border-left: 4px solid #ddd; margin: 0; padding-left: 15px; color: #666; }
+a { color: #0366d6; text-decoration: none; }
+hr { border: none; border-top: 1px solid #e0e0e0; margin: 30px 0; }
+</style>
+</head>
+<body>
+<h1>Kite 面板使用指南</h1>
+<blockquote>
+<p>本文档基于 Kite 源码分析生成，描述 Web 控制台各面板功能与操作路径。</p>
+</blockquote>
+<hr>
+<h2>1. 整体布局</h2>
+<p>Kite 采用经典的三栏布局：</p>
+<pre><code>┌─────────────────┬─────────────────────────────────────┐
+│                 │                                     │
+│   侧边栏        │          主内容区                    │
+│  (Sidebar)      │        (Main Content)               │
+│                 │                                     │
+│ • 导航菜单      │   • 资源列表 / 详情页 / 设置         │
+│ • 集群切换      │   • YAML 编辑器 / 终端 / 监控图表    │
+│ • 全局搜索入口  │                                     │
+│ • AI 助手入口   │                                     │
+│                 │                                     │
+├─────────────────┤                                     │
+│  用户信息/设置  │                                     │
+└─────────────────┴─────────────────────────────────────┘
+</code></pre>
+<p><strong>文件位置</strong>：</p>
+<ul>
+<li>布局框架：<code>ui/src/App.tsx</code></li>
+<li>侧边栏组件：<code>ui/src/components/app-sidebar.tsx</code></li>
+<li>顶部导航：<code>ui/src/components/site-header.tsx</code></li>
+</ul>
+<hr>
+<h2>2. 侧边栏导航 (Sidebar)</h2>
+<h3>2.1 默认分组结构</h3>
+<p>侧边栏资源按功能分组，默认分组如下：</p>
+<table>
+<thead>
+<tr>
+<th>分组</th>
+<th>包含资源</th>
+<th>代码位置</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Workloads</strong></td>
+<td>Pod, Deployment, StatefulSet, DaemonSet, Job, CronJob, ReplicaSet, ReplicationController</td>
+<td><code>resource-catalog.ts</code></td>
+</tr>
+<tr>
+<td><strong>Network</strong></td>
+<td>Service, Ingress, NetworkPolicy, EndpointSlice</td>
+<td><code>resource-catalog.ts</code></td>
+</tr>
+<tr>
+<td><strong>Storage</strong></td>
+<td>PersistentVolume, PersistentVolumeClaim, StorageClass</td>
+<td><code>resource-catalog.ts</code></td>
+</tr>
+<tr>
+<td><strong>Config</strong></td>
+<td>ConfigMap, Secret</td>
+<td><code>resource-catalog.ts</code></td>
+</tr>
+<tr>
+<td><strong>Access Control</strong></td>
+<td>ServiceAccount, Role, RoleBinding, ClusterRole, ClusterRoleBinding</td>
+<td><code>resource-catalog.ts</code></td>
+</tr>
+<tr>
+<td><strong>Other</strong></td>
+<td>Node, Namespace, Event, CRD, ControllerRevision, ...</td>
+<td><code>resource-catalog.ts</code></td>
+</tr>
+<tr>
+<td><strong>Application</strong></td>
+<td>Helm Charts, Helm Releases</td>
+<td><code>resource-catalog.ts</code></td>
+</tr>
+</tbody>
+</table>
+<p><strong>自定义侧边栏</strong>：点击左下角用户头像 → <strong>Customize Sidebar</strong>，可以：</p>
+<ul>
+<li>显示/隐藏资源菜单</li>
+<li>拖拽调整顺序</li>
+<li>创建自定义分组</li>
+<li>添加 CRD 资源</li>
+</ul>
+<p><strong>代码位置</strong>：<code>ui/src/components/sidebar-customizer.tsx</code></p>
+<hr>
+<h2>3. 资源列表页 (Resource List)</h2>
+<h3>3.1 页面结构</h3>
+<pre><code>┌─────────────────────────────────────────────┐
+│  资源名称                    [Refresh] [Create]  │
+├─────────────────────────────────────────────┤
+│  [搜索框]  [Namespace 筛选]  [列筛选]         │
+├─────────────────────────────────────────────┤
+│  Name      Status    Namespace   Age   Actions │
+│  ────────────────────────────────────────────  │
+│  pod-1     Running   default      2h   [⋯]    │
+│  pod-2     Pending   default      5m   [⋯]    │
+│  ...                                          │
+├─────────────────────────────────────────────┤
+│  Showing 1-20 of 100    [&lt;] [1] [2] [3] [&gt;]  │
+└─────────────────────────────────────────────┘
+</code></pre>
+<h3>3.2 通用功能</h3>
+<p>所有资源列表页都支持：</p>
+<table>
+<thead>
+<tr>
+<th>功能</th>
+<th>说明</th>
+<th>操作</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>搜索</strong></td>
+<td>按名称、标签、状态筛选</td>
+<td>顶部搜索框</td>
+</tr>
+<tr>
+<td><strong>Namespace 筛选</strong></td>
+<td>按命名空间过滤</td>
+<td>顶部下拉框</td>
+</tr>
+<tr>
+<td><strong>列排序</strong></td>
+<td>点击表头排序</td>
+<td>点击列标题</td>
+</tr>
+<tr>
+<td><strong>批量操作</strong></td>
+<td>选中多个资源执行操作</td>
+<td>左侧复选框</td>
+</tr>
+<tr>
+<td><strong>分页</strong></td>
+<td>大数据集分页展示</td>
+<td>底部页码</td>
+</tr>
+<tr>
+<td><strong>Create</strong></td>
+<td>新建资源</td>
+<td>右上角 Create 按钮</td>
+</tr>
+</tbody>
+</table>
+<h3>3.3 特殊列表页</h3>
+<table>
+<thead>
+<tr>
+<th>资源</th>
+<th>特殊列/功能</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Pod</strong></td>
+<td>状态、重启次数、节点、IP、CPU/内存指标</td>
+</tr>
+<tr>
+<td><strong>Deployment</strong></td>
+<td>可用/期望副本数、镜像版本</td>
+</tr>
+<tr>
+<td><strong>Node</strong></td>
+<td>角色、版本、CPU/内存/磁盘使用率</td>
+</tr>
+<tr>
+<td><strong>PVC</strong></td>
+<td>绑定状态、存储类、容量、访问模式</td>
+</tr>
+<tr>
+<td><strong>Service</strong></td>
+<td>类型、ClusterIP、端口映射</td>
+</tr>
+<tr>
+<td><strong>Ingress</strong></td>
+<td>Host、路径、后端服务</td>
+</tr>
+</tbody>
+</table>
+<p><strong>代码位置</strong>：<code>ui/src/components/resource-table.tsx</code></p>
+<hr>
+<h2>4. 资源详情页 (Resource Detail)</h2>
+<h3>4.1 通用详情页结构 (SimpleResourceDetail)</h3>
+<p>大多数资源使用通用详情页，包含以下 Tab：</p>
+<pre><code>┌─────────────────────────────────────────────┐
+│  资源名                               [操作]  │
+│  Namespace: default                           │
+├─────────────────────────────────────────────┤
+│  Overview | YAML | Related | Events | History │
+├─────────────────────────────────────────────┤
+│                                               │
+│  [当前 Tab 内容]                              │
+│                                               │
+└─────────────────────────────────────────────┘
+</code></pre>
+<h3>4.2 各 Tab 功能</h3>
+<table>
+<thead>
+<tr>
+<th>Tab</th>
+<th>内容</th>
+<th>功能</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Overview</strong></td>
+<td>资源基本信息卡片</td>
+<td>展示 metadata、spec、status 等关键字段</td>
+</tr>
+<tr>
+<td><strong>YAML</strong></td>
+<td>完整 YAML 配置</td>
+<td>查看、编辑、保存资源定义</td>
+</tr>
+<tr>
+<td><strong>Related</strong></td>
+<td>关联资源</td>
+<td>展示与该资源相关的其他 K8s 资源</td>
+</tr>
+<tr>
+<td><strong>Events</strong></td>
+<td>K8s 事件</td>
+<td>展示该资源相关的 Warning/Normal 事件</td>
+</tr>
+<tr>
+<td><strong>History</strong></td>
+<td>操作历史</td>
+<td>展示通过 Kite 对该资源的操作记录</td>
+</tr>
+<tr>
+<td><strong>Describe</strong></td>
+<td>kubectl describe</td>
+<td>展示 kubectl describe 输出</td>
+</tr>
+</tbody>
+</table>
+<h3>4.3 顶部操作按钮</h3>
+<table>
+<thead>
+<tr>
+<th>按钮</th>
+<th>功能</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Refresh</strong></td>
+<td>刷新数据</td>
+<td>重新获取最新资源状态</td>
+</tr>
+<tr>
+<td><strong>Describe</strong></td>
+<td>kubectl describe</td>
+<td>弹窗展示 describe 输出</td>
+</tr>
+<tr>
+<td><strong>Clone</strong></td>
+<td>克隆资源</td>
+<td>复制资源并生成新的 YAML</td>
+</tr>
+<tr>
+<td><strong>Delete</strong></td>
+<td>删除资源</td>
+<td>弹出确认对话框后删除</td>
+</tr>
+</tbody>
+</table>
+<h3>4.4 特殊资源的详情页</h3>
+<p>部分资源有自定义详情页，功能更丰富：</p>
+<table>
+<thead>
+<tr>
+<th>资源</th>
+<th>额外 Tab</th>
+<th>特殊功能</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Pod</strong></td>
+<td>Containers, Logs, Terminal, Monitor</td>
+<td>容器信息、日志查看、进入容器终端、Prometheus 监控</td>
+</tr>
+<tr>
+<td><strong>Deployment</strong></td>
+<td>Pods, Containers, Logs, Terminal, Volumes, Monitor</td>
+<td>关联 Pod 列表、扩缩容按钮、重启按钮、暴露服务按钮</td>
+</tr>
+<tr>
+<td><strong>Node</strong></td>
+<td>Pods, Terminal</td>
+<td>节点上 Pod 列表、SSH 进入节点</td>
+</tr>
+<tr>
+<td><strong>Helm Release</strong></td>
+<td>Values, Manifest, History, Auto Upgrade</td>
+<td>Values 编辑、渲染后 YAML、版本历史、自动升级配置</td>
+</tr>
+<tr>
+<td><strong>Helm Chart</strong></td>
+<td>Overview, Values, Template, Versions</td>
+<td>Chart 详情、默认 Values、模板文件、版本列表</td>
+</tr>
+</tbody>
+</table>
+<p><strong>代码位置</strong>：</p>
+<ul>
+<li>通用详情页壳：<code>ui/src/pages/resource-detail-shell.tsx</code></li>
+<li>Pod 详情：<code>ui/src/pages/pod-detail.tsx</code></li>
+<li>Deployment 详情：<code>ui/src/pages/deployment-detail.tsx</code></li>
+<li>Helm Release 详情：<code>ui/src/pages/helmrelease-detail.tsx</code></li>
+</ul>
+<hr>
+<h2>5. YAML 编辑器</h2>
+<h3>5.1 功能</h3>
+<p>所有资源的 YAML Tab 都使用 Monaco Editor，支持：</p>
+<ul>
+<li><strong>语法高亮</strong> (YAML)</li>
+<li><strong>自动补全</strong> (Kubernetes Schema)</li>
+<li><strong>验证提示</strong> (Schema 校验)</li>
+<li><strong>Save</strong> 按钮保存修改</li>
+<li><strong>Diff</strong> 查看变更</li>
+</ul>
+<h3>5.2 使用方式</h3>
+<ol>
+<li>进入资源详情页 → <strong>YAML Tab</strong></li>
+<li>修改 YAML 内容</li>
+<li>点击右上角 <strong>Save</strong> 按钮</li>
+<li>系统会发送 Update 请求到 K8s API</li>
+</ol>
+<p><strong>代码位置</strong>：<code>ui/src/components/yaml-editor.tsx</code></p>
+<hr>
+<h2>6. Helm 管理 (Application)</h2>
+<h3>6.1 Helm Charts (App Catalog)</h3>
+<p><strong>入口</strong>：侧边栏 → Application → Helm Charts</p>
+<pre><code>┌─────────────────────────────────────────────┐
+│  Helm Charts                                  │
+│  [搜索]  [ArtifactHub] [Repositories]        │
+├─────────────────────────────────────────────┤
+│  Name    Version   AppVersion  Description   │
+│  ───────────────────────────────────────────  │
+│  nginx   18.1.0    1.25.3      NGINX server  │
+│  ...                                          │
+└─────────────────────────────────────────────┘
+</code></pre>
+<p><strong>来源切换</strong>：</p>
+<ul>
+<li><strong>ArtifactHub</strong>：从 artifacthub.io 搜索公开 Chart（需外网）</li>
+<li><strong>Repositories</strong>：从已添加的私有仓库搜索</li>
+</ul>
+<p><strong>添加仓库</strong>：页面右上角 <strong>Add Repository</strong>，输入名称和 URL。</p>
+<h3>6.2 Helm Chart 详情</h3>
+<p><strong>入口</strong>：Helm Charts 列表 → 点击 Chart 名称</p>
+<p>包含四个 Tab：</p>
+<table>
+<thead>
+<tr>
+<th>Tab</th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Overview</strong></td>
+<td>README + Chart 详情（版本、appVersion、kubeVersion、Home、Sources、Keywords）</td>
+</tr>
+<tr>
+<td><strong>Values</strong></td>
+<td>Chart 的默认 values.yaml</td>
+</tr>
+<tr>
+<td><strong>Template</strong></td>
+<td>Chart 的模板文件列表（可展开查看）</td>
+</tr>
+<tr>
+<td><strong>Versions</strong></td>
+<td>可用版本列表</td>
+</tr>
+</tbody>
+</table>
+<p><strong>安装</strong>：点击右上角 <strong>Install</strong> 按钮，填写 Release Name、Namespace、Values，支持 Dry Run 预览。</p>
+<h3>6.3 Helm Releases</h3>
+<p><strong>入口</strong>：侧边栏 → Application → Helm Releases</p>
+<p><strong>Release 详情页 Tab</strong>：</p>
+<table>
+<thead>
+<tr>
+<th>Tab</th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Overview</strong></td>
+<td>Release 基本信息、资源状态、Values 摘要</td>
+</tr>
+<tr>
+<td><strong>Values</strong></td>
+<td>当前生效的 Values（可编辑）</td>
+</tr>
+<tr>
+<td><strong>Manifest</strong></td>
+<td>Helm 渲染后的完整 K8s YAML</td>
+</tr>
+<tr>
+<td><strong>History</strong></td>
+<td>Release 版本历史（支持回滚）</td>
+</tr>
+<tr>
+<td><strong>Logs</strong></td>
+<td>关联 Pod 日志</td>
+</tr>
+<tr>
+<td><strong>Monitor</strong></td>
+<td>Prometheus 监控图表</td>
+</tr>
+</tbody>
+</table>
+<p><strong>操作</strong>：</p>
+<ul>
+<li><strong>Upgrade</strong>：升级到新版本或修改 Values</li>
+<li><strong>Rollback</strong>：回滚到历史版本</li>
+<li><strong>Uninstall</strong>：卸载 Release</li>
+<li><strong>Auto Upgrade</strong>：配置自动升级策略</li>
+</ul>
+<p><strong>代码位置</strong>：</p>
+<ul>
+<li>Helm Charts 列表：<code>ui/src/pages/helm-chart-list-page.tsx</code></li>
+<li>Helm Chart 详情：<code>ui/src/pages/helm-chart-detail-page.tsx</code></li>
+<li>Helm Releases 列表：<code>ui/src/pages/helmrelease-list-page.tsx</code></li>
+<li>Helm Release 详情：<code>ui/src/pages/helmrelease-detail.tsx</code></li>
+</ul>
+<hr>
+<h2>7. 终端功能 (Terminal)</h2>
+<h3>7.1 容器终端 (Pod Terminal)</h3>
+<p><strong>入口</strong>：Pod 详情页 → <strong>Terminal Tab</strong></p>
+<p>功能：进入 Pod 内某个容器的 Shell。</p>
+<p><strong>前提</strong>：Pod 内必须包含 <code>/bin/sh</code> 或 <code>/bin/bash</code>。</p>
+<h3>7.2 节点终端 (Node Terminal)</h3>
+<p><strong>入口</strong>：Nodes 列表页 → 点击节点行尾的终端图标</p>
+<p>功能：通过创建特权 Pod 进入节点宿主机。</p>
+<p><strong>原理</strong>：创建 <code>privileged: true</code> 的 Pod，使用 <code>nsenter</code> 进入宿主机 PID 1 的 namespace。</p>
+<p><strong>默认镜像</strong>：<code>busybox:latest</code>（可通过 <code>KITE_NODE_TERMINAL_IMAGE</code> 环境变量覆盖）</p>
+<h3>7.3 Kubectl 控制台</h3>
+<p><strong>入口</strong>：侧边栏底部 / 顶部命令行图标</p>
+<p>功能：在浏览器中模拟 kubectl 命令行，执行 kubectl 命令。</p>
+<p><strong>原理</strong>：创建运行 kubectl 镜像的 Pod，配置 kubeconfig，通过 websocket 传输命令和输出。</p>
+<p><strong>默认镜像</strong>：<code>zzde/kubectl:latest</code>（可通过 <code>KITE_KUBECTL_TERMINAL_IMAGE</code> 环境变量覆盖）</p>
+<p><strong>代码位置</strong>：<code>pkg/terminal/</code></p>
+<hr>
+<h2>8. AI 助手</h2>
+<h3>8.1 入口</h3>
+<ul>
+<li>页面右下角悬浮按钮</li>
+<li>侧边栏 AI 图标</li>
+<li>独立页面 <code>/ai-chat-box</code></li>
+</ul>
+<h3>8.2 功能</h3>
+<ul>
+<li><strong>自然语言查询</strong>：&quot;列出 default 命名空间下所有 Pod&quot;</li>
+<li><strong>资源诊断</strong>：&quot;为什么这个 Pod 处于 Pending 状态？&quot;</li>
+<li><strong>YAML 生成</strong>：&quot;创建一个 Nginx Deployment&quot;</li>
+<li><strong>日志分析</strong>：分析 Pod 日志并给出结论</li>
+<li><strong>工具调用</strong>：AI 可以调用 Kite 后端工具执行实际操作（创建/修改/删除资源），需要用户授权</li>
+</ul>
+<h3>8.3 配置</h3>
+<p>在 <strong>Settings → AI Providers</strong> 中配置：</p>
+<ul>
+<li>OpenAI API Key</li>
+<li>模型选择</li>
+<li>系统提示词</li>
+</ul>
+<p><strong>代码位置</strong>：<code>pkg/ai/</code></p>
+<hr>
+<h2>9. 全局搜索</h2>
+<h3>9.1 入口</h3>
+<ul>
+<li>顶部导航栏搜索框</li>
+<li>快捷键 <code>Cmd/Ctrl + K</code></li>
+</ul>
+<h3>9.2 功能</h3>
+<ul>
+<li>跨所有资源类型搜索</li>
+<li>支持标签选择器搜索（如 <code>app=nginx</code>）</li>
+<li>搜索结果按资源类型分组</li>
+<li>点击结果直接跳转到资源详情页</li>
+</ul>
+<p><strong>代码位置</strong>：<code>ui/src/components/global-search.tsx</code></p>
+<hr>
+<h2>10. 设置 (Settings)</h2>
+<h3>10.1 设置分类</h3>
+<p><strong>Settings 页面包含以下模块</strong>：</p>
+<table>
+<thead>
+<tr>
+<th>模块</th>
+<th>功能</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Profile</strong></td>
+<td>用户信息、修改密码、MFA 配置</td>
+</tr>
+<tr>
+<td><strong>Users</strong></td>
+<td>用户管理（管理员可见）、创建/编辑/删除用户</td>
+</tr>
+<tr>
+<td><strong>Roles</strong></td>
+<td>RBAC 角色管理</td>
+</tr>
+<tr>
+<td><strong>Clusters</strong></td>
+<td>集群配置、Prometheus 配置</td>
+</tr>
+<tr>
+<td><strong>Helm Repositories</strong></td>
+<td>Helm 仓库管理</td>
+</tr>
+<tr>
+<td><strong>AI Providers</strong></td>
+<td>AI 提供商配置</td>
+</tr>
+<tr>
+<td><strong>Appearance</strong></td>
+<td>主题切换（Light/Dark/System）</td>
+</tr>
+<tr>
+<td><strong>General</strong></td>
+<td>全局侧边栏偏好设置</td>
+</tr>
+</tbody>
+</table>
+<h3>10.2 集群管理</h3>
+<p><strong>入口</strong>：Settings → Clusters</p>
+<ul>
+<li>查看已连接的集群</li>
+<li>为每个集群配置独立的 Prometheus 地址</li>
+<li>配置集群访问权限</li>
+</ul>
+<p><strong>代码位置</strong>：<code>ui/src/pages/settings/</code></p>
+<hr>
+<h2>11. 监控与可观测性</h2>
+<h3>11.1 Prometheus 集成</h3>
+<p>Kite 支持接入 Prometheus 展示监控图表：</p>
+<ul>
+<li><strong>Pod 监控</strong>：CPU、内存、网络、磁盘 I/O 使用率</li>
+<li><strong>Node 监控</strong>：CPU、内存、磁盘使用率</li>
+<li><strong>Deployment 监控</strong>：聚合的 Pod 指标</li>
+</ul>
+<p><strong>配置</strong>：Settings → Clusters → 编辑集群 → 填写 Prometheus URL</p>
+<h3>11.2 日志查看</h3>
+<p><strong>入口</strong>：Pod 详情页 → <strong>Logs Tab</strong></p>
+<p>功能：</p>
+<ul>
+<li>实时日志流（WebSocket）</li>
+<li>按容器筛选</li>
+<li>关键字搜索</li>
+<li>时间范围选择</li>
+<li>日志下载</li>
+</ul>
+<p><strong>代码位置</strong>：<code>ui/src/components/log-viewer.tsx</code></p>
+<hr>
+<h2>12. 资源操作路径速查</h2>
+<table>
+<thead>
+<tr>
+<th>操作</th>
+<th>路径</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>查看 Pod 日志</td>
+<td>Workloads → Pod → 点击名称 → Logs Tab</td>
+</tr>
+<tr>
+<td>进入容器终端</td>
+<td>Workloads → Pod → 点击名称 → Terminal Tab</td>
+</tr>
+<tr>
+<td>扩缩容 Deployment</td>
+<td>Workloads → Deployment → 点击名称 → 点击 Scale 按钮</td>
+</tr>
+<tr>
+<td>编辑资源 YAML</td>
+<td>任意资源 → 详情页 → YAML Tab → 修改 → Save</td>
+</tr>
+<tr>
+<td>查看资源事件</td>
+<td>任意资源 → 详情页 → Events Tab</td>
+</tr>
+<tr>
+<td>查看关联资源</td>
+<td>任意资源 → 详情页 → Related Tab</td>
+</tr>
+<tr>
+<td>安装 Helm Chart</td>
+<td>Application → Helm Charts → 搜索 → Install</td>
+</tr>
+<tr>
+<td>升级 Helm Release</td>
+<td>Application → Helm Releases → 点击名称 → Upgrade</td>
+</tr>
+<tr>
+<td>回滚 Helm Release</td>
+<td>Application → Helm Releases → 点击名称 → History Tab → Rollback</td>
+</tr>
+<tr>
+<td>进入节点 Shell</td>
+<td>Other → Nodes → 点击行尾终端图标</td>
+</tr>
+<tr>
+<td>全局搜索资源</td>
+<td>顶部搜索框 / Cmd+K</td>
+</tr>
+<tr>
+<td>创建资源</td>
+<td>顶部 Create 按钮 / 列表页 Create 按钮</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2>附录 A：环境变量配置</h2>
+<table>
+<thead>
+<tr>
+<th>环境变量</th>
+<th>默认值</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>PORT</code></td>
+<td><code>8080</code></td>
+<td>服务端口</td>
+</tr>
+<tr>
+<td><code>JWT_SECRET</code></td>
+<td>-</td>
+<td>JWT 密钥</td>
+</tr>
+<tr>
+<td><code>KITE_ENCRYPT_KEY</code></td>
+<td>-</td>
+<td>加密密钥</td>
+</tr>
+<tr>
+<td><code>DB_TYPE</code></td>
+<td><code>sqlite</code></td>
+<td>数据库类型</td>
+</tr>
+<tr>
+<td><code>DB_DSN</code></td>
+<td>-</td>
+<td>数据库连接串</td>
+</tr>
+<tr>
+<td><code>KITE_BASE</code></td>
+<td><code>/</code></td>
+<td>基础路径</td>
+</tr>
+<tr>
+<td><code>KITE_NODE_TERMINAL_IMAGE</code></td>
+<td><code>busybox:latest</code></td>
+<td>节点终端镜像</td>
+</tr>
+<tr>
+<td><code>KITE_KUBECTL_TERMINAL_IMAGE</code></td>
+<td><code>zzde/kubectl:latest</code></td>
+<td>Kubectl 终端镜像</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2>附录 B：RBAC 权限</h2>
+<p>Kite 自带 RBAC 系统，支持：</p>
+<ul>
+<li><strong>Role</strong>：定义对特定资源的操作权限（CRUD）</li>
+<li><strong>Cluster Role</strong>：集群级资源权限</li>
+<li><strong>User</strong>：用户管理</li>
+<li><strong>API Key</strong>：程序化访问</li>
+</ul>
+<p>权限检查顺序：</p>
+<ol>
+<li>检查用户是否为 SuperUser</li>
+<li>检查用户的 Role 是否有对应权限</li>
+<li>拒绝访问</li>
+</ol>
+<hr>
+<p><em>文档生成时间：2026-07-28</em>
+<em>基于 Kite 源码版本分析</em></p>
+
+</body>
+</html>

@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/zxh326/kite/pkg/baseline"
 	"github.com/zxh326/kite/pkg/model"
 	"golang.org/x/crypto/ssh"
 )
@@ -29,7 +31,6 @@ type provisionTask struct {
 var (
 	provisionTasks   = map[string]*provisionTask{}
 	provisionTasksMu sync.Mutex
-	provisionSeq     int
 )
 
 const defaultK8sVersion = "v1.28.8"
@@ -54,11 +55,22 @@ func (cm *ClusterManager) ProvisionCluster(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	// 基线优先：默认用「当前生效的 k8s 基线」里的版本和底座包目录，
+	// 这样在页面上回退基线后，下一次下发就会用到旧版本（真正的回退）。
+	baselineDir := baseline.Dir("k8s")
 	if req.Version == "" {
-		req.Version = defaultK8sVersion
+		if v := baseline.EffectiveK8sVersion(); v != "" {
+			req.Version = v
+		} else {
+			req.Version = defaultK8sVersion
+		}
 	}
 	if req.PackageDir == "" {
-		req.PackageDir = "/data/pkg"
+		if baselineDir != "" {
+			req.PackageDir = baselineDir
+		} else {
+			req.PackageDir = "/data/pkg"
+		}
 	}
 
 	workDir := filepath.Join("/data/clusterone", "provision-"+time.Now().Format("20060102-150405"))
@@ -74,9 +86,20 @@ func (cm *ClusterManager) ProvisionCluster(c *gin.Context) {
 		return
 	}
 
-	provisionTasksMu.Lock()
-	provisionSeq++
-	id := fmt.Sprintf("%d", provisionSeq)
+	// 任务落库：页面关闭/刷新后仍可在任务列表里查到
+	nodesJSON, _ := json.Marshal(req.Nodes)
+	rec := &model.ProvisionTask{
+		Name:       req.Name,
+		Nodes:      string(nodesJSON),
+		Status:     "running",
+		Dir:        workDir,
+		PackageDir: req.PackageDir,
+	}
+	if err := model.DB.Create(rec).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	id := fmt.Sprintf("%d", rec.ID)
 	task := &provisionTask{
 		ID:        id,
 		Name:      req.Name,
@@ -85,6 +108,7 @@ func (cm *ClusterManager) ProvisionCluster(c *gin.Context) {
 		LogPath:   logPath,
 		ConfigDir: workDir,
 	}
+	provisionTasksMu.Lock()
 	provisionTasks[id] = task
 	provisionTasksMu.Unlock()
 
@@ -93,29 +117,92 @@ func (cm *ClusterManager) ProvisionCluster(c *gin.Context) {
 	c.JSON(http.StatusAccepted, gin.H{"taskId": id, "status": "running"})
 }
 
-// GetProvisionStatus 返回下发任务的进度与日志。
+// GetProvisionStatus 返回下发任务的进度与日志（先查内存，再回落库）。
 func (cm *ClusterManager) GetProvisionStatus(c *gin.Context) {
+	id := c.Param("id")
 	provisionTasksMu.Lock()
-	task, ok := provisionTasks[c.Param("id")]
+	task, ok := provisionTasks[id]
 	provisionTasksMu.Unlock()
-	if !ok {
-		c.JSON(http.StatusNotFound, gin.H{"error": "task not found"})
-		return
+
+	name, status, dir := "", "", ""
+	if ok {
+		name, status, dir = task.Name, task.Status, task.ConfigDir
+	} else {
+		var rec model.ProvisionTask
+		if err := model.DB.First(&rec, "id = ?", id).Error; err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"error": "task not found"})
+			return
+		}
+		name, status, dir = rec.Name, rec.Status, rec.Dir
 	}
 	log := ""
-	if b, err := os.ReadFile(task.LogPath); err == nil {
+	if b, err := os.ReadFile(filepath.Join(dir, "deploy.log")); err == nil {
 		log = string(b)
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"id":     task.ID,
-		"name":   task.Name,
-		"status": task.Status,
+		"id":     id,
+		"name":   name,
+		"status": status,
 		"log":    log,
 	})
 }
 
+// ListProvisionTasks 下发任务列表（最近 50 条），运行中的状态以内存为准。
+func (cm *ClusterManager) ListProvisionTasks(c *gin.Context) {
+	var list []model.ProvisionTask
+	model.DB.Order("id desc").Limit(50).Find(&list)
+	provisionTasksMu.Lock()
+	for i := range list {
+		if t, ok := provisionTasks[fmt.Sprintf("%d", list[i].ID)]; ok {
+			list[i].Status = t.Status
+		}
+	}
+	provisionTasksMu.Unlock()
+	c.JSON(http.StatusOK, list)
+}
+
+// MarkInterruptedProvisionTasks 启动时把库里残留的 running 标记为中断（进程已不在）。
+func MarkInterruptedProvisionTasks() {
+	model.DB.Model(&model.ProvisionTask{}).Where("status = ?", "running").Update("status", "interrupted")
+}
+
+// baselineRootPrefix 标记「packageDir 指向基线目录」。
+const baselineRootPrefix = "/data/clusterone/baselines/"
+
+// preparePackageCopy 把底座包复制到工作目录：kubekey 全量复制（kk 会写状态），其余目录硬链接。
+func preparePackageCopy(src, dst string, logFile *os.File) error {
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		from := filepath.Join(src, e.Name())
+		to := filepath.Join(dst, e.Name())
+		var cmd *exec.Cmd
+		if e.Name() == "kubekey" {
+			cmd = exec.Command("cp", "-a", from, to)
+		} else {
+			cmd = exec.Command("cp", "-al", from, to)
+		}
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("复制 %s 失败: %w", e.Name(), err)
+		}
+	}
+	return nil
+}
+
 // runDeployProvision 直接在 ClusterOne 内执行「下发集群」核心链路：
-//   解压离线二进制 → SSH 配置各节点 containerd（指向 Harbor）→ kk create cluster
+//
+//	解压离线二进制 → SSH 配置各节点 containerd（指向 Harbor）→ kk create cluster
+//
 // 镜像从中心仓 Harbor 拉取，不再依赖 k8s-deploy 的 deploy 二进制。
 func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes []provisionNode) {
 	logFile, err := os.Create(task.LogPath)
@@ -124,6 +211,21 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes [
 		return
 	}
 	defer logFile.Close()
+
+	// 基线目录是只读资产：kk 会往 packageDir/kubekey/kubekey 下写解压产物和节点状态目录
+	//（k8s-nodeN、logs），直接用它当工作目录会污染基线，并让 kk 误判「节点已有 etcd」。
+	// 这里把底座包复制到本次任务的工作目录再用：kubekey 完整复制（kk 会改写），
+	// images/依赖目录用硬链接（同一 inode，不额外占盘）。
+	if strings.HasPrefix(packageDir, baselineRootPrefix) {
+		workPkg := filepath.Join(filepath.Dir(cfgPath), "pkg")
+		if err := preparePackageCopy(packageDir, workPkg, logFile); err != nil {
+			fmt.Fprintf(logFile, "\n[clusterone] 复制底座包失败: %v\n", err)
+			markProvisionStatus(task, "failed")
+			return
+		}
+		fmt.Fprintf(logFile, "[clusterone] 底座包已复制到工作目录 %s（基线保持只读）\n", workPkg)
+		packageDir = workPkg
+	}
 
 	kk := locateKK(packageDir)
 	if kk == "" {
@@ -184,6 +286,10 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes [
 			markProvisionStatus(task, "failed")
 			return
 		}
+		// 预置 kubelet 默认 sandbox（registry.k8s.io/pause:3.10.1），否则首次 kubeadm init 会去拉公网镜像失败
+		if err := prepareKubeletPause(n, packageDir, logFile); err != nil {
+			fmt.Fprintf(logFile, "[clusterone] 节点 %s 预置 pause 失败（继续）: %v\n", n.Address, err)
+		}
 	}
 
 	// 创建集群：镜像从中心仓 Harbor 拉取。
@@ -205,9 +311,19 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes [
 		_ = os.WriteFile(filepath.Join(stableDir, task.Name+".yaml"), b, 0o600)
 	}
 
-	// 纯内网环境补丁：flannel --iface + coredns forward 循环
+	// 纯内网环境补丁：flannel --iface + coredns forward 循环 + 每节点的 nft/ipvs0 修正
 	if len(nodes) > 0 {
 		patchClusterNetworking(logFile, nodes[0])
+		// nft 的 FORWARD policy 与 kube-ipvs0 是每个节点各自的状态，必须逐节点修
+		for _, n := range nodes[1:] {
+			patchNodeForwarding(logFile, n)
+		}
+		// kubectl 自动补全（每台节点都装，运维登录即用）
+		for _, n := range nodes {
+			installKubectlCompletion(logFile, n)
+		}
+		// 节点间 SSH 全网格免密（与 k8s-deploy 的 passwordless 步骤对齐）
+		setupPasswordlessSSH(logFile, nodes)
 	}
 
 	// 自动纳管：SSH 到首个节点取 kubeconfig，注册进集群列表
@@ -221,6 +337,108 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes [
 
 	fmt.Fprintf(logFile, "\n[clusterone] 集群底座下发成功\n")
 	markProvisionStatus(task, "success")
+	// 工作目录只留日志：pkg 副本每次约 1G（kk + 依赖），不清会持续吃盘
+	_ = os.RemoveAll(filepath.Join(filepath.Dir(task.LogPath), "pkg"))
+}
+
+// setupPasswordlessSSH 配置节点间 SSH 全网格免密（与 k8s-deploy 的 passwordless 步骤一致）：
+// 每节点生成 id_rsa → 收集所有公钥 → 合并去重写入每台节点的 authorized_keys，
+// 结果是任意节点都能免密访问其它节点（1→2/3、2→1/3、3→1/2，加节点同理）。
+func setupPasswordlessSSH(logFile *os.File, nodes []provisionNode) {
+	if len(nodes) == 0 {
+		return
+	}
+	genScript := `mkdir -p $HOME/.ssh && chmod 700 $HOME/.ssh
+if [ ! -f $HOME/.ssh/id_rsa ]; then ssh-keygen -t rsa -b 4096 -f $HOME/.ssh/id_rsa -N "" -C "clusterone" >/dev/null 2>&1; fi
+cat $HOME/.ssh/id_rsa.pub 2>/dev/null
+`
+	pubkeys := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		out, err := runNodeCommand(n, genScript)
+		if err != nil {
+			fmt.Fprintf(logFile, "[clusterone] %s 生成/读取 SSH 密钥失败: %v\n", n.Address, err)
+			continue
+		}
+		for _, line := range strings.Split(out, "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "ssh-rsa ") || strings.HasPrefix(line, "ssh-ed25519 ") {
+				pubkeys = append(pubkeys, line)
+				break
+			}
+		}
+	}
+	if len(pubkeys) == 0 {
+		fmt.Fprintf(logFile, "[clusterone] 未收集到任何公钥，跳过节点间免密\n")
+		return
+	}
+	ok := 0
+	for _, n := range nodes {
+		var b strings.Builder
+		b.WriteString("mkdir -p $HOME/.ssh && chmod 700 $HOME/.ssh\n")
+		b.WriteString("TMP_AUTH=$(mktemp)\n")
+		b.WriteString("if [ -f $HOME/.ssh/authorized_keys ]; then cat $HOME/.ssh/authorized_keys >> \"$TMP_AUTH\"; fi\n")
+		for _, pk := range pubkeys {
+			fmt.Fprintf(&b, "echo '%s' >> \"$TMP_AUTH\"\n", pk)
+		}
+		b.WriteString("sort -u \"$TMP_AUTH\" > $HOME/.ssh/authorized_keys\n")
+		b.WriteString("rm -f \"$TMP_AUTH\"\n")
+		b.WriteString("chmod 600 $HOME/.ssh/authorized_keys\n")
+		b.WriteString("echo AUTH_KEYS_UPDATED\n")
+		if out, err := runNodeCommand(n, b.String()); err != nil {
+			fmt.Fprintf(logFile, "[clusterone] %s 分发公钥失败: %v\n%s\n", n.Address, err, out)
+			continue
+		}
+		ok++
+	}
+	fmt.Fprintf(logFile, "[clusterone] 节点间 SSH 免密已配置（%d 台节点 × %d 个公钥）\n", ok, len(pubkeys))
+}
+
+// installKubectlCompletion 给节点配置 kubectl 自动补全（含 k 别名）。
+func installKubectlCompletion(logFile *os.File, n provisionNode) {
+	script := `set +e
+command -v kubectl >/dev/null 2>&1 || exit 0
+mkdir -p /etc/bash_completion.d
+kubectl completion bash > /etc/bash_completion.d/kubectl 2>/dev/null || exit 0
+for rc in /root/.bashrc /home/*/.bashrc; do
+  [ -f "$rc" ] || continue
+  grep -q 'bash_completion.d/kubectl' "$rc" 2>/dev/null || printf '\n# kubectl 自动补全\nsource /etc/bash_completion.d/kubectl 2>/dev/null || true\n' >> "$rc"
+  grep -q 'alias k=kubectl' "$rc" 2>/dev/null || printf 'alias k=kubectl\ncomplete -o default -F __start_kubectl k\n' >> "$rc"
+done
+echo kubectl-completion-ready
+`
+	out, err := runNodeCommand(n, script)
+	if err != nil {
+		fmt.Fprintf(logFile, "[clusterone] %s kubectl 补全配置失败: %v\n", n.Address, err)
+		return
+	}
+	if s := strings.TrimSpace(out); s != "" {
+		fmt.Fprintf(logFile, "[clusterone] %s 补全: %s\n", n.Address, s)
+	}
+}
+
+// patchNodeForwarding 只做每节点的转发/ipvs 修正（集群级补丁只对首节点做一次即可）。
+func patchNodeForwarding(logFile *os.File, n provisionNode) {
+	script := `set +e
+if nft list chain ip filter FORWARD >/dev/null 2>&1; then
+  if nft list chain ip filter FORWARD 2>/dev/null | grep -q 'policy drop'; then
+    nft 'add chain ip filter FORWARD { type filter hook forward priority filter; policy accept; }' >/dev/null 2>&1 && echo nft-forward-accept
+  fi
+fi
+if ip link show kube-ipvs0 >/dev/null 2>&1; then
+  ip link set kube-ipvs0 up 2>/dev/null && echo ipvs0-up
+fi
+# nodelocaldns 的 dummy 接口必须是 UP，否则 pod 的 DNS（169.254.25.10）全部解析失败
+if ip link show nodelocaldns >/dev/null 2>&1; then
+  ip link set nodelocaldns up 2>/dev/null && echo nodelocaldns-up
+fi
+`
+	out, err := runNodeCommand(n, script)
+	if err != nil {
+		fmt.Fprintf(logFile, "[clusterone] %s 网络修正失败: %v\n%s\n", n.Address, err, out)
+		return
+	}
+	fmt.Fprintf(logFile, "[clusterone] %s 网络修正: %s\n", n.Address,
+		strings.ReplaceAll(strings.TrimSpace(out), "\n", "; "))
 }
 
 // patchClusterNetworking 修复纯内网环境两个常见问题（无默认路由 → flannel 显式 --iface；
@@ -242,6 +460,26 @@ func patchClusterNetworking(logFile *os.File, n provisionNode) {
 		fmt.Fprintf(logFile, "[clusterone] coredns 补丁失败: %v\n%s\n", err, out)
 	} else {
 		fmt.Fprintf(logFile, "[clusterone] coredns forward 已移除\n")
+	}
+
+	// 节点装了 docker 时，docker 会用 nftables 建 `table ip filter` 的 FORWARD 链且 policy=drop，
+	// 而 flannel/kube-proxy 写的是 iptables(legacy) 表；nft 的 forward drop 会让跨节点 pod 流量
+	// 在转发阶段被丢弃（表现为：同节点 pod 通、跨节点全不通、node→对端 cni0 却可达）。
+	// kube-proxy 用 ipvs 模式时，kube-ipvs0 必须 UP，否则所有 ClusterIP（含 apiserver 10.233.0.1）不通。
+	fixScript := `set +e
+if nft list chain ip filter FORWARD >/dev/null 2>&1; then
+  if nft list chain ip filter FORWARD 2>/dev/null | grep -q 'policy drop'; then
+    nft 'add chain ip filter FORWARD { type filter hook forward priority filter; policy accept; }' >/dev/null 2>&1 && echo nft-forward-accept
+  fi
+fi
+if ip link show kube-ipvs0 >/dev/null 2>&1; then
+  ip link set kube-ipvs0 up 2>/dev/null && echo ipvs0-up
+fi
+`
+	if out, err := runNodeCommand(n, fixScript); err != nil {
+		fmt.Fprintf(logFile, "[clusterone] 网络修正失败: %v\n%s\n", err, out)
+	} else {
+		fmt.Fprintf(logFile, "[clusterone] 网络修正: %s\n", strings.ReplaceAll(strings.TrimSpace(out), "\n", "; "))
 	}
 }
 
@@ -346,6 +584,75 @@ func configureNodeContainerd(n provisionNode, registryIP string, logFile *os.Fil
 	return nil
 }
 
+// prepareKubeletPause 把离线包的 pause 镜像预置成 kubelet 默认 sandbox 名（registry.k8s.io/pause:3.10.1），
+// 避免 kubeadm init 首次启动 kubelet 时去拉公网 registry.k8s.io（内网无 DNS，直接失败）。
+func prepareKubeletPause(n provisionNode, packageDir string, logFile *os.File) error {
+	pauseTar := filepath.Join(packageDir, "images", "kubekey", "pause-3.9.tar")
+	if _, err := os.Stat(pauseTar); err != nil {
+		return fmt.Errorf("pause 离线包不存在: %w", err)
+	}
+	if err := copyFileToNode(n, pauseTar, "/tmp/pause-3.9.tar", "+r"); err != nil {
+		return err
+	}
+	script := `set -e
+ctr -n k8s.io images import /tmp/pause-3.9.tar >/dev/null 2>&1 || true
+if ! ctr -n k8s.io images ls -q 2>/dev/null | grep -q 'registry.k8s.io/pause:3.10.1'; then
+  ctr -n k8s.io images tag registry.cn-beijing.aliyuncs.com/kubesphereio/pause:3.9 registry.k8s.io/pause:3.10.1 2>/dev/null || true
+fi
+if ! ctr -n k8s.io images ls -q 2>/dev/null | grep -q 'registry.k8s.io/pause:3.10.1'; then
+  ctr -n k8s.io images tag 192.168.173.21/kubesphereio/pause:3.9 registry.k8s.io/pause:3.10.1 2>/dev/null || true
+fi
+rm -f /tmp/pause-3.9.tar
+ctr -n k8s.io images ls -q 2>/dev/null | grep -q 'registry.k8s.io/pause:3.10.1' && echo pause-ready
+`
+	out, err := runNodeCommand(n, script)
+	if err != nil {
+		return fmt.Errorf("%v %s", err, strings.TrimSpace(out))
+	}
+	fmt.Fprintf(logFile, "  pause 预置: %s\n", strings.TrimSpace(out))
+	return mirrorImagesOnNode(n, logFile)
+}
+
+// mirrorImages 是需要从 Harbor 预置成「公网镜像名」的清单：
+// 有些 chart/operator 把镜像写死成 docker.io/xxx（离线环境无 DNS），提前 tag 好即可直接命中本地。
+var mirrorImages = [][2]string{
+	{"pingcap/tidb-operator:v1.6.6", "docker.io/pingcap/tidb-operator:v1.6.6"},
+}
+
+// mirrorImagesOnNode 把中心仓里的镜像 tag 成公网名字，避免离线环境拉 docker.io 失败。
+func mirrorImagesOnNode(n provisionNode, logFile *os.File) error {
+	var b strings.Builder
+	b.WriteString("set +e\n")
+	// 本地盘组件的落盘目录（local PV 的 path 必须预先存在，否则 mount 失败）：
+	// kk 生成的节点名是 k8s-nodeN，PV 路径按 /data/<comp>/<nodeName>，这里预建一批，
+	// 避免下发 Kafka 等组件时出现 "path ... does not exist" 的挂载失败。
+	b.WriteString("for i in 1 2 3 4 5 6 7 8 9 10; do mkdir -p /data/kafka/k8s-node$i-0 /data/kafka/k8s-node$i-1 /data/kafka/k8s-node$i /data/elasticsearch/k8s-node$i /data/tdengine/k8s-node$i; done 2>/dev/null\n")
+	b.WriteString("mkdir -p /data/kafka /data/elasticsearch /data/tdengine 2>/dev/null\n")
+	// 注意：不要预建 /etc/ssl/etcd/ssl（空目录会被 kk 当作「已有证书」复用而报错），
+	// 也不要删 /usr/local/bin/etcd*——kk 的 ExistETCDHealthCheck 需要 etcdctl。
+	// 节点重置彻底后（/etc/ssl/etcd 有 ca.pem+ca-key.pem）kk 会走 GenerateETCDCerts。
+	b.WriteString("systemctl disable --now etcd >/dev/null 2>&1; rm -f /etc/systemd/system/etcd.service >/dev/null 2>&1; systemctl daemon-reload >/dev/null 2>&1\n")
+	for _, kv := range mirrorImages {
+		src := "192.168.173.21/" + kv[0]
+		dst := kv[1]
+		fmt.Fprintf(&b, `if ! ctr -n k8s.io images ls -q 2>/dev/null | grep -q '%s'; then
+  ctr -n k8s.io images pull --plain-http --user admin:Harbor@2026cnit %s >/dev/null 2>&1
+  ctr -n k8s.io images tag %s %s >/dev/null 2>&1
+fi
+ctr -n k8s.io images ls -q 2>/dev/null | grep -q '%s' && echo 'mirror-ready %s'
+`, dst, src, src, dst, dst, dst)
+	}
+	out, err := runNodeCommand(n, b.String())
+	if err != nil {
+		fmt.Fprintf(logFile, "  [警告] 预置镜像失败: %v %s\n", err, strings.TrimSpace(out))
+		return nil
+	}
+	if s := strings.TrimSpace(out); s != "" {
+		fmt.Fprintf(logFile, "  镜像预置: %s\n", strings.ReplaceAll(s, "\n", "; "))
+	}
+	return nil
+}
+
 // renderContainerdSetupScript 生成 containerd 配置脚本。
 // registryIP 非空时同时写入 /etc/hosts，让节点能解析 registry.cnit.local（离线包用节点本地仓库）。
 func renderContainerdSetupScript(registryIP string) string {
@@ -378,11 +685,46 @@ OOMScoreAdjust=-999
 [Install]
 WantedBy=multi-user.target
 UNIT
-cat > /etc/containerd/config.toml <<'CONFIG'
+# containerd 2.x 把 CRI 插件拆成 io.containerd.cri.v1.runtime / .images，
+# 旧的 io.containerd.grpc.v1.cri 路径在 2.x 上不再加载（crictl 会报 unknown service）。
+# sandbox_image 用 kk 离线包导入的名字，避免依赖 Harbor。
+CONTAINERD_MAJOR=$(/usr/bin/containerd --version 2>/dev/null | awk '{print $3}' | sed 's/^v//' | cut -d. -f1)
+if [ "${CONTAINERD_MAJOR:-1}" -ge 2 ] 2>/dev/null; then
+  cat > /etc/containerd/config.toml <<'CONFIG2'
+version = 2
+[plugins]
+  [plugins."io.containerd.cri.v1.runtime"]
+    sandbox_image = "registry.cn-beijing.aliyuncs.com/kubesphereio/pause:3.9"
+    [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runc]
+      runtime_type = "io.containerd.runc.v2"
+      [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runc.options]
+        SystemdCgroup = true
+  [plugins."io.containerd.cri.v1.images"]
+    [plugins."io.containerd.cri.v1.images".registry]
+      [plugins."io.containerd.cri.v1.images".registry.mirrors]
+        [plugins."io.containerd.cri.v1.images".registry.mirrors."192.168.173.21"]
+          endpoint = ["http://192.168.173.21"]
+        [plugins."io.containerd.cri.v1.images".registry.mirrors."registry.cnit.local"]
+          endpoint = ["http://registry.cnit.local:5000"]
+        [plugins."io.containerd.cri.v1.images".registry.mirrors."registry.cnit.local:5000"]
+          endpoint = ["http://registry.cnit.local:5000"]
+      [plugins."io.containerd.cri.v1.images".registry.configs]
+        [plugins."io.containerd.cri.v1.images".registry.configs."192.168.173.21".auth]
+          username = "admin"
+          password = "Harbor@2026cnit"
+        [plugins."io.containerd.cri.v1.images".registry.configs."192.168.173.21".tls]
+          insecure_skip_verify = true
+        [plugins."io.containerd.cri.v1.images".registry.configs."registry.cnit.local".tls]
+          insecure_skip_verify = true
+        [plugins."io.containerd.cri.v1.images".registry.configs."registry.cnit.local:5000".tls]
+          insecure_skip_verify = true
+CONFIG2
+else
+  cat > /etc/containerd/config.toml <<'CONFIG'
 version = 2
 [plugins]
   [plugins."io.containerd.grpc.v1.cri"]
-    sandbox_image = "192.168.173.21/kubesphereio/pause:3.9"
+    sandbox_image = "registry.cn-beijing.aliyuncs.com/kubesphereio/pause:3.9"
     enable_unprivileged_ports = true
     enable_unprivileged_icmp = true
     [plugins."io.containerd.grpc.v1.cri".containerd]
@@ -395,12 +737,14 @@ version = 2
       [plugins."io.containerd.grpc.v1.cri".registry.mirrors]
         [plugins."io.containerd.grpc.v1.cri".registry.mirrors."192.168.173.21"]
           endpoint = ["http://192.168.173.21"]
-        # 节点本地仓库（离线交付包用）：走明文 http，域名由 /etc/hosts 解析
         [plugins."io.containerd.grpc.v1.cri".registry.mirrors."registry.cnit.local"]
           endpoint = ["http://registry.cnit.local:5000"]
         [plugins."io.containerd.grpc.v1.cri".registry.mirrors."registry.cnit.local:5000"]
           endpoint = ["http://registry.cnit.local:5000"]
       [plugins."io.containerd.grpc.v1.cri".registry.configs]
+        [plugins."io.containerd.grpc.v1.cri".registry.configs."192.168.173.21".auth]
+          username = "admin"
+          password = "Harbor@2026cnit"
         [plugins."io.containerd.grpc.v1.cri".registry.configs."192.168.173.21".tls]
           insecure_skip_verify = true
         [plugins."io.containerd.grpc.v1.cri".registry.configs."registry.cnit.local".tls]
@@ -408,10 +752,15 @@ version = 2
         [plugins."io.containerd.grpc.v1.cri".registry.configs."registry.cnit.local:5000".tls]
           insecure_skip_verify = true
 CONFIG
+fi
 systemctl daemon-reload
-systemctl enable --now containerd
+systemctl enable containerd
+# 必须 restart：enable --now 在 containerd 已运行时不会重载新写的 config，
+# 旧配置继续跑会导致 crictl 报 unknown service runtime.v1.ImageService
+systemctl restart containerd
 sleep 3
 systemctl is-active containerd
+crictl version 2>/dev/null | head -2 || true
 `
 
 // locateKK 定位 kk（KubeKey）二进制：依次找 packageDir/artifacts/bin/kk、packageDir/kubekey/kk，回退 PATH。
@@ -441,7 +790,7 @@ func renderClusterConfig(name, version string, nodes []provisionNode) string {
 	names := make([]string, 0, len(nodes))
 	hostLines := make([]string, 0, len(nodes))
 	for i, n := range nodes {
-		hostName := fmt.Sprintf("node-%d", i+1)
+		hostName := fmt.Sprintf("k8s-node%d", i+1)
 		names = append(names, hostName)
 		hostLines = append(hostLines, fmt.Sprintf(
 			"  - {name: %s, address: %s, internalAddress: %s, user: %s, password: %q}",
@@ -455,7 +804,7 @@ func renderClusterConfig(name, version string, nodes []provisionNode) string {
 	return fmt.Sprintf(`apiVersion: kubekey.kubesphere.io/v1alpha2
 kind: Cluster
 metadata:
-  name: %s
+  name: %q
 spec:
   vip: ""
   ntp: "ntp.aliyun.com"

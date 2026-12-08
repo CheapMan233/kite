@@ -10,6 +10,7 @@ import (
 	"github.com/zxh326/kite/pkg/apikeys"
 	"github.com/zxh326/kite/pkg/audit"
 	"github.com/zxh326/kite/pkg/auth"
+	"github.com/zxh326/kite/pkg/baseline"
 	"github.com/zxh326/kite/pkg/cluster"
 	"github.com/zxh326/kite/pkg/environment"
 	"github.com/zxh326/kite/pkg/helm"
@@ -110,6 +111,14 @@ func registerAdminRoutes(r *gin.RouterGroup, authHandler *auth.AuthHandler, cm *
 	clusterAPI.POST("/ssh", cm.AddClusterViaSSH)
 	clusterAPI.POST("/provision", cm.ProvisionCluster)
 	clusterAPI.GET("/provision/:id", cm.GetProvisionStatus)
+	clusterAPI.GET("/provision-tasks", cm.ListProvisionTasks)
+	// 基线：只增不改，current 指针用于回退/切换生效版本
+	adminAPI.GET("/baselines", baseline.ListBaselines)
+	adminAPI.POST("/baselines", baseline.CreateHandler)
+	adminAPI.GET("/baselines/:kind/:version", baseline.GetBaseline)
+	adminAPI.GET("/baselines/:kind/:version/download", baseline.DownloadBaseline)
+	adminAPI.GET("/baselines/download", baseline.DownloadBaselineQuery)
+	adminAPI.POST("/baselines/:kind/current", baseline.SetCurrentHandler)
 	clusterAPI.POST("/import", cm.ImportClustersFromKubeconfig)
 	clusterAPI.PUT("/:id", cm.UpdateCluster)
 	clusterAPI.DELETE("/:id", cm.DeleteCluster)

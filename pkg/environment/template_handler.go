@@ -10,10 +10,20 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/zxh326/kite/pkg/cluster"
 	"github.com/zxh326/kite/pkg/model"
+)
+
+// 工单与单步的执行上限：内置步骤内部有「等 pod / 等端口」的重试，
+// 不设总超时会让任务永远停在 running；连续失败过多则提前中止，避免白跑后面的步骤。
+const (
+	TemplateRunTimeout         = 120 * time.Minute
+	StepRunTimeout             = 15 * time.Minute
+	HelmStepRunTimeout         = 30 * time.Minute
+	maxStepFailuresBeforeAbort = 5
 )
 
 // templateResponse 是 API 返回的模板结构（steps 解析为数组）。
@@ -269,17 +279,26 @@ func ProvisionTemplateHandler(c *gin.Context) {
 	}
 	go func() {
 		w := &taskLogWriter{taskID: task.ID}
+		// 整个工单限时：内置步骤内部有重试（等 pod、等 MySQL 端口），不设总超时会让
+		// 任务无限停在 running。超时后 ctx 取消，各步骤的重试循环随之退出、任务落 failed。
+		ctx, cancel := context.WithTimeout(context.Background(), TemplateRunTimeout)
+		defer cancel()
+		// 「PESS 隔离环境」是单套环境：副本一律 1、没有 redis 哨兵，中间件地址靠 env 注入。
+		// 在工单级别打标，组件步骤（如单独的 Redis 主从）也会按单副本下发。
+		if tpl.Name == isolatedTemplateName {
+			ctx = withIsolatedEnv(ctx)
+		}
 		// 下发前给环境打标签并标记「下发中」，状态机据此显示 provisioning
 		meta := EnvMeta{Owner: owner, App: req.App, Stage: req.Stage}
 		if meta.App == "" {
 			meta.App = tpl.Name
 		}
 		if ns != "" {
-			if err := EnsureEnvMeta(context.Background(), cs, ns, meta); err != nil {
+			if err := EnsureEnvMeta(ctx, cs, ns, meta); err != nil {
 				_, _ = w.Write([]byte("警告: 写入环境标签失败: " + err.Error() + "\n"))
 			}
 		}
-		err := runTemplate(context.Background(), cs, ns, steps, w)
+		err := runTemplate(ctx, cs, ns, steps, w)
 		if ns != "" {
 			ClearProvisioning(context.Background(), cs, ns)
 		}
@@ -368,81 +387,29 @@ func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []
 		}
 	}
 	for i, step := range steps {
+		// 任务总超时或用户终止时，后续步骤不再执行
+		if ctx.Err() != nil {
+			failures += len(steps) - i
+			logf(log, "  任务已终止（%v），跳过剩余 %d 步", ctx.Err(), len(steps)-i)
+			break
+		}
 		logf(log, "[%d/%d] %s (%s)", i+1, len(steps), step.Name, step.Type)
-		switch step.Type {
-		case "helm":
-			if step.Chart == "" || step.Project == "" {
-				logf(log, "  跳过：缺少 project/chart")
-				continue
-			}
-			targetNS := step.Namespace
-			if targetNS == "" {
-				targetNS = ns
-			}
-			if err := createNamespace(ctx, cs, targetNS); err != nil {
-				logf(log, "  警告: 建命名空间失败: %v", err)
-			}
-			if err := installChart(ctx, cs, targetNS, step.Name, step.Project, step.Chart, "", step.Version, "", log); err != nil {
-				failures++
-				logf(log, "  失败: helm 部署失败: %v", err)
-			} else {
-				okCount++
-			}
-		case "sql":
-			if strings.TrimSpace(step.Script) == "" {
-				continue
-			}
-			body := renderStepBody(step.Script, step.Params)
-			if left := unresolvedPlaceholder(body); left != "" {
-				logf(log, "  警告: 占位符 %s 未填值", left)
-			}
-			if err := execSQL(ctx, cs, ns, body, log); err != nil {
-				failures++
-				logf(log, "  失败: SQL 执行失败: %v", err)
-			} else {
-				okCount++
-			}
-		case "script":
-			if strings.TrimSpace(step.Script) == "" {
-				continue
-			}
-			body := renderStepBody(step.Script, step.Params)
-			if left := unresolvedPlaceholder(body); left != "" {
-				logf(log, "  警告: 占位符 %s 未填值", left)
-			}
-			if err := runShellJob(ctx, cs, ns, step.Name, body); err != nil {
-				failures++
-				logf(log, "  失败: 脚本作业创建失败: %v", err)
-			} else {
-				okCount++
-			}
-		case "builtin":
-			if step.Builtin == "" {
-				logf(log, "  跳过：缺少内置动作 key")
-				continue
-			}
-			targetNS := step.Namespace
-			if targetNS == "" {
-				targetNS = ns
-			}
-			if targetNS == "" {
-				failures++
-				logf(log, "  失败: 未指定命名空间")
-				continue
-			}
-			// 内置步骤可能排在业务 Helm 之前，此时命名空间还没被 helm 步骤创建出来
-			if err := createNamespace(ctx, cs, targetNS); err != nil {
-				logf(log, "  警告: 建命名空间失败: %v", err)
-			}
-			if err := runBuiltinStep(ctx, cs, targetNS, step.Builtin, step.Params, log); err != nil {
-				failures++
-				logf(log, "  失败: 内置动作执行失败: %v", err)
-			} else {
-				okCount++
-			}
-		default:
+		// 单步也限时：一个 helm 安装或内置动作不应独占整个工单
+		stepTimeout := StepRunTimeout
+		if step.Type == "helm" {
+			stepTimeout = HelmStepRunTimeout
+		}
+		if err := runOneStep(ctx, stepTimeout, cs, ns, step, log); err != nil {
 			failures++
-			logf(log, "  未知步骤类型: %s", step.Type)
+			logf(log, "  失败: %v", err)
+			// 连续失败过多说明前置条件不满足（如数据库没起来），继续跑后面的步骤只会更慢
+			if okCount == 0 && failures >= maxStepFailuresBeforeAbort {
+				logf(log, "  连续 %d 步失败且无任何成功，终止剩余步骤（请检查前置依赖）", failures)
+				failures += len(steps) - i - 1
+				break
+			}
+		} else {
+			okCount++
 		}
 	}
 	// 模板里已有 builtin 步骤时，收尾动作由步骤本身驱动，不再重复执行旧的隐式收尾
@@ -473,6 +440,76 @@ func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []
 		return fmt.Errorf("模板执行有 %d 步失败（成功 %d 步）", failures, okCount)
 	}
 	return nil
+}
+
+// runOneStep 执行单个模板步骤，并给它单独的时间上限（避免一步拖死整个工单）。
+func runOneStep(ctx context.Context, timeout time.Duration, cs *cluster.ClientSet, ns string, step model.TemplateStep, log io.Writer) error {
+	stepCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	switch step.Type {
+	case "helm":
+		if step.Chart == "" || step.Project == "" {
+			logf(log, "  跳过：缺少 project/chart")
+			return nil
+		}
+		targetNS := step.Namespace
+		if targetNS == "" {
+			targetNS = ns
+		}
+		if err := createNamespace(stepCtx, cs, targetNS); err != nil {
+			logf(log, "  警告: 建命名空间失败: %v", err)
+		}
+		if err := installChart(stepCtx, cs, targetNS, step.Name, step.Project, step.Chart, "", step.Version, "", log); err != nil {
+			return fmt.Errorf("helm 部署失败: %w", err)
+		}
+		return nil
+	case "sql":
+		if strings.TrimSpace(step.Script) == "" {
+			return nil
+		}
+		body := renderStepBody(step.Script, step.Params)
+		if left := unresolvedPlaceholder(body); left != "" {
+			logf(log, "  警告: 占位符 %s 未填值", left)
+		}
+		if err := execSQL(stepCtx, cs, ns, body, log); err != nil {
+			return fmt.Errorf("SQL 执行失败: %w", err)
+		}
+		return nil
+	case "script":
+		if strings.TrimSpace(step.Script) == "" {
+			return nil
+		}
+		body := renderStepBody(step.Script, step.Params)
+		if left := unresolvedPlaceholder(body); left != "" {
+			logf(log, "  警告: 占位符 %s 未填值", left)
+		}
+		if err := runShellJob(stepCtx, cs, ns, step.Name, body); err != nil {
+			return fmt.Errorf("脚本作业创建失败: %w", err)
+		}
+		return nil
+	case "builtin":
+		if step.Builtin == "" {
+			logf(log, "  跳过：缺少内置动作 key")
+			return nil
+		}
+		targetNS := step.Namespace
+		if targetNS == "" {
+			targetNS = ns
+		}
+		if targetNS == "" {
+			return fmt.Errorf("未指定命名空间")
+		}
+		// 内置步骤可能排在业务 Helm 之前，此时命名空间还没被 helm 步骤创建出来
+		if err := createNamespace(stepCtx, cs, targetNS); err != nil {
+			logf(log, "  警告: 建命名空间失败: %v", err)
+		}
+		if err := runBuiltinStep(stepCtx, cs, targetNS, step.Builtin, step.Params, log); err != nil {
+			return fmt.Errorf("内置动作执行失败: %w", err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("未知步骤类型: %s", step.Type)
+	}
 }
 
 // runShellJob 用 busybox Job 在命名空间里执行一段 shell 脚本。

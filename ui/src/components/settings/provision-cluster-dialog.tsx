@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Rocket } from 'lucide-react'
 import { toast } from 'sonner'
 
-import { getProvisionStatus, provisionCluster } from '@/lib/api'
+import { provisionCluster } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -62,29 +62,12 @@ export function ProvisionClusterDialog({
         packageDir: packageDir.trim() || undefined,
       })
       setTaskId(r.taskId)
-      setStatus('running')
-      const timer = setInterval(async () => {
-        try {
-          const s = await getProvisionStatus(r.taskId)
-          setStatus(s.status)
-          setLog(s.log || '')
-          if (s.status === 'success') {
-            clearInterval(timer)
-            setSubmitting(false)
-            toast.success(`集群 ${name} 底座下发成功`)
-            onDone()
-          } else if (s.status === 'failed') {
-            clearInterval(timer)
-            setSubmitting(false)
-            toast.error(`集群 ${name} 底座下发失败`)
-          }
-        } catch {
-          clearInterval(timer)
-          setSubmitting(false)
-        }
-      }, 3000)
+      // 任务已落库：关闭对话框，进度到「下发任务」列表里看，页面关掉也不会丢
+      onDone()
+      toast.success(`集群 ${name} 底座下发任务已提交，可在「下发任务」列表查看进度`)
     } catch (e) {
       toast.error((e as Error)?.message || '提交失败')
+    } finally {
       setSubmitting(false)
     }
   }
@@ -135,7 +118,7 @@ export function ProvisionClusterDialog({
                 id="prov-pkg"
                 value={packageDir}
                 onChange={(e) => setPackageDir(e.target.value)}
-                placeholder="/data/pkg"
+                placeholder="/data/clusterone/pkg"
               />
             </div>
           </div>

@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 )
 
-// tarGzDir 把 srcDir 打成 <srcDir>.tar.gz（产物名 = 目录名.tar.gz，根目录保留目录名）。
+// tarGzDir 把 srcDir 打成 <srcDir>.tar.gz（产物名 = 目录名+tar.gz，根目录保留目录名）。
 func tarGzDir(srcDir string, outPath string) error {
 	f, err := os.Create(outPath)
 	if err != nil {
@@ -37,17 +37,25 @@ func tarGzDir(srcDir string, outPath string) error {
 			return tw.WriteHeader(hdr)
 		}
 		hdr.Typeflag = tar.TypeReg
-		hdr.Size = fi.Size()
-		if err := tw.WriteHeader(hdr); err != nil {
-			return err
-		}
 		fh, err := os.Open(p)
 		if err != nil {
 			return err
 		}
 		defer fh.Close()
-		_, err = io.Copy(tw, fh)
-		return err
+		// 打开后再取一次大小：walk 与读取之间文件可能被写（导出进程并发落盘），
+		// 用旧 size 写 header 会触发 archive/tar: write too long。
+		st, serr := fh.Stat()
+		if serr != nil {
+			return serr
+		}
+		hdr.Size = st.Size()
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		if _, err := io.CopyN(tw, fh, hdr.Size); err != nil && err != io.EOF {
+			return err
+		}
+		return nil
 	})
 	if cerr := tw.Close(); err == nil {
 		err = cerr

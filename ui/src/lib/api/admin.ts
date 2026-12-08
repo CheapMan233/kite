@@ -93,6 +93,20 @@ export const getProvisionStatus = async (
   }>(`/admin/clusters/provision/${id}`)
 }
 
+export interface ProvisionTaskInfo {
+  id: number
+  name: string
+  status: string
+  dir: string
+  packageDir: string
+  createdAt: string
+  updatedAt: string
+}
+
+export const listProvisionTasks = async (): Promise<ProvisionTaskInfo[]> => {
+  return await apiClient.get<ProvisionTaskInfo[]>('/admin/clusters/provision-tasks')
+}
+
 // Update cluster
 export const updateCluster = async (
   id: number,

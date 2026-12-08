@@ -18,6 +18,7 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Textarea } from '@/components/ui/textarea'
 
 interface TemplateStep {
   type: 'helm' | 'script' | 'sql' | 'builtin'
@@ -206,7 +207,19 @@ export function EnvironmentPage() {
 
   const [deployTemplate, setDeployTemplate] = useState<Template | null>(null)
   const [targetCluster, setTargetCluster] = useState('')
+  // 基础底座模板：直接对裸机做 provision（输入节点），不需要选已纳管集群
+  const [provName, setProvName] = useState('')
+  const [provNodes, setProvNodes] = useState('')
+  const [provVersion, setProvVersion] = useState('v1.28.8')
+  const [provPkgDir, setProvPkgDir] = useState('/data/clusterone/pkg')
+  const [provTaskId, setProvTaskId] = useState('')
+  const [provLog, setProvLog] = useState('')
+  const [provStatus, setProvStatus] = useState('')
+  const isBaseTemplate = !!deployTemplate && deployTemplate.name.includes('基础底座')
   const [deploySteps, setDeploySteps] = useState<TemplateStep[]>([])
+  // 中间件模板：下发时勾选要安装的组件（取消勾选的步骤不执行）
+  const [excludedSteps, setExcludedSteps] = useState<number[]>([])
+  const isMiddlewareTemplate = !!deployTemplate && deployTemplate.name.includes('中间件')
   const [batchNS, setBatchNS] = useState('')
   const [batchVersion, setBatchVersion] = useState('')
   const [deploying, setDeploying] = useState(false)
@@ -390,6 +403,7 @@ export function EnvironmentPage() {
 
   const openDeploy = (t: Template) => {
     setDeployTemplate(t)
+    setExcludedSteps([])
     setTargetCluster(currentCluster || clusters[0]?.name || '')
     // 默认选中最新的真实镜像版本，避免默认落到空的 latest
     const pickVersion = (s: TemplateStep) => {
@@ -514,11 +528,16 @@ export function EnvironmentPage() {
       toast.error('请选择目标集群')
       return
     }
+    const steps = deploySteps.filter((_, i) => !excludedSteps.includes(i))
+    if (steps.length === 0) {
+      toast.error('请至少勾选一个组件')
+      return
+    }
     setDeploying(true)
     try {
       const r = await apiClient.post<{ taskId: number }>(
         `/_clusters/${encodeURIComponent(targetCluster)}/env-templates/${deployTemplate.id}/provision`,
-        { steps: deploySteps }
+        { steps }
       )
       const taskId = r.taskId
       setDeployTemplate(null)
@@ -551,6 +570,56 @@ export function EnvironmentPage() {
       }, 3000)
     } catch (e) {
       toast.error((e as Error)?.message || '下发失败')
+    } finally {
+      setDeploying(false)
+    }
+  }
+
+  // 基础底座模板：直接对裸机 provision（不依赖已纳管集群）
+  const submitBaseProvision = async () => {
+    const nodes = provNodes
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((l) => {
+        const [address, user, password] = l.split(/\s+/)
+        return { address, user, password }
+      })
+    if (!nodes.length || nodes.some((n) => !n.address || !n.user || !n.password)) {
+      toast.error('请按「IP 用户名 密码」填写节点（每行一个）')
+      return
+    }
+    setDeploying(true)
+    try {
+      const r = await apiClient.post<{ taskId: string }>('/admin/clusters/provision', {
+        name: provName || nodes[0].address,
+        nodes,
+        version: provVersion,
+        packageDir: provPkgDir,
+      })
+      setProvTaskId(r.taskId)
+      setProvStatus('running')
+      // 任务已落库：关闭对话框，进度到「下发任务」列表看
+      setDeployTemplate(null)
+      toast.success(`集群 ${provName || nodes[0].address} 底座下发任务已提交，可在「下发任务」列表查看进度`)
+      const timer = window.setInterval(async () => {
+        try {
+          const st = await apiClient.get<{ status: string; log?: string }>(
+            `/admin/clusters/provision/${r.taskId}`
+          )
+          setProvStatus(st.status)
+          setProvLog(st.log || '')
+          if (st.status === 'success' || st.status === 'failed') {
+            window.clearInterval(timer)
+            if (st.status === 'success') toast.success('底座下发完成')
+            else toast.error('底座下发失败，请查看日志')
+          }
+        } catch {
+          /* 继续轮询 */
+        }
+      }, 3000)
+    } catch (e) {
+      toast.error((e as Error)?.message || '提交失败')
     } finally {
       setDeploying(false)
     }
@@ -1738,23 +1807,99 @@ export function EnvironmentPage() {
           <DialogHeader>
             <DialogTitle>下发「{deployTemplate?.name}」</DialogTitle>
             <DialogDescription>
-              选目标集群，确认每个模块的命名空间和镜像版本，提交后生成工单。
+              {isBaseTemplate
+                ? '输入节点 IP / 账号密码，后端生成 KubeKey 配置并调用 deploy 建集群（异步骤，含 Longhorn）。'
+                : '选目标集群，确认每个模块的命名空间和镜像版本，提交后生成工单。'}
             </DialogDescription>
           </DialogHeader>
-          <div className="space-y-2">
-            <Label>目标集群</Label>
-            <select
-              value={targetCluster}
-              onChange={(e) => setTargetCluster(e.target.value)}
-              className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
-            >
-              {clusters.map((c) => (
-                <option key={c.name} value={c.name}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-          </div>
+          {isBaseTemplate ? (
+            <>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-2">
+                  <Label>集群名 *</Label>
+                  <Input
+                    value={provName}
+                    onChange={(e) => setProvName(e.target.value)}
+                    placeholder="例如 173.86"
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label>K8s 版本</Label>
+                  <Input value={provVersion} onChange={(e) => setProvVersion(e.target.value)} />
+                </div>
+              </div>
+              <div className="space-y-2">
+                <Label>节点列表 *（每行：IP 用户名 密码）</Label>
+                <Textarea
+                  value={provNodes}
+                  onChange={(e) => setProvNodes(e.target.value)}
+                  rows={5}
+                  className="font-mono text-xs"
+                  placeholder={
+                    '192.168.173.86 root password\n192.168.173.87 root password\n192.168.173.88 root password'
+                  }
+                />
+              </div>
+              <div className="space-y-2">
+                <Label>制品目录</Label>
+                <Input value={provPkgDir} onChange={(e) => setProvPkgDir(e.target.value)} />
+              </div>
+              {provLog && (
+                <div className="space-y-1 rounded-md border p-3 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium">
+                      底座下发{' '}
+                      {provStatus === 'success' ? '完成' : provStatus === 'failed' ? '失败' : '进行中…'}
+                    </span>
+                    <span className="font-mono text-muted-foreground">{provTaskId}</span>
+                  </div>
+                  <pre className="max-h-40 overflow-auto rounded bg-muted/40 p-2 text-[11px] leading-relaxed">
+                    {provLog}
+                  </pre>
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="space-y-2">
+              <Label>目标集群</Label>
+              <select
+                value={targetCluster}
+                onChange={(e) => setTargetCluster(e.target.value)}
+                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+              >
+                {clusters.map((c) => (
+                  <option key={c.name} value={c.name}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {isMiddlewareTemplate && deploySteps.length > 0 && (
+            <div className="space-y-2 rounded-md border p-3">
+              <Label>组件选择（取消勾选的组件本次不安装）</Label>
+              <div className="grid grid-cols-2 gap-2">
+                {deploySteps.map((s, i) => (
+                  <label key={i} className="flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={!excludedSteps.includes(i)}
+                      onChange={(e) => {
+                        const checked = e.target.checked
+                        setExcludedSteps((prev) =>
+                          checked ? prev.filter((x) => x !== i) : [...prev, i]
+                        )
+                      }}
+                    />
+                    <span className="font-mono text-xs">
+                      {s.chart || s.builtin || s.type}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs text-muted-foreground">
@@ -1858,8 +2003,11 @@ export function EnvironmentPage() {
               <Button variant="outline" onClick={() => setDeployTemplate(null)} disabled={deploying}>
                 取消
               </Button>
-              <Button onClick={() => void provision()} disabled={deploying}>
-                {deploying ? '提交中…' : '提交工单'}
+              <Button
+                onClick={() => void (isBaseTemplate ? submitBaseProvision() : provision())}
+                disabled={deploying}
+              >
+                {deploying ? '提交中…' : isBaseTemplate ? '下发底座' : '提交工单'}
               </Button>
             </div>
           </DialogFooter>

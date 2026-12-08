@@ -7,6 +7,7 @@ import { getSubPath } from './lib/subpath'
 import { CRListPage } from './pages/cr-list-page'
 import { ClusterListPage } from './pages/cluster-list-page'
 import { EnvironmentPage } from './pages/environment-page'
+import { BaselinePage } from './pages/baseline-page'
 import { HelmChartDetailPage } from './pages/helm-chart-detail-page'
 import { HelmChartListPage } from './pages/helm-chart-list-page'
 import { InitializationPage } from './pages/initialization'
@@ -80,6 +81,10 @@ export const router = createBrowserRouter(
         {
           path: 'environments',
           element: <EnvironmentPage />,
+        },
+        {
+          path: 'baselines',
+          element: <BaselinePage />,
         },
         {
           path: 'offline-bundle',
