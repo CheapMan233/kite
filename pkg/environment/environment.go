@@ -1013,7 +1013,7 @@ func serviceEnv(isolated bool) map[string]string {
 		"MYSQL_ADDR":           "mysql-mysql" + suffix + ":3306",
 		"REDIS_ADDR":           "redis" + suffix + ":6379",
 		"REDIS_PASSWORD":       "cnit",
-		"REDIS_SENTINEL_ADDRS": "redis-sentinel" + suffix + ":26379",
+		"REDIS_SENTINEL_ADDRS": "redis-redis-sentinel-redis-sentinel" + suffix + ":26379",
 		"KAFKA_ADDR":           "kafka-kafka" + suffix + ":9092",
 	}
 }

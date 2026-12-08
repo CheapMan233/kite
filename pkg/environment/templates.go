@@ -97,6 +97,9 @@ func singleReplicaManifests(m string) string {
 	m = strings.ReplaceAll(m, "replicas: 2", "replicas: 1")
 	// ES 的 discovery.type 是 `- {name: discovery.type, value: multi-node}` 这种内联写法
 	m = strings.ReplaceAll(m, "{name: discovery.type, value: multi-node}", "{name: discovery.type, value: single-node}")
+	// 单副本环境只有 2 个哨兵（master + replica 各一个 sidecar），quorum 2 在挂一个时无法
+	// 完成 failover，降到 1。
+	m = strings.ReplaceAll(m, "{name: REDIS_SENTINEL_QUORUM, value: \"2\"}", "{name: REDIS_SENTINEL_QUORUM, value: \"1\"}")
 	// single-node 下不需要引导三个 master，留着会让 ES 一直等不存在的节点
 	return dropLinesContaining(m, "discovery.seed_hosts", "cluster.initial_master_nodes")
 }
@@ -203,12 +206,13 @@ var middlewareComponents = []middlewareComponent{
 		{"StatefulSet", "mysql-mysql"}, {"Service", "mysql-mysql"}, {"Service", "mysql-mysql-headless"},
 	}, []string{"apecloud/mysql"}},
 	{"middleware-kafka", "Kafka（chart，combined）", nil, nil},
-	// Redis 主从 + 哨兵：业务通过哨兵发现主库（REDIS_SENTINEL_ADDRS），隔离环境也保留 1 个哨兵。
-	{"middleware-redis", "Redis 主从 + 哨兵", [][2]string{
-		{"StatefulSet", "redis-master"}, {"Service", "redis-master"}, {"Service", "redis-master-headless"},
-		{"StatefulSet", "redis-replica"}, {"Service", "redis-replica-headless"},
-		{"Service", "redis"},
-		{"ConfigMap", "redis-sentinel-config"}, {"Deployment", "redis-sentinel"}, {"Service", "redis-sentinel"},
+	// Redis 主从：1 master + replica，哨兵作为 redis Pod 的 sidecar（与 173.2 一致，
+	// 不再单独起 sentinel 工作负载）；别名 Service 供业务按固定域名访问哨兵。
+	{"middleware-redis", "Redis 主从（哨兵 sidecar）", [][2]string{
+		{"StatefulSet", "redis-master"}, {"StatefulSet", "redis-replica"},
+		{"Service", "redis"}, {"Service", "redis-master"}, {"Service", "redis-master-headless"},
+		{"Service", "redis-replica-headless"}, {"Service", "redis-replicas"},
+		{"Service", "redis-redis-sentinel-redis-sentinel"},
 	}, []string{"bitnamilegacy/redis", "bitnamilegacy/redis-sentinel"}},
 	{"middleware-elasticsearch", "Elasticsearch", [][2]string{
 		{"Service", "elasticsearch"}, {"StatefulSet", "elasticsearch"},
@@ -568,59 +572,95 @@ spec:
 ---
 apiVersion: apps/v1
 kind: StatefulSet
-metadata: {name: redis-master, namespace: __NS__, labels: {app: redis, role: master}}
+metadata: {name: redis-master, namespace: __NS__, labels: {app.kubernetes.io/name: redis, app.kubernetes.io/component: master}}
 spec:
   serviceName: redis-master-headless
   replicas: 1
-  selector: {matchLabels: {app: redis, role: master}}
+  selector: {matchLabels: {app.kubernetes.io/name: redis, app.kubernetes.io/component: master}}
   template:
-    metadata: {labels: {app: redis, role: master}}
+    metadata: {labels: {app.kubernetes.io/name: redis, app.kubernetes.io/component: master}}
     spec:
       securityContext: {fsGroup: 1001}
       containers:
       - name: redis
         image: registry.cnit.local:5000/bitnamilegacy/redis:7.2.4-debian-12-r9
         env:
+        - {name: TZ, value: Asia/Shanghai}
         - {name: REDIS_REPLICATION_MODE, value: master}
         - {name: REDIS_PASSWORD, value: cnit}
+        - {name: REDIS_PORT, value: "6379"}
         - {name: ALLOW_EMPTY_PASSWORD, value: "no"}
-        - {name: TZ, value: Asia/Shanghai}
+        - {name: REDIS_EXTRA_FLAGS, value: "--appendonly no"}
         ports: [{name: redis, containerPort: 6379}]
         resources:
           requests: {cpu: "200m", memory: "128Mi"}
           limits: {cpu: "1", memory: "1Gi"}
         volumeMounts: [{name: data, mountPath: /bitnami/redis/data}]
+      # 哨兵作为 redis 的 sidecar（与 173.2 现场一致）：不再单独起 sentinel 工作负载，
+      # 哨兵端口由下面的 sentinel 别名 Service 暴露成业务写死的域名。
+      - name: sentinel
+        image: registry.cnit.local:5000/bitnamilegacy/redis-sentinel:7.2.4-debian-12-r7
+        env:
+        - {name: TZ, value: Asia/Shanghai}
+        - {name: REDIS_SENTINEL_QUORUM, value: "2"}
+        - {name: REDIS_SENTINEL_DOWN_AFTER_MILLISECONDS, value: "30000"}
+        - {name: REDIS_SENTINEL_FAILOVER_TIMEOUT, value: "180000"}
+        - {name: REDIS_MASTER_SET, value: mymaster}
+        - {name: REDIS_SENTINEL_PASSWORD, value: cnit}
+        - {name: REDIS_MASTER_PASSWORD, value: cnit}
+        - name: REDIS_SENTINEL_ANNOUNCE_IP
+          valueFrom: {fieldRef: {fieldPath: status.podIP}}
+        ports: [{name: sentinel, containerPort: 26379}]
+        resources:
+          requests: {cpu: 50m, memory: 64Mi}
+          limits: {cpu: 200m, memory: 256Mi}
   volumeClaimTemplates:
   - metadata: {name: data}
     spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 5Gi}}}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
-metadata: {name: redis-replica, namespace: __NS__, labels: {app: redis, role: replica}}
+metadata: {name: redis-replica, namespace: __NS__, labels: {app.kubernetes.io/name: redis, app.kubernetes.io/component: replica}}
 spec:
   serviceName: redis-replica-headless
   replicas: 2
-  selector: {matchLabels: {app: redis, role: replica}}
+  selector: {matchLabels: {app.kubernetes.io/name: redis, app.kubernetes.io/component: replica}}
   template:
-    metadata: {labels: {app: redis, role: replica}}
+    metadata: {labels: {app.kubernetes.io/name: redis, app.kubernetes.io/component: replica}}
     spec:
       securityContext: {fsGroup: 1001}
       containers:
       - name: redis
         image: registry.cnit.local:5000/bitnamilegacy/redis:7.2.4-debian-12-r9
         env:
-        - {name: REDIS_REPLICATION_MODE, value: slave}
+        - {name: TZ, value: Asia/Shanghai}
+        - {name: REDIS_REPLICATION_MODE, value: replica}
         - {name: REDIS_MASTER_HOST, value: redis-master.__NS__.svc.cluster.local}
         - {name: REDIS_MASTER_PORT_NUMBER, value: "6379"}
         - {name: REDIS_PASSWORD, value: cnit}
         - {name: REDIS_MASTER_PASSWORD, value: cnit}
         - {name: ALLOW_EMPTY_PASSWORD, value: "no"}
-        - {name: TZ, value: Asia/Shanghai}
         ports: [{name: redis, containerPort: 6379}]
         resources:
           requests: {cpu: "200m", memory: "128Mi"}
           limits: {cpu: "1", memory: "1Gi"}
         volumeMounts: [{name: data, mountPath: /bitnami/redis/data}]
+      - name: sentinel
+        image: registry.cnit.local:5000/bitnamilegacy/redis-sentinel:7.2.4-debian-12-r7
+        env:
+        - {name: TZ, value: Asia/Shanghai}
+        - {name: REDIS_SENTINEL_QUORUM, value: "2"}
+        - {name: REDIS_SENTINEL_DOWN_AFTER_MILLISECONDS, value: "30000"}
+        - {name: REDIS_SENTINEL_FAILOVER_TIMEOUT, value: "180000"}
+        - {name: REDIS_MASTER_SET, value: mymaster}
+        - {name: REDIS_SENTINEL_PASSWORD, value: cnit}
+        - {name: REDIS_MASTER_PASSWORD, value: cnit}
+        - name: REDIS_SENTINEL_ANNOUNCE_IP
+          valueFrom: {fieldRef: {fieldPath: status.podIP}}
+        ports: [{name: sentinel, containerPort: 26379}]
+        resources:
+          requests: {cpu: 50m, memory: 64Mi}
+          limits: {cpu: 200m, memory: 256Mi}
   volumeClaimTemplates:
   - metadata: {name: data}
     spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 5Gi}}}
@@ -630,14 +670,14 @@ kind: Service
 metadata: {name: redis-master-headless, namespace: __NS__}
 spec:
   clusterIP: None
-  selector: {app: redis, role: master}
-  ports: [{name: redis, port: 6379, targetPort: 6379}]
+  selector: {app.kubernetes.io/name: redis, app.kubernetes.io/component: master}
+  ports: [{name: redis, port: 6379, targetPort: 6379}, {name: sentinel, port: 26379, targetPort: 26379}]
 ---
 apiVersion: v1
 kind: Service
 metadata: {name: redis-master, namespace: __NS__}
 spec:
-  selector: {app: redis, role: master}
+  selector: {app.kubernetes.io/name: redis, app.kubernetes.io/component: master}
   ports: [{name: redis, port: 6379, targetPort: 6379}]
 ---
 apiVersion: v1
@@ -645,58 +685,31 @@ kind: Service
 metadata: {name: redis-replica-headless, namespace: __NS__}
 spec:
   clusterIP: None
-  selector: {app: redis, role: replica}
+  selector: {app.kubernetes.io/name: redis, app.kubernetes.io/component: replica}
+  ports: [{name: redis, port: 6379, targetPort: 6379}, {name: sentinel, port: 26379, targetPort: 26379}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: redis-replicas, namespace: __NS__}
+spec:
+  selector: {app.kubernetes.io/name: redis, app.kubernetes.io/component: replica}
   ports: [{name: redis, port: 6379, targetPort: 6379}]
 ---
+# 业务/哨兵解析用的入口：哨兵容器默认按 "redis" 找主库，业务也直连这个 Service。
 apiVersion: v1
 kind: Service
 metadata: {name: redis, namespace: __NS__}
 spec:
-  selector: {app: redis, role: master}
-  ports: [{port: 6379, targetPort: 6379}]
+  selector: {app.kubernetes.io/name: redis, app.kubernetes.io/component: master}
+  ports: [{name: redis, port: 6379, targetPort: 6379}]
 ---
-# 隔离环境也用哨兵：业务二进制的 redis 客户端写死了哨兵发现（REDIS_SENTINEL_ADDRS），
-# 没有哨兵会直接 panic。这里只起 1 个哨兵（副本 1，无 HA），监控上面的 redis 主库。
-apiVersion: v1
-kind: ConfigMap
-metadata: {name: redis-sentinel-config, namespace: __NS__}
-data:
-  sentinel.conf: |
-    port 26379
-    sentinel resolve-hostnames yes
-    sentinel announce-hostnames yes
-    sentinel monitor mymaster redis.__NS__.svc.cluster.local 6379 1
-    sentinel auth-pass mymaster cnit
-    sentinel down-after-milliseconds mymaster 5000
-    sentinel failover-timeout mymaster 10000
----
-apiVersion: apps/v1
-kind: Deployment
-metadata: {name: redis-sentinel, namespace: __NS__, labels: {app: redis-sentinel}}
-spec:
-  replicas: 1
-  selector: {matchLabels: {app: redis-sentinel}}
-  template:
-    metadata: {labels: {app: redis-sentinel}}
-    spec:
-      containers:
-      - name: sentinel
-        image: registry.cnit.local:5000/bitnamilegacy/redis-sentinel:7.2.4-debian-12-r7
-        command: ["sh", "-c", "cp /etc/redis/sentinel.conf /tmp/sentinel.conf && exec redis-sentinel /tmp/sentinel.conf"]
-        ports: [{name: sentinel, containerPort: 26379}]
-        resources:
-          requests: {cpu: 100m, memory: 128Mi}
-          limits: {cpu: 200m, memory: 256Mi}
-        volumeMounts: [{name: config, mountPath: /etc/redis}]
-      volumes:
-      - name: config
-        configMap: {name: redis-sentinel-config}
----
+# 与 173.2 一致的哨兵别名 Service：业务写死的就是 redis-redis-sentinel-redis-sentinel:26379，
+# 后面指向各 redis Pod 里的 sentinel sidecar（不再有独立的 sentinel Pod）。
 apiVersion: v1
 kind: Service
-metadata: {name: redis-sentinel, namespace: __NS__}
+metadata: {name: redis-redis-sentinel-redis-sentinel, namespace: __NS__, labels: {app.kubernetes.io/name: redis, app.kubernetes.io/component: sentinel-alias}}
 spec:
-  selector: {app: redis-sentinel}
+  selector: {app.kubernetes.io/name: redis}
   ports: [{name: sentinel, port: 26379, targetPort: 26379}]
 ---
 apiVersion: v1
@@ -1284,8 +1297,8 @@ func injectHostAliases(ctx context.Context, cs *cluster.ClientSet, ns string, lo
 	// TBOS 的 chart 默认连 tidb-tidb.middleware（TiDB），业务写死的是 mysql-mysql，一并指向它
 	addSvc("mysql-mysql", "mysql", "mysql.middleware", "tidb-tidb.middleware")
 	addSvc("redis", "redis", "redis.middleware")
-	// 业务走哨兵发现主库：KubeBlocks 时代的服务名是 redis-redis-sentinel-redis-sentinel，一并指过去
-	addSvc("redis-sentinel", "redis-sentinel", "redis-sentinel.middleware",
+	// 哨兵现在是 redis Pod 的 sidecar，统一由别名 Service 暴露；业务写死的是 KubeBlocks 时代的域名
+	addSvc("redis-redis-sentinel-redis-sentinel", "redis-sentinel", "redis-sentinel.middleware",
 		"redis-redis-sentinel.middleware", "redis-redis-sentinel-redis-sentinel.middleware")
 	addSvc("tdengine-rest", "tdengine-rest.middleware")
 	addSvc("elasticsearch", "elasticsearch", "elasticsearch.middleware")
