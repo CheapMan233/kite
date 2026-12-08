@@ -1048,7 +1048,9 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 	return manifest, values, nil
 }
 
-// appendRedisService 补上 redis 主库入口 Service（幂等：同名 apply 覆盖）。
+// appendRedisService 补上 redis 主库入口 Service 和哨兵别名 Service（幂等：同名 apply 覆盖）。
+// 哨兵别名是业务写死的地址（redis-redis-sentinel-redis-sentinel.<ns>:26379），chart 里那份
+// sentinel-alias-svc.yaml 放在 templates/ 之外，Helm 根本不会渲染，必须在这里补。
 func appendRedisService(manifest, ns string) string {
 	return manifest + `
 ---
@@ -1058,6 +1060,16 @@ metadata: {name: redis, namespace: ` + ns + `}
 spec:
   selector: {app.kubernetes.io/name: redis, app.kubernetes.io/component: master}
   ports: [{name: redis, port: 6379, targetPort: redis}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-redis-sentinel-redis-sentinel
+  namespace: ` + ns + `
+  labels: {app.kubernetes.io/name: redis, app.kubernetes.io/component: sentinel-alias}
+spec:
+  selector: {app.kubernetes.io/name: redis}
+  ports: [{name: sentinel, port: 26379, targetPort: 26379}]
 `
 }
 

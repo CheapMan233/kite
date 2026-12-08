@@ -494,6 +494,27 @@ func runOneStep(ctx context.Context, timeout time.Duration, cs *cluster.ClientSe
 		if err := installChart(stepCtx, cs, targetNS, step.Name, step.Project, step.Chart, chartVer, imageVer, "", log); err != nil {
 			return fmt.Errorf("helm 部署失败: %w", err)
 		}
+		// 共享中间件：给业务写死的默认地址补别名（kafka.middleware / mysql.middleware）
+		if step.Project == "middleware" {
+			switch step.Chart {
+			case "kafka":
+				if err := ensureServiceAlias(stepCtx, cs, targetNS, "kafka", "kafka-kafka"); err != nil {
+					logf(log, "  [警告] 创建 kafka 别名 Service 失败: %v", err)
+				}
+				// 业务二进制里 Kafka 用的是 KubeBlocks 时代的 broker 地址
+				// kafka-kafka-broker-advertised-listener-{0,1,2}，这里补同名别名指到 kafka-kafka
+				for i := 0; i < 3; i++ {
+					name := fmt.Sprintf("kafka-kafka-broker-advertised-listener-%d", i)
+					if err := ensureServiceAlias(stepCtx, cs, targetNS, name, "kafka-kafka"); err != nil {
+						logf(log, "  [警告] 创建 %s 别名 Service 失败: %v", name, err)
+					}
+				}
+			case "mysql":
+				if err := ensureServiceAlias(stepCtx, cs, targetNS, "mysql", "mysql-mysql"); err != nil {
+					logf(log, "  [警告] 创建 mysql 别名 Service 失败: %v", err)
+				}
+			}
+		}
 		return nil
 	case "sql":
 		if strings.TrimSpace(step.Script) == "" {

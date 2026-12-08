@@ -150,6 +150,39 @@ func ptrReclaim(v corev1.PersistentVolumeReclaimPolicy) *corev1.PersistentVolume
 	return &v
 }
 
+// ensureServiceAlias 以已有 Service 为模板建一个别名 Service（幂等）。
+// 业务二进制的默认地址写死成 `mysql.middleware` / `kafka.middleware`，而中间件实际叫
+// `tidb-tidb` / `kafka-kafka`；加一个同名别名就不用改业务侧配置。
+func ensureServiceAlias(ctx context.Context, cs *cluster.ClientSet, ns, alias, source string) error {
+	cli := cs.K8sClient.ClientSet.CoreV1().Services(ns)
+	src, err := cli.Get(ctx, source, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("读取源 Service %s 失败: %w", source, err)
+	}
+	ports := make([]corev1.ServicePort, 0, len(src.Spec.Ports))
+	for _, p := range src.Spec.Ports {
+		p.NodePort = 0
+		ports = append(ports, p)
+	}
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: alias, Namespace: ns, Labels: src.Labels},
+		Spec: corev1.ServiceSpec{
+			Type:     corev1.ServiceTypeClusterIP,
+			Selector: src.Spec.Selector,
+			Ports:    ports,
+		},
+	}
+	if _, err := cli.Get(ctx, alias, metav1.GetOptions{}); err == nil {
+		_, err = cli.Update(ctx, svc, metav1.UpdateOptions{})
+		return err
+	}
+	_, err = cli.Create(ctx, svc, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	return err
+}
+
 func ptrBinding(v storagev1.VolumeBindingMode) *storagev1.VolumeBindingMode { return &v }
 
 func ptrBool(v bool) *bool { return &v }
