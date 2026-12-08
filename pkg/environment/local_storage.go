@@ -17,6 +17,35 @@ import (
 // LocalStorageClass 是本地盘存储类名（与 173.2 现场一致，Kafka 等 chart 默认就用它）。
 const LocalStorageClass = "local-storage"
 
+// LocalStorageClassName 返回组件专属的本地盘存储类名。
+// 多个组件共用 local-storage 时，容量 >= 请求量的 PV 会互相抢绑（实际踩过：ES 的 PV 被
+// TiDB PD 绑走、TDengine 的盘被 ES 绑走，Kafka 因此找不到可用 PV），按组件拆开就不会串。
+func LocalStorageClassName(comp string) string {
+	return "local-" + comp
+}
+
+// ensureLocalStorageClassFor 保证组件专属的 no-provisioner 存储类存在。
+func ensureLocalStorageClassFor(ctx context.Context, cs *cluster.ClientSet, comp string) (string, error) {
+	name := LocalStorageClassName(comp)
+	cli := cs.K8sClient.ClientSet.StorageV1().StorageClasses()
+	if _, err := cli.Get(ctx, name, metav1.GetOptions{}); err == nil {
+		return name, nil
+	} else if !apierrors.IsNotFound(err) {
+		return name, err
+	}
+	sc := &storagev1.StorageClass{
+		ObjectMeta:           metav1.ObjectMeta{Name: name},
+		Provisioner:          "kubernetes.io/no-provisioner",
+		ReclaimPolicy:        ptrReclaim(corev1.PersistentVolumeReclaimRetain),
+		VolumeBindingMode:    ptrBinding(storagev1.VolumeBindingWaitForFirstConsumer),
+		AllowVolumeExpansion: ptrBool(false),
+	}
+	if _, err := cli.Create(ctx, sc, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		return name, err
+	}
+	return name, nil
+}
+
 // ensureLocalStorageClass 保证集群有 local-storage 这个 no-provisioner 存储类。
 // 静态 local PV 由 ensureLocalPVs 预创建（等价于 173.2 现场 /data/kafka/... 的做法）。
 func ensureLocalStorageClass(ctx context.Context, cs *cluster.ClientSet) error {
@@ -52,6 +81,11 @@ func ensureLocalPVs(ctx context.Context, cs *cluster.ClientSet, ns, comp, size s
 	if err != nil {
 		return fmt.Errorf("容量 %q 非法: %w", size, err)
 	}
+	// PV 用组件专属存储类，避免不同组件的 PV 被别的 PVC 抢绑
+	sc, err := ensureLocalStorageClassFor(ctx, cs, comp)
+	if err != nil {
+		return fmt.Errorf("创建存储类 %s 失败: %w", sc, err)
+	}
 	cli := cs.K8sClient.ClientSet.CoreV1().PersistentVolumes()
 	created := 0
 	for _, n := range nodes.Items {
@@ -72,7 +106,7 @@ func ensureLocalPVs(ctx context.Context, cs *cluster.ClientSet, ns, comp, size s
 					Capacity:                      corev1.ResourceList{corev1.ResourceStorage: qty},
 					AccessModes:                   []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
 					PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
-					StorageClassName:              LocalStorageClass,
+					StorageClassName:              sc,
 					// hostPath 而非 local：kubelet 会自动创建目录，省掉“路径不存在挂载失败”
 					PersistentVolumeSource: corev1.PersistentVolumeSource{
 						HostPath: &corev1.HostPathVolumeSource{Path: path},

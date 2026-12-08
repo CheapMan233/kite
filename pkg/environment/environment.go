@@ -902,7 +902,7 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 				"extraConfig":    "metadata.log.dir=/bitnami/kafka/metadata\n",
 				"persistence": map[string]interface{}{
 					"enabled":      true,
-					"storageClass": "local-storage",
+					"storageClass": LocalStorageClassName("kafka"),
 					"mountPath":    "/bitnami/kafka",
 					"size":         "12Gi",
 				},
@@ -931,19 +931,31 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 			values["replicas"] = replicas
 			values["singleNode"] = isolated
 			values["persistence"] = map[string]interface{}{
-				"createPVs": false, "storageClass": "local-storage", "size": "10Gi",
+				"createPVs": false, "storageClass": LocalStorageClassName("elasticsearch"), "size": "10Gi",
 			}
 		case "tdengine":
 			values["replicas"] = replicas
 			values["persistence"] = map[string]interface{}{
-				"createPVs": false, "storageClass": "local-storage",
+				"createPVs": false, "storageClass": LocalStorageClassName("tdengine"),
 				"dataSize": "10Gi", "logSize": "10Gi",
 			}
 		case "mysql":
 			values["replicas"] = 1
+			values["persistence"] = map[string]interface{}{
+				"storageClass": LocalStorageClassName("mysql"), "size": "10Gi",
+			}
 		case "redis":
+			// 组件专属存储类：redis 的 2Gi PV 不能被别的组件抢绑
+			redisPersist := map[string]interface{}{
+				"enabled": true, "storageClass": LocalStorageClassName("redis"), "size": "2Gi",
+			}
+			values["master"] = map[string]interface{}{"persistence": redisPersist}
+			values["replica"] = map[string]interface{}{"persistence": redisPersist}
 			if isolated {
-				values["replica"] = map[string]interface{}{"replicaCount": 1}
+				values["replica"] = map[string]interface{}{
+					"replicaCount": 1,
+					"persistence":  redisPersist,
+				}
 				values["sentinel"] = map[string]interface{}{"quorum": 1}
 			}
 		}
@@ -1220,14 +1232,17 @@ func kafkaNodeAffinity(ctx context.Context, cs *cluster.ClientSet) []map[string]
 			continue
 		}
 		h := n.Name
+		idx := len(out)
 		out = append(out, map[string]string{
-			"hostname":                h,
-			"controllerDataPvName":    "kafka-controller-data-" + h,
-			"controllerDataPath":      "/data/kafka/controller-" + h,
-			"controllerDataClaimName": "kafka-controller-data-" + h,
+			"hostname":             h,
+			"controllerDataPvName": "kafka-controller-data-" + h,
+			"controllerDataPath":   "/data/kafka/controller-" + h,
+			// PV 预绑定的 PVC 名必须与 StatefulSet 实际生成的一致：
+			// STS kafka-kafka-controller + volumeClaimTemplate data → data-kafka-kafka-controller-<ordinal>
+			"controllerDataClaimName": fmt.Sprintf("data-kafka-kafka-controller-%d", idx),
 			"brokerDataPvName":        "kafka-broker-data-" + h,
 			"brokerDataPath":          "/data/kafka/broker-" + h,
-			"brokerDataClaimName":     "kafka-broker-data-" + h,
+			"brokerDataClaimName":     fmt.Sprintf("data-kafka-kafka-broker-%d", idx),
 		})
 	}
 	return out

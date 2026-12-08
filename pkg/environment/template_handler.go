@@ -481,7 +481,12 @@ func runOneStep(ctx context.Context, timeout time.Duration, cs *cluster.ClientSe
 				pv("tdengine-log", "10Gi")
 			}
 		}
-		if err := installChart(stepCtx, cs, targetNS, step.Name, step.Project, step.Chart, "", step.Version, "", log); err != nil {
+		// 中间件 chart 的 step.Version 是 chart 版本，不是镜像 tag（业务 chart 才是镜像 tag）
+		chartVer, imageVer := "", step.Version
+		if step.Project == "middleware" {
+			chartVer, imageVer = step.Version, ""
+		}
+		if err := installChart(stepCtx, cs, targetNS, step.Name, step.Project, step.Chart, chartVer, imageVer, "", log); err != nil {
 			return fmt.Errorf("helm 部署失败: %w", err)
 		}
 		return nil

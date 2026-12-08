@@ -273,6 +273,12 @@ func applyMiddleware(ctx context.Context, cs *cluster.ClientSet, ns, db string, 
 	if err := ensureLocalPVs(ctx, cs, ns, "redis", "5Gi", 1, log); err != nil {
 		logf(log, "  [警告] 创建 redis 本地 PV 失败: %v", err)
 	}
+	if db != "tidb" {
+		// MySQL 的 PVC 是 local-mysql（每节点 10Gi），同样先建 PV
+		if err := ensureLocalPVs(ctx, cs, ns, "mysql", "10Gi", 1, log); err != nil {
+			logf(log, "  [警告] 创建 mysql 本地 PV 失败: %v", err)
+		}
+	}
 	if err := applyManifests(ctx, cs, ns, manifests); err != nil {
 		return err
 	}
@@ -569,10 +575,12 @@ spec:
   - metadata: {name: data}
     spec:
       accessModes: [ReadWriteOnce]
+      storageClassName: local-tdengine
       resources: {requests: {storage: 10Gi}}
   - metadata: {name: log}
     spec:
       accessModes: [ReadWriteOnce]
+      storageClassName: local-tdengine
       resources: {requests: {storage: 5Gi}}
 ---
 apiVersion: apps/v1
@@ -621,7 +629,7 @@ spec:
           limits: {cpu: 200m, memory: 256Mi}
   volumeClaimTemplates:
   - metadata: {name: data}
-    spec: {accessModes: [ReadWriteOnce], storageClassName: local-storage, resources: {requests: {storage: 5Gi}}}
+    spec: {accessModes: [ReadWriteOnce], storageClassName: local-redis, resources: {requests: {storage: 5Gi}}}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -668,7 +676,7 @@ spec:
           limits: {cpu: 200m, memory: 256Mi}
   volumeClaimTemplates:
   - metadata: {name: data}
-    spec: {accessModes: [ReadWriteOnce], storageClassName: local-storage, resources: {requests: {storage: 5Gi}}}
+    spec: {accessModes: [ReadWriteOnce], storageClassName: local-redis, resources: {requests: {storage: 5Gi}}}
 ---
 apiVersion: v1
 kind: Service
@@ -782,7 +790,7 @@ spec:
   - metadata: {name: data}
     spec:
       accessModes: [ReadWriteOnce]
-      storageClassName: local-storage
+      storageClassName: local-elasticsearch
       resources: {requests: {storage: 10Gi}}
 ---
 apiVersion: v1
@@ -846,6 +854,7 @@ spec:
   - metadata: {name: data}
     spec:
       accessModes: [ReadWriteOnce]
+      storageClassName: local-mysql
       resources: {requests: {storage: 10Gi}}
 `
 
