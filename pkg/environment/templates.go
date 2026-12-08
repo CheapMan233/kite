@@ -1142,7 +1142,7 @@ func writeDefaultLicense(ctx context.Context, cs *cluster.ClientSet, ns string, 
 		"(created_at,updated_at,license,name,app,version,type,services,policy,license_id,build_at,effected_at,expired_at) " +
 		"SELECT NOW(3),NOW(3),'" + lic + "','','','','general','[]'," +
 		"'{\"migrationAllowed\": false, \"authUnavailableMode\": \"useLastKnownGood\", \"machineCodeMismatchAction\": \"block\"}'," +
-		"'GeneralLicense','0000-00-00 00:00:00','2026-11-26 09:33:58','2026-12-27 09:34:00' " +
+		"'GeneralLicense','0000-00-00 00:00:00',NOW(3),DATE_ADD(NOW(3), INTERVAL 1 MONTH) " +
 		"WHERE NOT EXISTS (SELECT 1 FROM base.license WHERE type='general')"
 	b64 := base64.StdEncoding.EncodeToString([]byte(sql))
 	cmd := fmt.Sprintf("echo %s | base64 -d > /tmp/lic.sql && mysql -h127.0.0.1 -uroot -pcnit base < /tmp/lic.sql", b64)
@@ -1151,7 +1151,7 @@ func writeDefaultLicense(ctx context.Context, cs *cluster.ClientSet, ns string, 
 	var lastErr error
 	for i := 0; i < 36; i++ {
 		if err := execInPod(ctx, cs, ns, "mysql-mysql-0", "mysql", cmd); err == nil {
-			logf(log, "  默认 license 已写入 base.license（general，到期 2026-12-27）")
+			logf(log, "  默认 license 已写入 base.license（general，有效期：生效=写入时间，到期=一个月后）")
 			return nil
 		} else {
 			lastErr = err

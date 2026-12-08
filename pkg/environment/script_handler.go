@@ -67,7 +67,7 @@ FLUSH PRIVILEGES;`
 SELECT NOW(3), NOW(3), '<内置 general license，可用环境变量 CLUSTERONE_DEFAULT_LICENSE 覆盖>',
        '', '', '', 'general', '[]',
        '{"migrationAllowed": false, "authUnavailableMode": "useLastKnownGood", "machineCodeMismatchAction": "block"}',
-       'GeneralLicense', '0000-00-00 00:00:00', '2026-11-26 09:33:58', '2026-12-27 09:34:00'
+       'GeneralLicense', '0000-00-00 00:00:00', NOW(3), DATE_ADD(NOW(3), INTERVAL 1 MONTH)
 WHERE NOT EXISTS (SELECT 1 FROM base.license WHERE type = 'general');`
 
 	kafkaScript := `# 单 broker 场景：先探活，再按 RF=1 / min.insync.replicas=1 预建全部 topic
