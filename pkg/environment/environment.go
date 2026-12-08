@@ -918,10 +918,43 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 			},
 		}
 	}
+	// 中间件组件统一走 Harbor chart（与 deploy 侧同源）：副本数、单节点、PV 由这里按形态给值。
+	// 静态 PV 由 ClusterOne 建（ensureLocalPVs），所以 chart 侧的 placement PV 全部关掉。
+	if project == "middleware" {
+		isolated := isIsolatedEnv(ctx)
+		replicas := 3
+		if isolated {
+			replicas = 1
+		}
+		switch chartName {
+		case "elasticsearch":
+			values["replicas"] = replicas
+			values["singleNode"] = isolated
+			values["persistence"] = map[string]interface{}{
+				"createPVs": false, "storageClass": "local-storage", "size": "10Gi",
+			}
+		case "tdengine":
+			values["replicas"] = replicas
+			values["persistence"] = map[string]interface{}{
+				"createPVs": false, "storageClass": "local-storage",
+				"dataSize": "10Gi", "logSize": "10Gi",
+			}
+		case "mysql":
+			values["replicas"] = 1
+		case "redis":
+			if isolated {
+				values["replica"] = map[string]interface{}{"replicaCount": 1}
+				values["sentinel"] = map[string]interface{}{"quorum": 1}
+			}
+		}
+	}
 	// 业务（pess/tbos）的中间件地址统一用环境变量注入：
 	// 隔离环境指向同命名空间的中间件，共享中间件模式指向 middleware 命名空间。
 	if project == "pess" || project == "tbos" {
-		mergeChartEnv(values, loaded.Values["env"], serviceEnv(isIsolatedEnv(ctx)))
+		env := serviceEnv(isIsolatedEnv(ctx))
+		// 数据库可能是 MySQL（mysql-mysql:3306）也可能是 TiDB（tidb-tidb:4000），按现场实际存在的 Service 选
+		env["MYSQL_ADDR"] = datastoreAddr(ctx, cs, ns, isIsolatedEnv(ctx))
+		mergeChartEnv(values, loaded.Values["env"], env)
 	}
 	// 有的 chart（如 tidb）把 replicas 定义成 map（replicas.pd/tikv/tidb），
 	// 统一塞 replicas: 1 会让模板渲染直接失败，这种情况不覆盖。
@@ -1016,6 +1049,26 @@ func withIsolatedEnv(ctx context.Context) context.Context {
 func isIsolatedEnv(ctx context.Context) bool {
 	v, _ := ctx.Value(isolatedEnvKey{}).(bool)
 	return v
+}
+
+// datastoreAddr 按现场实际存在的 Service 选数据库地址：
+// MySQL 是 mysql-mysql:3306，TiDB 是 tidb-tidb:4000（两者都可能在 middleware 里）。
+func datastoreAddr(ctx context.Context, cs *cluster.ClientSet, ns string, isolated bool) string {
+	cli := cs.K8sClient.ClientSet
+	hasSvc := func(n, svc string) bool {
+		_, err := cli.CoreV1().Services(n).Get(ctx, svc, metav1.GetOptions{})
+		return err == nil
+	}
+	if isolated {
+		if hasSvc(ns, "tidb-tidb") {
+			return "tidb-tidb:4000"
+		}
+		return "mysql-mysql:3306"
+	}
+	if hasSvc("middleware", "tidb-tidb") {
+		return "tidb-tidb.middleware:4000"
+	}
+	return "mysql-mysql.middleware:3306"
 }
 
 // serviceEnv 是注入给业务的中间件地址。

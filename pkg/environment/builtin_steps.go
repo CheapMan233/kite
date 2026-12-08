@@ -323,15 +323,25 @@ func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, 
 		if !ok {
 			return fmt.Errorf("未知的中间件组件: %s", key)
 		}
-		// 数据库：db=tidb 走 TiDB Operator；其余下发普通 MySQL StatefulSet（不依赖 KubeBlocks）。
+		// 数据库：db=tidb 走 TiDB Operator；其余装 middleware/mysql chart（不依赖 KubeBlocks）。
 		if key == "middleware-mysql" {
 			db := strings.ToLower(strings.TrimSpace(params["db"]))
 			if db == "tidb" {
 				logf(log, "  数据库类型: TiDB（不依赖 KubeBlocks）")
 				return installTiDB(ctx, cs, ns, log)
 			}
-			// 不 return：继续走下面的通用清单下发（版本覆盖 + 存储类兜底）
-			logf(log, "  数据库类型: MySQL（StatefulSet，不依赖 KubeBlocks）")
+			logf(log, "  数据库类型: MySQL（chart 下发，不依赖 KubeBlocks）")
+			if err := ensureLocalStorageClass(ctx, cs); err != nil {
+				return fmt.Errorf("创建 local-storage 存储类失败: %w", err)
+			}
+			if err := ensureLocalPVs(ctx, cs, ns, "mysql", "10Gi", 1, log); err != nil {
+				return fmt.Errorf("创建 mysql 本地 PV 失败: %w", err)
+			}
+			if err := installChart(ctx, cs, ns, "mysql", "middleware", "mysql",
+				chartVersionOrDefault("middleware/mysql", "mysql", "0.1.0"), "", "", log); err != nil {
+				return fmt.Errorf("下发 mysql chart 失败: %w", err)
+			}
+			return nil
 		} else if key == "middleware-kafka" {
 			// Kafka 走 helm chart（与 k8s-deploy 的 assets/charts/kafka 一致，combined 拓扑）。
 			logf(log, "  Kafka 使用 chart 方式下发（deploy 同款 values，combined 拓扑）")

@@ -459,13 +459,26 @@ func runOneStep(ctx context.Context, timeout time.Duration, cs *cluster.ClientSe
 		if err := createNamespace(stepCtx, cs, targetNS); err != nil {
 			logf(log, "  警告: 建命名空间失败: %v", err)
 		}
-		// middleware/redis chart 的 PVC 是 local-storage 2Gi，先把每节点的静态 PV 建出来
-		if step.Project == "middleware" && step.Chart == "redis" {
+		// 中间件 chart 的 PVC 都挂 local-storage，先把每个节点的静态 PV 建出来
+		if step.Project == "middleware" {
 			if err := ensureLocalStorageClass(stepCtx, cs); err != nil {
 				logf(log, "  [警告] 创建 local-storage 存储类失败: %v", err)
 			}
-			if err := ensureLocalPVs(stepCtx, cs, targetNS, "redis", "2Gi", 1, log); err != nil {
-				logf(log, "  [警告] 创建 redis 本地 PV 失败: %v", err)
+			pv := func(comp, size string) {
+				if err := ensureLocalPVs(stepCtx, cs, targetNS, comp, size, 1, log); err != nil {
+					logf(log, "  [警告] 创建 %s 本地 PV 失败: %v", comp, err)
+				}
+			}
+			switch step.Chart {
+			case "redis":
+				pv("redis", "2Gi")
+			case "mysql":
+				pv("mysql", "10Gi")
+			case "elasticsearch":
+				pv("elasticsearch", "10Gi")
+			case "tdengine":
+				pv("tdengine-data", "10Gi")
+				pv("tdengine-log", "10Gi")
 			}
 		}
 		if err := installChart(stepCtx, cs, targetNS, step.Name, step.Project, step.Chart, "", step.Version, "", log); err != nil {
@@ -575,25 +588,27 @@ const MiddlewareTemplateName = "中间件（MySQL/TiDB）"
 const BaseTemplateName = "基础底座（K8s + Longhorn）"
 
 // middlewareTemplateSteps 中间件模板的步骤：每个组件单独一步，可单独增删/排序。
-// 数据库默认 TiDB，可切 MySQL；Redis、Kafka 都走 Harbor 上的 chart（deploy 仓库同源），
-// 保证 chart/镜像能跟随 deploy 侧更新；隔离环境用的 redis 由内置清单单独维护。
+// 所有组件都走 Harbor 上的 chart（deploy 侧同源，chart/镜像能跟随 deploy 更新）：
+// mysql / kafka / redis / elasticsearch / tdengine；隔离环境的单副本形态由 values 决定。
 func middlewareTemplateSteps(db string) []model.TemplateStep {
 	if db == "" {
 		db = "tidb"
 	}
-	out := []model.TemplateStep{{
-		Type: "builtin", Builtin: "middleware-mysql",
-		Name:   builtinStepNames["middleware-mysql"],
-		Params: map[string]string{"db": db},
-	}}
-	out = append(out, model.TemplateStep{Type: "helm", Name: "kafka", Project: "middleware", Chart: "kafka", Version: "0.1.0"})
-	// redis 走 middleware/redis chart（1 master + 2 replica + 哨兵 sidecar，与 173.2 一致）
-	out = append(out, model.TemplateStep{Type: "helm", Name: "redis", Project: "middleware", Chart: "redis", Version: "0.1.0"})
-	for _, k := range []string{
-		"middleware-elasticsearch", "middleware-tdengine",
-	} {
-		out = append(out, model.TemplateStep{Type: "builtin", Builtin: k, Name: builtinStepNames[k]})
+	var out []model.TemplateStep
+	if strings.ToLower(db) == "mysql" {
+		out = append(out, model.TemplateStep{Type: "helm", Name: "mysql", Project: "middleware", Chart: "mysql", Version: "0.1.0"})
+	} else {
+		// TiDB 场景由内置步骤装 tidb-operator + tidb chart（MySQL 不部署）
+		out = append(out, model.TemplateStep{
+			Type: "builtin", Builtin: "middleware-mysql",
+			Name:   builtinStepNames["middleware-mysql"],
+			Params: map[string]string{"db": db},
+		})
 	}
+	out = append(out, model.TemplateStep{Type: "helm", Name: "kafka", Project: "middleware", Chart: "kafka", Version: "0.1.0"})
+	out = append(out, model.TemplateStep{Type: "helm", Name: "redis", Project: "middleware", Chart: "redis", Version: "0.1.0"})
+	out = append(out, model.TemplateStep{Type: "helm", Name: "elasticsearch", Project: "middleware", Chart: "elasticsearch", Version: "0.1.1"})
+	out = append(out, model.TemplateStep{Type: "helm", Name: "tdengine", Project: "middleware", Chart: "tdengine", Version: "0.1.1"})
 	return out
 }
 
@@ -678,29 +693,33 @@ func seedMiddlewareTemplate() {
 			model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", tpl.ID).Update("steps", string(b))
 		}
 	}
-	// 内置的 middleware-redis 步骤迁到 middleware/redis chart（与 deploy 仓库同源，可跟随更新）
-	redisConverted := false
-	converted2 := make([]model.TemplateStep, 0, len(steps))
-	hasHelmRedis := false
+	// 内置中间件步骤统一迁到 Harbor chart（与 deploy 仓库同源，chart/镜像可跟随更新）
+	chartOfBuiltin := map[string]model.TemplateStep{
+		"middleware-redis":         {Type: "helm", Name: "redis", Project: "middleware", Chart: "redis", Version: "0.1.0"},
+		"middleware-elasticsearch": {Type: "helm", Name: "elasticsearch", Project: "middleware", Chart: "elasticsearch", Version: "0.1.1"},
+		"middleware-tdengine":      {Type: "helm", Name: "tdengine", Project: "middleware", Chart: "tdengine", Version: "0.1.1"},
+	}
+	hasHelm := map[string]bool{}
 	for _, s := range steps {
-		if s.Type == "helm" && s.Project == "middleware" && s.Chart == "redis" {
-			hasHelmRedis = true
-			break
+		if s.Type == "helm" && s.Project == "middleware" {
+			hasHelm[s.Chart] = true
 		}
 	}
+	converted := make([]model.TemplateStep, 0, len(steps))
+	changedBits := false
 	for _, s := range steps {
-		if s.Type == "builtin" && s.Builtin == "middleware-redis" {
-			redisConverted = true
-			if !hasHelmRedis {
-				converted2 = append(converted2, model.TemplateStep{Type: "helm", Name: "redis", Project: "middleware", Chart: "redis", Version: "0.1.0"})
-				hasHelmRedis = true
+		if target, ok := chartOfBuiltin[s.Builtin]; ok && s.Type == "builtin" {
+			changedBits = true
+			if !hasHelm[target.Chart] {
+				converted = append(converted, target)
+				hasHelm[target.Chart] = true
 			}
 			continue
 		}
-		converted2 = append(converted2, s)
+		converted = append(converted, s)
 	}
-	if redisConverted {
-		steps = converted2
+	if changedBits {
+		steps = converted
 		if b, err := json.Marshal(steps); err == nil {
 			model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", tpl.ID).Update("steps", string(b))
 		}
