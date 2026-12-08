@@ -435,6 +435,15 @@ func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []
 			provisionEnvironmentAfterInstall(ctx, cs, helmNS, log)
 		}
 	}
+	// 步骤全成功不代表工作负载就绪（曾出现「任务成功但 Pod 全 CrashLoop」），
+	// 这里再等一轮：只把 CrashLoopBackOff / 镜像拉取失败 / Failed 判成失败，
+	// Pending、ContainerCreating 属于正常调度/启动，不据此下结论。
+	if failures == 0 && ns != "" {
+		if err := checkWorkloadsHealthy(ctx, cs, ns, log); err != nil {
+			logf(log, "== 模板执行完成：成功 %d 步，失败 %d 步 ==", okCount, failures)
+			return err
+		}
+	}
 	logf(log, "== 模板执行完成：成功 %d 步，失败 %d 步 ==", okCount, failures)
 	if failures > 0 {
 		return fmt.Errorf("模板执行有 %d 步失败（成功 %d 步）", failures, okCount)

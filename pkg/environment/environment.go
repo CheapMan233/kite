@@ -402,12 +402,31 @@ func DeleteEnvironment(ctx context.Context, cs *cluster.ClientSet, name string) 
 	if err := cli.CoreV1().Namespaces().Delete(ctx, ns, metav1.DeleteOptions{}); err != nil {
 		return fmt.Errorf("删除 namespace %s 失败: %w", ns, err)
 	}
-	// 等待命名空间真正删掉（最多 5 分钟），期间不动 PV，避免 pod 还在挂载
+	// 等待命名空间真正删掉（最多 5 分钟），期间不动 PV，避免 pod 还在挂载。
+	// 每 5 轮清一次 PVC 的 pvc-protection finalizer：不清的话命名空间会一直卡在 Terminating。
 	for i := 0; i < 150; i++ {
 		if _, err := cli.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{}); err != nil && k8serrors.IsNotFound(err) {
 			break
 		}
+		if i%5 == 0 {
+			if pvcs, err := cli.CoreV1().PersistentVolumeClaims(ns).List(ctx, metav1.ListOptions{}); err == nil {
+				for _, pvc := range pvcs.Items {
+					for _, f := range pvc.Finalizers {
+						if f == "kubernetes.io/pvc-protection" {
+							pvc.Finalizers = nil
+							_, _ = cli.CoreV1().PersistentVolumeClaims(ns).Update(ctx, &pvc, metav1.UpdateOptions{})
+							break
+						}
+					}
+				}
+			}
+		}
 		time.Sleep(2 * time.Second)
+	}
+	// 5 分钟还没删掉：把命名空间的 kubernetes finalizer 也强制摘掉，避免永久 Terminating
+	if cur, err := cli.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{}); err == nil && len(cur.Spec.Finalizers) > 0 {
+		cur.Spec.Finalizers = nil
+		_, _ = cli.CoreV1().Namespaces().Update(ctx, cur, metav1.UpdateOptions{})
 	}
 	// 清理 PV 与对应的 Longhorn 卷（Local/Longhorn 两种都按 volumeHandle/hostPath 兜底删），
 	// 同时清掉 local/hostPath PV 在节点上的宿主目录（/data/...），避免删完 PV 后数据变孤儿。
@@ -1052,6 +1071,65 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 		manifest = appendRedisService(manifest, ns)
 	}
 	return manifest, values, nil
+}
+
+// checkWorkloadsHealthy 在下发结束后检查命名空间里的工作负载：
+// 只看「明确坏了」的状态（CrashLoopBackOff / ErrImagePull / ImagePullBackOff / PodFailed），
+// 最多等 5 分钟；Pending / ContainerCreating 属于正常调度或启动，不据此判失败。
+func checkWorkloadsHealthy(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
+	cli := cs.K8sClient.ClientSet.CoreV1()
+	deadline := time.Now().Add(5 * time.Minute)
+	var lastBad map[string]string
+	for {
+		bad := map[string]string{}
+		if pods, err := cli.Pods(ns).List(ctx, metav1.ListOptions{}); err == nil {
+			for _, p := range pods.Items {
+				if p.Status.Phase == corev1.PodFailed {
+					bad[p.Name] = "PodFailed"
+					continue
+				}
+				for _, cst := range p.Status.ContainerStatuses {
+					if w := cst.State.Waiting; w != nil {
+						switch w.Reason {
+						case "ErrImagePull", "ImagePullBackOff", "CreateContainerConfigError":
+							bad[p.Name] = w.Reason
+						case "CrashLoopBackOff":
+							// 刚创建时也会短暂出现，给两分钟缓冲
+							if cst.RestartCount >= 2 || time.Since(p.CreationTimestamp.Time) > 2*time.Minute {
+								bad[p.Name] = w.Reason
+							}
+						}
+					}
+				}
+				for _, cst := range p.Status.InitContainerStatuses {
+					if w := cst.State.Waiting; w != nil {
+						if w.Reason == "CrashLoopBackOff" || w.Reason == "ErrImagePull" || w.Reason == "ImagePullBackOff" {
+							bad[p.Name] = "Init:" + w.Reason
+						}
+					}
+				}
+			}
+		}
+		lastBad = bad
+		if len(bad) == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Second):
+		}
+	}
+	names := make([]string, 0, len(lastBad))
+	for name, reason := range lastBad {
+		names = append(names, name+"("+reason+")")
+	}
+	sort.Strings(names)
+	logf(log, "  [工作负载校验] 以下 Pod 未恢复: %s", strings.Join(names, ", "))
+	return fmt.Errorf("工作负载未就绪（%d 个 Pod 异常）: %s", len(names), strings.Join(names, ", "))
 }
 
 // appendRedisService 补上 redis 主库入口 Service 和哨兵别名 Service（幂等：同名 apply 覆盖）。
