@@ -601,6 +601,15 @@ spec:
     metadata: {labels: {app.kubernetes.io/name: redis, app.kubernetes.io/component: master}}
     spec:
       securityContext: {fsGroup: 1001}
+      # hostPath 本地盘由 kubelet 以 root 创建，fsGroup 对 hostPath 不生效，
+      # redis 以 1001 运行会报 "Can't open or create append-only dir appendonlydir: Permission denied"，
+      # 先用 root 的 initContainer 把数据目录改给 1001。
+      initContainers:
+      - name: fix-data-perms
+        image: registry.cnit.local:5000/kubesphereio/busybox:latest
+        command: ["sh", "-c", "chown -R 1001:1001 /bitnami/redis/data 2>/dev/null || chmod -R 777 /bitnami/redis/data"]
+        securityContext: {runAsUser: 0}
+        volumeMounts: [{name: data, mountPath: /bitnami/redis/data}]
       containers:
       - name: redis
         image: registry.cnit.local:5000/bitnamilegacy/redis:7.2.4-debian-12-r9
@@ -649,6 +658,12 @@ spec:
     metadata: {labels: {app.kubernetes.io/name: redis, app.kubernetes.io/component: replica}}
     spec:
       securityContext: {fsGroup: 1001}
+      initContainers:
+      - name: fix-data-perms
+        image: registry.cnit.local:5000/kubesphereio/busybox:latest
+        command: ["sh", "-c", "chown -R 1001:1001 /bitnami/redis/data 2>/dev/null || chmod -R 777 /bitnami/redis/data"]
+        securityContext: {runAsUser: 0}
+        volumeMounts: [{name: data, mountPath: /bitnami/redis/data}]
       containers:
       - name: redis
         image: registry.cnit.local:5000/bitnamilegacy/redis:7.2.4-debian-12-r9
@@ -998,6 +1013,12 @@ func sqlPasswordEnv(pwd string) string {
 	return "MYSQL_PWD='" + strings.ReplaceAll(pwd, "'", `'\''`) + "' "
 }
 
+// sqlPasswordExport 返回 `export MYSQL_PWD='...';`：复合命令里前缀赋值只作用于第一条命令，
+// 必须 export 才能让后面的 mysql 也拿到密码。
+func sqlPasswordExport(pwd string) string {
+	return "export MYSQL_PWD='" + strings.ReplaceAll(pwd, "'", `'\''`) + "'; "
+}
+
 // runSQLViaHelperPod 用临时 mysql 客户端 Pod 执行 SQL。
 // TiDB 的 tidb-server 镜像里没有 mysql 客户端，不能像 MySQL 那样 exec 进 pod；
 // 这里起一个一次性的客户端 Pod（连 service），跑完读日志再删掉。
@@ -1276,7 +1297,7 @@ func writeDefaultLicense(ctx context.Context, cs *cluster.ClientSet, ns string, 
 		logf(log, "  默认 license 已写入 base.license（general，有效期：生效=写入时间，到期=一个月后）")
 		return nil
 	}
-	cmd := fmt.Sprintf("%secho %s | base64 -d > /tmp/lic.sql && mysql -h127.0.0.1 -uroot base < /tmp/lic.sql", sqlPasswordEnv(pwd), b64)
+	cmd := fmt.Sprintf("%secho %s | base64 -d > /tmp/lic.sql && mysql -h127.0.0.1 -uroot base < /tmp/lic.sql", sqlPasswordExport(pwd), b64)
 	// base.license 表由 auth 服务启动时自己建（init-databases.sh 只建空库），
 	// 这里要等它把表建出来，否则会 table doesn't exist
 	var lastErr error

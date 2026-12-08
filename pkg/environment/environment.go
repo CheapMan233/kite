@@ -875,15 +875,21 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 		// 隔离环境是单套环境：Kafka 只起 1 个 controller（combined），副本/ISR 都是 1。
 		// 共享 middleware 仍按 3 节点现场（3 controller）下发。
 		replicas, rf, minISR := 3, 3, 2
+		// 单 controller 时 KRaft 必须显式给出 quorum voters 和固定 clusterId，
+		// 否则 kafka 启动 NPE（raftManager() is null）。
+		clusterID := ""
+		quorumVoters := ""
 		if isIsolatedEnv(ctx) {
 			replicas, rf, minISR = 1, 1, 1
+			clusterID = "MkU3OEVBNTcwNTJENDM2Qk"
+			quorumVoters = fmt.Sprintf("0@kafka-kafka-controller-0.kafka-kafka-controller-headless.%s.svc.cluster.local:9093", ns)
 		}
 		values["kafka"] = map[string]interface{}{
 			"fullnameOverride": "kafka-kafka",
 			"kraft": map[string]interface{}{
 				"enabled":                true,
-				"clusterId":              "",
-				"controllerQuorumVoters": "",
+				"clusterId":              clusterID,
+				"controllerQuorumVoters": quorumVoters,
 			},
 			"extraConfig": fmt.Sprintf("default.replication.factor=%d\n"+
 				"offsets.topic.replication.factor=%d\n"+
