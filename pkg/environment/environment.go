@@ -980,7 +980,28 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 		re := regexp.MustCompile(`image:\s*"?administration:([^"\s]+)"?`)
 		manifest = re.ReplaceAllString(manifest, "image: "+CentralRegistry+"/pess/administration:$1")
 	}
+	if project == "middleware" && chartName == "redis" {
+		// 共享中间件的 redis chart（deploy 仓库 redis-bitnami）里有两处写死：
+		//   1) sentinel-alias-svc.yaml 的 namespace: middleware —— 隔离环境会建错命名空间；
+		//   2) chart 不建 `redis` 这个 Service —— 哨兵容器靠它解析主库，业务也直连它。
+		// 渲染后统一修正，chart 本身保持和 deploy 侧一致（不做本地改动）。
+		manifest = strings.ReplaceAll(manifest, "namespace: middleware", "namespace: "+ns)
+		manifest = appendRedisService(manifest, ns)
+	}
 	return manifest, values, nil
+}
+
+// appendRedisService 补上 redis 主库入口 Service（幂等：同名 apply 覆盖）。
+func appendRedisService(manifest, ns string) string {
+	return manifest + `
+---
+apiVersion: v1
+kind: Service
+metadata: {name: redis, namespace: ` + ns + `}
+spec:
+  selector: {app.kubernetes.io/name: redis, app.kubernetes.io/component: master}
+  ports: [{name: redis, port: 6379, targetPort: redis}]
+`
 }
 
 // isolatedEnvKey 标记「单命名空间隔离环境」：副本一律 1、不需要 redis 哨兵、

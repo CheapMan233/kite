@@ -459,6 +459,15 @@ func runOneStep(ctx context.Context, timeout time.Duration, cs *cluster.ClientSe
 		if err := createNamespace(stepCtx, cs, targetNS); err != nil {
 			logf(log, "  警告: 建命名空间失败: %v", err)
 		}
+		// middleware/redis chart 的 PVC 是 local-storage 2Gi，先把每节点的静态 PV 建出来
+		if step.Project == "middleware" && step.Chart == "redis" {
+			if err := ensureLocalStorageClass(stepCtx, cs); err != nil {
+				logf(log, "  [警告] 创建 local-storage 存储类失败: %v", err)
+			}
+			if err := ensureLocalPVs(stepCtx, cs, targetNS, "redis", "2Gi", 1, log); err != nil {
+				logf(log, "  [警告] 创建 redis 本地 PV 失败: %v", err)
+			}
+		}
 		if err := installChart(stepCtx, cs, targetNS, step.Name, step.Project, step.Chart, "", step.Version, "", log); err != nil {
 			return fmt.Errorf("helm 部署失败: %w", err)
 		}
@@ -566,8 +575,8 @@ const MiddlewareTemplateName = "中间件（MySQL/TiDB）"
 const BaseTemplateName = "基础底座（K8s + Longhorn）"
 
 // middlewareTemplateSteps 中间件模板的步骤：每个组件单独一步，可单独增删/排序。
-// 数据库默认 TiDB，可切 MySQL；Redis 固定单实例 + 哨兵（chart 做不出该拓扑，用内置步骤）。
-// Kafka 走 bitnami chart（middleware/kafka，KRaft），不再用 KubeBlocks Cluster。
+// 数据库默认 TiDB，可切 MySQL；Redis、Kafka 都走 Harbor 上的 chart（deploy 仓库同源），
+// 保证 chart/镜像能跟随 deploy 侧更新；隔离环境用的 redis 由内置清单单独维护。
 func middlewareTemplateSteps(db string) []model.TemplateStep {
 	if db == "" {
 		db = "tidb"
@@ -578,8 +587,10 @@ func middlewareTemplateSteps(db string) []model.TemplateStep {
 		Params: map[string]string{"db": db},
 	}}
 	out = append(out, model.TemplateStep{Type: "helm", Name: "kafka", Project: "middleware", Chart: "kafka", Version: "0.1.0"})
+	// redis 走 middleware/redis chart（1 master + 2 replica + 哨兵 sidecar，与 173.2 一致）
+	out = append(out, model.TemplateStep{Type: "helm", Name: "redis", Project: "middleware", Chart: "redis", Version: "0.1.0"})
 	for _, k := range []string{
-		"middleware-redis", "middleware-elasticsearch", "middleware-tdengine",
+		"middleware-elasticsearch", "middleware-tdengine",
 	} {
 		out = append(out, model.TemplateStep{Type: "builtin", Builtin: k, Name: builtinStepNames[k]})
 	}
@@ -667,16 +678,34 @@ func seedMiddlewareTemplate() {
 			model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", tpl.ID).Update("steps", string(b))
 		}
 	}
-	for i, s := range steps {
-		// helm 的 redis 步骤（会带版本选择、且拓扑不符）换成固定的单实例+哨兵内置步骤
-		if s.Type == "helm" && s.Chart == "redis" {
-			steps[i] = model.TemplateStep{Type: "builtin", Builtin: "middleware-redis", Name: builtinStepNames["middleware-redis"]}
-			if b, err := json.Marshal(steps); err == nil {
-				model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", tpl.ID).Update("steps", string(b))
-			}
-			return
+	// 内置的 middleware-redis 步骤迁到 middleware/redis chart（与 deploy 仓库同源，可跟随更新）
+	redisConverted := false
+	converted2 := make([]model.TemplateStep, 0, len(steps))
+	hasHelmRedis := false
+	for _, s := range steps {
+		if s.Type == "helm" && s.Project == "middleware" && s.Chart == "redis" {
+			hasHelmRedis = true
+			break
 		}
 	}
+	for _, s := range steps {
+		if s.Type == "builtin" && s.Builtin == "middleware-redis" {
+			redisConverted = true
+			if !hasHelmRedis {
+				converted2 = append(converted2, model.TemplateStep{Type: "helm", Name: "redis", Project: "middleware", Chart: "redis", Version: "0.1.0"})
+				hasHelmRedis = true
+			}
+			continue
+		}
+		converted2 = append(converted2, s)
+	}
+	if redisConverted {
+		steps = converted2
+		if b, err := json.Marshal(steps); err == nil {
+			model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", tpl.ID).Update("steps", string(b))
+		}
+	}
+	return
 }
 
 // FullTemplateName 全量交付模板：底座(base 包) + 中间件 + 平台组件 + PESS + TBOS。
