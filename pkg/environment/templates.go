@@ -968,12 +968,98 @@ CREATE USER IF NOT EXISTS 'yjtbos'@'%' IDENTIFIED BY 'Tencent123';
 GRANT ALL PRIVILEGES ON tbos.* TO 'yjtbos'@'%';
 FLUSH PRIVILEGES;`
 
+// datastoreTarget 找到数据库实际可用的 Pod/容器/root 密码：
+// 普通 MySQL 是 mysql-mysql-0 + Secret mysql-mysql-account-root(password)；
+// TiDB 是 tidb-tidb-0 + Secret tidb-init(root，Operator 的 initializer.createPassword 生成)。
+func datastoreTarget(ctx context.Context, cs *cluster.ClientSet, ns string) (pod, container, password string) {
+	cli := cs.K8sClient.ClientSet
+	candidates := []struct{ pod, ctr, secret, key string }{
+		{"mysql-mysql-0", "mysql", "mysql-mysql-account-root", "password"},
+		{"tidb-tidb-0", "tidb", "tidb-init", "root"},
+	}
+	for _, c := range candidates {
+		if _, err := cli.CoreV1().Pods(ns).Get(ctx, c.pod, metav1.GetOptions{}); err != nil {
+			continue
+		}
+		pwd := "cnit"
+		if s, err := cli.CoreV1().Secrets(ns).Get(ctx, c.secret, metav1.GetOptions{}); err == nil {
+			if v := strings.TrimSpace(string(s.Data[c.key])); v != "" {
+				pwd = v
+			}
+		}
+		return c.pod, c.ctr, pwd
+	}
+	return "mysql-mysql-0", "mysql", "cnit"
+}
+
+// sqlPasswordEnv 返回放进 shell 命令前缀的 `MYSQL_PWD='...'`（避免把密码写在 mysql 参数里，
+// 也避免随机密码里的特殊字符被 shell 解释）。
+func sqlPasswordEnv(pwd string) string {
+	return "MYSQL_PWD='" + strings.ReplaceAll(pwd, "'", `'\''`) + "' "
+}
+
+// runSQLViaHelperPod 用临时 mysql 客户端 Pod 执行 SQL。
+// TiDB 的 tidb-server 镜像里没有 mysql 客户端，不能像 MySQL 那样 exec 进 pod；
+// 这里起一个一次性的客户端 Pod（连 service），跑完读日志再删掉。
+func runSQLViaHelperPod(ctx context.Context, cs *cluster.ClientSet, ns, host string, port int, pwd, sql string) error {
+	core := cs.K8sClient.ClientSet.CoreV1()
+	name := fmt.Sprintf("clusterone-sql-%d", time.Now().UnixNano()%1000000000)
+	b64 := base64.StdEncoding.EncodeToString([]byte(sql))
+	script := fmt.Sprintf(
+		`echo %s | base64 -d > /tmp/q.sql && for i in $(seq 1 30); do %smysql -h%s -P%d -uroot < /tmp/q.sql && exit 0; sleep 3; done; exit 1`,
+		b64, sqlPasswordEnv(pwd), host, port)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+		Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyNever,
+			Containers: []corev1.Container{{
+				Name:    "sql",
+				Image:   CentralRegistry + "/apecloud/mysql:5.7.44",
+				Command: []string{"sh", "-c", script},
+			}},
+		},
+	}
+	if _, err := core.Pods(ns).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		return fmt.Errorf("创建 SQL 客户端 Pod 失败: %w", err)
+	}
+	defer func() {
+		_ = core.Pods(ns).Delete(context.Background(), name, metav1.DeleteOptions{})
+	}()
+	for i := 0; i < 60; i++ {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(3 * time.Second):
+		}
+		p, err := core.Pods(ns).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			continue
+		}
+		switch p.Status.Phase {
+		case corev1.PodSucceeded:
+			return nil
+		case corev1.PodFailed:
+			out, _ := core.Pods(ns).GetLogs(name, &corev1.PodLogOptions{}).DoRaw(ctx)
+			return fmt.Errorf("SQL 执行失败: %s", strings.TrimSpace(string(out)))
+		}
+	}
+	return fmt.Errorf("SQL 客户端 Pod %s 超时未完成", name)
+}
+
 // initDatabases 创建 PESS/TBOS 所需的 13 个数据库 + yjtbos 用户。
 func initDatabases(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
-	cmd := `mysql -h127.0.0.1 -uroot -pcnit -e "` + initDatabasesSQL + `"`
+	pod, ctr, pwd := datastoreTarget(ctx, cs, ns)
+	if ctr == "tidb" {
+		if err := runSQLViaHelperPod(ctx, cs, ns, "tidb-tidb", 4000, pwd, initDatabasesSQL); err != nil {
+			return fmt.Errorf("建库失败: %w", err)
+		}
+		logf(log, "  13 个数据库 + yjtbos 用户已创建（TiDB，经临时客户端 Pod）")
+		return nil
+	}
+	cmd := sqlPasswordEnv(pwd) + `mysql -h127.0.0.1 -uroot -e "` + initDatabasesSQL + `"`
 	var lastErr error
 	for i := 0; i < 36; i++ {
-		if err := execInPod(ctx, cs, ns, "mysql-mysql-0", "mysql", cmd); err == nil {
+		if err := execInPod(ctx, cs, ns, pod, ctr, cmd); err == nil {
 			lastErr = nil
 			break
 		} else {
@@ -1182,12 +1268,20 @@ func writeDefaultLicense(ctx context.Context, cs *cluster.ClientSet, ns string, 
 		"'GeneralLicense','0000-00-00 00:00:00',NOW(3),DATE_ADD(NOW(3), INTERVAL 1 MONTH) " +
 		"WHERE NOT EXISTS (SELECT 1 FROM base.license WHERE type='general')"
 	b64 := base64.StdEncoding.EncodeToString([]byte(sql))
-	cmd := fmt.Sprintf("echo %s | base64 -d > /tmp/lic.sql && mysql -h127.0.0.1 -uroot -pcnit base < /tmp/lic.sql", b64)
+	pod, ctr, pwd := datastoreTarget(ctx, cs, ns)
+	if ctr == "tidb" {
+		if err := runSQLViaHelperPod(ctx, cs, ns, "tidb-tidb", 4000, pwd, "CREATE DATABASE IF NOT EXISTS base; USE base;\n"+sql); err != nil {
+			return fmt.Errorf("写入默认 license 失败: %w", err)
+		}
+		logf(log, "  默认 license 已写入 base.license（general，有效期：生效=写入时间，到期=一个月后）")
+		return nil
+	}
+	cmd := fmt.Sprintf("%secho %s | base64 -d > /tmp/lic.sql && mysql -h127.0.0.1 -uroot base < /tmp/lic.sql", sqlPasswordEnv(pwd), b64)
 	// base.license 表由 auth 服务启动时自己建（init-databases.sh 只建空库），
 	// 这里要等它把表建出来，否则会 table doesn't exist
 	var lastErr error
 	for i := 0; i < 36; i++ {
-		if err := execInPod(ctx, cs, ns, "mysql-mysql-0", "mysql", cmd); err == nil {
+		if err := execInPod(ctx, cs, ns, pod, ctr, cmd); err == nil {
 			logf(log, "  默认 license 已写入 base.license（general，有效期：生效=写入时间，到期=一个月后）")
 			return nil
 		} else {
@@ -1516,14 +1610,18 @@ func execInPod(ctx context.Context, cs *cluster.ClientSet, ns, pod, container, c
 	return nil
 }
 
-// execSQL 在 MySQL pod 里执行一段 SQL（通过 stdin 传入，用于 tbos ddl 等模板初始化）。
+// execSQL 在数据库 pod 里执行一段 SQL（通过 stdin 传入，用于 tbos ddl 等模板初始化）。
 func execSQL(ctx context.Context, cs *cluster.ClientSet, ns, sql string, log io.Writer) error {
 	cli := cs.K8sClient.ClientSet
+	pod, ctr, pwd := datastoreTarget(ctx, cs, ns)
+	if ctr == "tidb" {
+		return runSQLViaHelperPod(ctx, cs, ns, "tidb-tidb", 4000, pwd, "CREATE DATABASE IF NOT EXISTS tbos; USE tbos;\n"+sql)
+	}
 	req := cli.CoreV1().RESTClient().Post().
-		Resource("pods").Name("mysql-mysql-0").Namespace(ns).SubResource("exec").
+		Resource("pods").Name(pod).Namespace(ns).SubResource("exec").
 		VersionedParams(&corev1.PodExecOptions{
-			Container: "mysql",
-			Command:   []string{"mysql", "-h127.0.0.1", "-uroot", "-pcnit", "tbos"},
+			Container: ctr,
+			Command:   []string{"sh", "-c", sqlPasswordEnv(pwd) + "mysql -h127.0.0.1 -uroot tbos"},
 			Stdin:     true,
 			Stdout:    true,
 			Stderr:    true,
