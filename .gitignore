@@ -49,3 +49,14 @@ kite
 
 
 .gocache/
+
+# AI agent / 本地工具产物
+.omc/
+.omo/
+.tmp/
+.tmp-shots/
+.workbuddy/
+
+# 本地构建产物：clusterone 服务二进制（make build 产出，150MB+）
+clusterone-linux-amd64
+clusterone-linux
