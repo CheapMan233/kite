@@ -310,7 +310,16 @@ func applyMiddleware(ctx context.Context, cs *cluster.ClientSet, ns, db string, 
 // 入口脚本 mkdir /bitnami/kafka/config 会直接 Permission denied，必须先把挂载点 chown 过去。
 // fsGroup 对 hostPath 卷不生效，所以只能靠 initContainer。
 func ensureKafkaWritable(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
-	const stsName = "kafka-kafka-controller"
+	// controller / broker 两套 StatefulSet 都要补（分离拓扑下 broker 也有自己的数据盘）
+	for _, stsName := range []string{"kafka-kafka-controller", "kafka-kafka-broker"} {
+		if err := ensureKafkaStsWritable(ctx, cs, ns, stsName, log); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ensureKafkaStsWritable(ctx context.Context, cs *cluster.ClientSet, ns, stsName string, log io.Writer) error {
 	api := cs.K8sClient.ClientSet.AppsV1().StatefulSets(ns)
 	// chart 刚 apply 完时 StatefulSet 还在被 controller 改（加 status/默认值），
 	// 直接 Update 会撞 "the object has been modified"，这里重取重试。

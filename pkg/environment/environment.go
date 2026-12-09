@@ -997,6 +997,10 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 			clusterID = "MkU3OEVBNTcwNTJENDM2Qk"
 			quorumVoters = fmt.Sprintf("0@kafka-kafka-controller-0.kafka-kafka-controller-headless.%s.svc.cluster.local:9093", ns)
 		}
+		brokerReplicas := 0
+		if !isIsolatedEnv(ctx) {
+			brokerReplicas = 3
+		}
 		values["kafka"] = map[string]interface{}{
 			"fullnameOverride": "kafka-kafka",
 			"kraft": map[string]interface{}{
@@ -1017,7 +1021,9 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 			"controller": map[string]interface{}{
 				"replicaCount":   replicas,
 				"minId":          0,
-				"controllerOnly": false,
+				// 共享中间件是 controller / broker 分离拓扑（和现网 KubeBlocks 时代一致）：
+				// controller 只管元数据，业务流量走独立 broker；隔离环境单节点仍然合并成 1 个 Pod。
+				"controllerOnly": !isIsolatedEnv(ctx),
 				"extraConfig":    "metadata.log.dir=/bitnami/kafka/metadata\n",
 				"persistence": map[string]interface{}{
 					"enabled":      true,
@@ -1032,8 +1038,19 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 				},
 			},
 			"broker": map[string]interface{}{
-				"replicaCount": 0,
+				"replicaCount": brokerReplicas,
 				"minId":        100,
+				"persistence": map[string]interface{}{
+					"enabled":      true,
+					"storageClass": LocalStorageClassName("kafka"),
+					"mountPath":    "/bitnami/kafka",
+					"size":         "11Gi",
+				},
+				"logPersistence": map[string]interface{}{"enabled": false},
+				"resources": map[string]interface{}{
+					"requests": map[string]interface{}{"cpu": "300m", "memory": "768Mi"},
+					"limits":   map[string]interface{}{"cpu": "1", "memory": "1536Mi"},
+				},
 			},
 		}
 	}
