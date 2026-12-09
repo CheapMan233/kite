@@ -346,8 +346,11 @@ func ensureKafkaStsClusterID(ctx context.Context, cs *cluster.ClientSet, ns, sts
 		found := false
 		for j := range c.Env {
 			if c.Env[j].Name == "KAFKA_KRAFT_CLUSTER_ID" {
-				if c.Env[j].Value != clusterID {
+				if c.Env[j].Value != clusterID || c.Env[j].ValueFrom != nil {
 					c.Env[j].Value = clusterID
+					// chart 原来用 valueFrom 引用 Secret，直接改 Value 必须把 valueFrom 清掉，
+					// 否则 k8s 拒绝创建 Pod：may not be specified when `value` is not empty
+					c.Env[j].ValueFrom = nil
 					changed = true
 				}
 				found = true

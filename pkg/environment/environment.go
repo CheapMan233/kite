@@ -3,7 +3,7 @@ package environment
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
+	"encoding/base64"
 	"embed"
 	"fmt"
 	"io"
@@ -1336,9 +1336,9 @@ func datastoreAddr(ctx context.Context, cs *cluster.ClientSet, ns string, isolat
 // INCONSISTENT_CLUSTER_ID（两边各自随机生成了一个 id）。
 func kafkaClusterID(ns string) string {
 	sum := sha256.Sum256([]byte("clusterone-kafka-" + ns))
-	// 用 hex 前 22 位：Kafka 要求 22 位 base64url 字符，hex 子集永远合法
-	// （直接 base64 可能算出以 '-' 开头之类的值，没必要踩这个坑）。
-	return hex.EncodeToString(sum[:])[:22]
+	// 必须是合法的 22 位 base64url（Kafka 内部按 UUID 的 base64 编码校验并会改写末位字符，
+	// 随便凑 22 个字符会导致 controller 存下的 id 和 broker env 里的不一致，报 INCONSISTENT_CLUSTER_ID）。
+	return base64.RawURLEncoding.EncodeToString(sum[:16])
 }
 
 // businessCommonConfig 生成 pess/tbos chart 里 common-config 子 chart 的 values：
