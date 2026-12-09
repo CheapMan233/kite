@@ -470,6 +470,8 @@ func runOneStep(ctx context.Context, timeout time.Duration, cs *cluster.ClientSe
 		}
 		// 中间件 chart 的 PVC 都挂 local-storage，先把每个节点的静态 PV 建出来
 		if step.Project == "middleware" {
+			// 每台节点预建全部副本目录（对齐现网 /data 结构，Pod 落哪台都能挂）
+			ensureMiddlewareDataDirs(stepCtx, cs, log)
 			if err := ensureLocalStorageClass(stepCtx, cs); err != nil {
 				logf(log, "  [警告] 创建 local-storage 存储类失败: %v", err)
 			}

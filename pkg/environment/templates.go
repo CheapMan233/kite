@@ -336,7 +336,7 @@ func mirrorKubeBlocksInstanceSets(ctx context.Context, cs *cluster.ClientSet, ns
 	if err != nil {
 		return
 	}
-	gvr := schema.GroupVersionResource{Group: "apps.kubeblocks.io", Version: "v1", Resource: "instancesets"}
+	gvr := schema.GroupVersionResource{Group: "workloads.kubeblocks.io", Version: "v1", Resource: "instancesets"}
 	list, err := dyn.Resource(gvr).Namespace(ns).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return
