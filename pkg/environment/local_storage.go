@@ -98,7 +98,17 @@ func ensureLocalPVsWithSC(ctx context.Context, cs *cluster.ClientSet, ns, nameCo
 	for _, n := range nodes.Items {
 		for i := 0; i < perNode; i++ {
 			name := fmt.Sprintf("%s-%s-%s-%d", nameComp, ns, n.Name, i)
-			if _, err := cli.Get(ctx, name, metav1.GetOptions{}); err == nil {
+			if existing, err := cli.Get(ctx, name, metav1.GetOptions{}); err == nil {
+				// Released 的 PV 说明它绑过一个已删掉的 PVC，claimRef 会把新 PVC 挡在外面，
+				// 重新下发时（比如删了集群又建一遍）会卡在 Pending，这里清掉旧引用让它重新可用。
+				if existing.Status.Phase == corev1.VolumeReleased && existing.Spec.ClaimRef != nil {
+					existing.Spec.ClaimRef = nil
+					if _, err := cli.Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
+						logf(log, "  [警告] 复用 Released PV %s 失败: %v", name, err)
+					} else {
+						logf(log, "  复用已释放的 PV：%s", name)
+					}
+				}
 				continue
 			}
 			path := fmt.Sprintf("/data/%s/%s", nameComp, ns)
