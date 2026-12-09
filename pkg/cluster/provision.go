@@ -38,6 +38,9 @@ var (
 
 const defaultK8sVersion = "v1.28.8"
 
+// centralRegistry 与 environment 包里的 CentralRegistry 保持一致（避免跨包循环依赖）。
+const centralRegistry = "192.168.173.21"
+
 type provisionNode struct {
 	Address  string `json:"address" binding:"required"`
 	User     string `json:"user" binding:"required"`
@@ -420,6 +423,9 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes [
 		}
 		// 节点间 SSH 全网格免密（与 k8s-deploy 的 passwordless 步骤对齐）
 		setupPasswordlessSSH(logFile, nodes)
+		// containerd 加 docker.io → Harbor 镜像源：中间件 addon 里有大量 docker.io/apecloud/*
+		// 引用（KubeBlocks mysql 的 config-manager 等），离线集群不配这个会一直 ImagePullBackOff
+		ensureContainerdHarborMirror(logFile, nodes)
 	}
 
 	// 自动纳管：SSH 到首个节点取 kubeconfig，注册进集群列表
@@ -445,6 +451,52 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes [
 // setupPasswordlessSSH 配置节点间 SSH 全网格免密（与 k8s-deploy 的 passwordless 步骤一致）：
 // 每节点生成 id_rsa → 收集所有公钥 → 合并去重写入每台节点的 authorized_keys，
 // 结果是任意节点都能免密访问其它节点（1→2/3、2→1/3、3→1/2，加节点同理）。
+// ensureContainerdHarborMirror 给每台节点加 docker.io → Harbor 镜像源并重启 containerd。
+// KubeBlocks addon 的镜像引用（mysql config-manager 等）写死 docker.io/apecloud/*，
+// 离线集群不配镜像源就会一直 ImagePullBackOff；Harbor 上项目名与 docker.io 下组织名一致
+// （apecloud/...），所以直接把 docker.io 指到 Harbor 即可。
+func ensureContainerdHarborMirror(logFile *os.File, nodes []provisionNode) {
+	if len(nodes) == 0 {
+		return
+	}
+	script := fmt.Sprintf(`set -e
+CFG=/etc/containerd/config.toml
+[ -f "$CFG" ] || { echo NO_CONTAINERD_CONFIG; exit 0; }
+python3 - "$CFG" %s <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+changed = False
+if 'registry.mirrors."docker.io"' not in s:
+    anchor = '[plugins."io.containerd.cri.v1.images".registry.mirrors]'
+    if anchor in s:
+        s = s.replace(anchor, anchor + '\n        [plugins."io.containerd.cri.v1.images".registry.mirrors."docker.io"]\n          endpoint = ["http://%%s"]' % sys.argv[2], 1)
+        changed = True
+if 'registry.configs."docker.io".auth' not in s and 'registry.configs."192.168.173.21".auth' not in s:
+    anchor = '[plugins."io.containerd.cri.v1.images".registry.configs]'
+    if anchor in s:
+        s = s.replace(anchor, anchor + '\n        [plugins."io.containerd.cri.v1.images".registry.configs."docker.io".auth]\n          username = "admin"\n          password = "Harbor@2026cnit"', 1)
+        changed = True
+if changed:
+    open(p, 'w').write(s)
+    print("CONTAINERD_MIRROR_PATCHED")
+else:
+    print("CONTAINERD_MIRROR_ALREADY")
+PY
+if grep -q 'registry.mirrors."docker.io"' "$CFG" 2>/dev/null; then
+  systemctl restart containerd && sleep 3 && echo CONTAINERD_RESTARTED
+fi
+`, centralRegistry, centralRegistry)
+	for _, n := range nodes {
+		out, err := runNodeCommand(n, script)
+		if err != nil {
+			fmt.Fprintf(logFile, "[clusterone] %s 配置 containerd 镜像源失败: %v\n", n.Address, err)
+			continue
+		}
+		fmt.Fprintf(logFile, "[clusterone] %s containerd: %s\n", n.Address, strings.TrimSpace(out))
+	}
+}
+
 func setupPasswordlessSSH(logFile *os.File, nodes []provisionNode) {
 	if len(nodes) == 0 {
 		return
