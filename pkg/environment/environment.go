@@ -1013,8 +1013,17 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 	// 镜像已从 admin-cluster 合并进 administration，仓库名与 chart 名一致。
 	if imageRepo == "" && chartName == "administration" {
 		imageRepo = CentralRegistry + "/pess/administration"
-		// 只渲染（plan / export-manifest）时不能建命名空间，否则只读接口会改集群状态
-		if !isReadOnlyRender(ctx) {
+		if isIsolatedEnv(ctx) {
+			// 隔离形态：备份用的 Role 应该落在环境自己的命名空间里，
+			// 不再像共享形态那样去建一个空的 middleware 命名空间。
+			bc, _ := values["clusterBackup"].(map[string]interface{})
+			if bc == nil {
+				bc = map[string]interface{}{}
+			}
+			bc["mysqlNamespace"] = ns
+			values["clusterBackup"] = bc
+		} else if !isReadOnlyRender(ctx) {
+			// 只渲染（plan / export-manifest）时不能建命名空间，否则只读接口会改集群状态
 			_ = createNamespace(ctx, cs, "middleware")
 		}
 	}
