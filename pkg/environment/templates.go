@@ -18,6 +18,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -309,8 +310,63 @@ func applyMiddleware(ctx context.Context, cs *cluster.ClientSet, ns, db string, 
 // 本地盘 PV（hostPath）由 kubelet 以 root 创建，bitnami 镜像以 uid 1001 运行，
 // 入口脚本 mkdir /bitnami/kafka/config 会直接 Permission denied，必须先把挂载点 chown 过去。
 // fsGroup 对 hostPath 卷不生效，所以只能靠 initContainer。
-func ensureKafkaWritable(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
-	// controller / broker 两套 StatefulSet 都要补（分离拓扑下 broker 也有自己的数据盘）
+// mirrorKubeBlocksInstanceSets 把 KubeBlocks v1 的 InstanceSet 里 docker.io/apecloud 镜像改到中心仓。
+// v1.0 用 InstanceSet（自定义资源）而不是 StatefulSet 承载实例，mirrorApecloudImages 覆盖不到，
+// 离线集群会卡在 ImagePullBackOff（config-manager 用的是 accountProvision 镜像）。
+func mirrorKubeBlocksInstanceSets(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) {
+	dyn, err := dynamic.NewForConfig(cs.K8sClient.Configuration)
+	if err != nil {
+		return
+	}
+	gvr := schema.GroupVersionResource{Group: "apps.kubeblocks.io", Version: "v1", Resource: "instancesets"}
+	list, err := dyn.Resource(gvr).Namespace(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return
+	}
+	core := cs.K8sClient.ClientSet.CoreV1()
+	for _, obj := range list.Items {
+		changed := false
+		for _, key := range []string{"containers", "initContainers"} {
+			cs, found, _ := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", key)
+			if !found {
+				continue
+			}
+			for i, c := range cs {
+				cm, ok := c.(map[string]interface{})
+				if !ok {
+					continue
+				}
+				img, _ := cm["image"].(string)
+				var nv string
+				if strings.HasPrefix(img, "docker.io/apecloud/") {
+					nv = CentralRegistry + "/apecloud/" + strings.TrimPrefix(img, "docker.io/apecloud/")
+				} else if strings.HasPrefix(img, "apecloud/") {
+					nv = CentralRegistry + "/" + img
+				}
+				if nv != "" {
+					cm["image"] = nv
+					cs[i] = cm
+					changed = true
+					logf(log, "  KubeBlocks 镜像改中心仓: %s -> %s", img, nv)
+				}
+			}
+			_ = unstructured.SetNestedSlice(obj.Object, cs, "spec", "template", "spec", key)
+		}
+		if !changed {
+			continue
+		}
+		if _, err := dyn.Resource(gvr).Namespace(ns).Update(ctx, &obj, metav1.UpdateOptions{}); err != nil {
+			logf(log, "  [警告] 更新 InstanceSet %s 失败: %v", obj.GetName(), err)
+			continue
+		}
+		// 模板已改，但已建的 Pod 仍用旧镜像，删掉让它按新模板重建
+		for i := 0; i < 3; i++ {
+			_ = core.Pods(ns).Delete(ctx, fmt.Sprintf("%s-%d", obj.GetName(), i), metav1.DeleteOptions{})
+		}
+	}
+}
+
+func ensureKafkaWritable(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {	// controller / broker 两套 StatefulSet 都要补（分离拓扑下 broker 也有自己的数据盘）
 	for _, stsName := range []string{"kafka-kafka-controller", "kafka-kafka-broker"} {
 		if err := ensureKafkaStsWritable(ctx, cs, ns, stsName, log); err != nil {
 			return err
