@@ -502,6 +502,10 @@ func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, 
 			if err := ensureLocalPVs(ctx, cs, ns, "mysql", "10Gi", 1, log); err != nil {
 				return fmt.Errorf("创建 mysql 本地 PV 失败: %w", err)
 			}
+			// 复用旧目录时：上一次没初始化完残留的 scaffolding（log/binlog/temp 但没 mysql 系统库）
+			// 会让 mysqld 报 "--initialize specified but the data directory has files in it" 起不来，
+			// 重新下发前把这种半成品目录清空（真正有数据的目录会带 mysql 子目录，不动）
+			cleanPartialMySQLDataDirs(ctx, cs, log)
 			// 资源按节点容量规划（与 chart 组件同一套 rsplan 逻辑）
 			mysqlReq := mwRes{cpu: 1000, mem: 2048}
 			mysqlLim := mwRes{cpu: 2000, mem: 4096}

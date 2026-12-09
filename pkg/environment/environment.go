@@ -599,6 +599,63 @@ func ensureMiddlewareDataDirs(ctx context.Context, cs *cluster.ClientSet, log io
 	logf(log, "  已预建中间件数据目录（每节点 %d 个，对齐现网 /data 布局）", len(middlewareDataDirs))
 }
 
+// cleanPartialMySQLDataDirs 清掉「上次没初始化完」的 mysql 数据目录：
+// 目录非空但没有 mysql 系统库时，mysqld 会报
+// `--initialize specified but the data directory has files in it` 起不来；
+// 有 mysql 子目录的说明是真数据，一律不动。
+func cleanPartialMySQLDataDirs(ctx context.Context, cs *cluster.ClientSet, log io.Writer) {
+	cli := cs.K8sClient.ClientSet
+	nodes, err := cli.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return
+	}
+	script := `for i in 0 1 2; do
+  d=/hostdata/mysql/mysql-$i
+  [ -d "$d" ] || continue
+  [ -d "$d/mysql" ] && continue
+  [ -z "$(ls -A "$d" 2>/dev/null)" ] && continue
+  rm -rf "$d"/* "$d"/.[!.]* 2>/dev/null
+  echo "cleared $d"
+done; echo done`
+	for _, n := range nodes.Items {
+		name := "mysql-clean-" + slugLabel(n.Name)
+		if len(name) > 60 {
+			name = name[:60]
+		}
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: strings.ToLower(name), Namespace: "kube-system"},
+			Spec: batchv1.JobSpec{
+				TTLSecondsAfterFinished: ptrInt32(60),
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						NodeSelector:  map[string]string{"kubernetes.io/hostname": n.Name},
+						RestartPolicy: corev1.RestartPolicyNever,
+						Containers: []corev1.Container{{
+							Name:    "clean",
+							Image:   CentralRegistry + "/kubesphereio/busybox:latest",
+							Command: []string{"sh", "-c", script},
+							VolumeMounts: []corev1.VolumeMount{{
+								Name: "hostdata", MountPath: "/hostdata",
+							}},
+						}},
+						Volumes: []corev1.Volume{{
+							Name: "hostdata",
+							VolumeSource: corev1.VolumeSource{
+								HostPath: &corev1.HostPathVolumeSource{Path: "/data"},
+							},
+						}},
+					},
+				},
+			},
+		}
+		if _, err := cli.BatchV1().Jobs("kube-system").Create(ctx, job, metav1.CreateOptions{}); err != nil {
+			if !k8serrors.IsAlreadyExists(err) {
+				logf(log, "  [警告] 清理半成品 mysql 数据目录失败（%s）: %v", n.Name, err)
+			}
+		}
+	}
+}
+
 // ensureKafkaDataDirs 在每个节点预建 kafka 的 hostPath 目录并放开写权限。
 // chart 用的是 hostPath PV，目录由 kubelet 以 root 创建，kafka 容器以 1001 运行，
 // 权限不对会直接 failed: mkdir /bitnami/kafka/config: Permission denied。
