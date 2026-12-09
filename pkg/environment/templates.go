@@ -655,8 +655,8 @@ func patchTiDBClusterOnce(ctx context.Context, cs *cluster.ClientSet, dyn dynami
 	// 存储类：生产基线是「组件专属 local 静态 PV」（pd 5Gi / tikv 20Gi，每节点一块），
 	// 不用 longhorn 动态卷——三节点上 longhorn 副本策略和 tikv 的本地盘语义不匹配。
 	scOf := map[string]string{
-		"pd":   LocalStorageClassName("tidb-pd"),
-		"tikv": LocalStorageClassName("tidb-tikv"),
+		"pd":   LocalStorageClass,
+		"tikv": LocalStorageClass,
 	}
 	// 资源也按节点容量缩档（与 chart 组件同一套 rsplan）
 	var plan *mwPlan

@@ -480,7 +480,9 @@ func runOneStep(ctx context.Context, timeout time.Duration, cs *cluster.ClientSe
 			}
 			switch step.Chart {
 			case "redis":
-				pv("redis", "2Gi")
+				if err := ensureRedisPVs(stepCtx, cs, targetNS, "2Gi", log); err != nil {
+					logf(log, "  [警告] 创建 redis 本地 PV 失败: %v", err)
+				}
 			case "mysql":
 				pv("mysql", "10Gi")
 			case "elasticsearch":

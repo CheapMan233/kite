@@ -1633,14 +1633,16 @@ func kafkaNodeAffinity(ctx context.Context, cs *cluster.ClientSet) []map[string]
 		h := n.Name
 		idx := len(out)
 		out = append(out, map[string]string{
-			"hostname":             h,
-			"controllerDataPvName": "kafka-controller-data-" + h,
-			"controllerDataPath":   "/data/kafka/controller-" + h,
+			"hostname": h,
+			// PV 名/路径与现网（k8s-deploy placement.go）逐字一致：
+			// kafka-controller-data-<i> → /data/kafka/kraft-controller-<i>
+			"controllerDataPvName": fmt.Sprintf("kafka-controller-data-%d", idx),
+			"controllerDataPath":   fmt.Sprintf("/data/kafka/kraft-controller-%d", idx),
 			// PV 预绑定的 PVC 名必须与 StatefulSet 实际生成的一致：
 			// STS kafka-kafka-controller + volumeClaimTemplate data → data-kafka-kafka-controller-<ordinal>
 			"controllerDataClaimName": fmt.Sprintf("data-kafka-kafka-controller-%d", idx),
-			"brokerDataPvName":        "kafka-broker-data-" + h,
-			"brokerDataPath":          "/data/kafka/broker-" + h,
+			"brokerDataPvName":        fmt.Sprintf("kafka-broker-data-%d", idx),
+			"brokerDataPath":          fmt.Sprintf("/data/kafka/broker-%d/data", idx),
 			"brokerDataClaimName":     fmt.Sprintf("data-kafka-kafka-broker-%d", idx),
 		})
 	}

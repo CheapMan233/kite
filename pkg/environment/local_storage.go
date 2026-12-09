@@ -92,7 +92,6 @@ var localPVSchemas = map[string]localPVSchema{
 	"tdengine-log":  {"tdengine-log-%d", "log-tdengine-%d", "/data/tdengine/tdengine-%d/log", 3},
 	"tidb-pd":       {"tidb-pd-%d", "pd-tidb-pd-%d", "/data/tidb/pd-%d", 3},
 	"tidb-tikv":     {"tidb-tikv-%d", "tikv-tidb-tikv-%d", "/data/tidb/tikv-%d", 3},
-	"redis":         {"redis-pv-%d", "redis-pv-bitnami-%d", "/data/redis/redis-pv-bitnami-%d", 1},
 	"kafka":         {"kafka-controller-data-%d", "data-kafka-kafka-controller-%d", "/data/kafka/kraft-controller-%d", 3},
 }
 
@@ -111,6 +110,77 @@ func ensureLocalPVsWithSC(ctx context.Context, cs *cluster.ClientSet, ns, nameCo
 		return ensureLocalPVsBySchema(ctx, cs, ns, schema, size, log)
 	}
 	return ensureLocalPVsLegacy(ctx, cs, ns, nameComp, scComp, size, perNode, log)
+}
+
+// ensureRedisPVs redis 的 PVC 名由 chart 决定（redis-data-redis-master-0 / -replica-0），
+// 路径与现网一致 /data/redis/redis-pv-bitnami-<i>，存储类仍是组件专属 local-redis。
+func ensureRedisPVs(ctx context.Context, cs *cluster.ClientSet, ns, size string, log io.Writer) error {
+	nodes, err := cs.K8sClient.ClientSet.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	names := make([]string, 0, len(nodes.Items))
+	for _, n := range nodes.Items {
+		names = append(names, n.Name)
+	}
+	sort.Strings(names)
+	qty, err := resource.ParseQuantity(size)
+	if err != nil {
+		return fmt.Errorf("容量 %q 非法: %w", size, err)
+	}
+	sc, err := ensureLocalStorageClassFor(ctx, cs, "redis")
+	if err != nil {
+		return fmt.Errorf("创建存储类 %s 失败: %w", sc, err)
+	}
+	cli := cs.K8sClient.ClientSet.CoreV1().PersistentVolumes()
+	specs := []struct{ pv, claim, path string }{
+		{"redis-pv-0", "redis-data-redis-master-0", "/data/redis/redis-pv-bitnami-0"},
+		{"redis-pv-1", "redis-data-redis-replica-0", "/data/redis/redis-pv-bitnami-1"},
+	}
+	created := 0
+	for i, sp := range specs {
+		if _, err := cli.Get(ctx, sp.pv, metav1.GetOptions{}); err == nil {
+			continue
+		}
+		node := names[i%len(names)]
+		pv := &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: sp.pv},
+			Spec: corev1.PersistentVolumeSpec{
+				Capacity:                      corev1.ResourceList{corev1.ResourceStorage: qty},
+				AccessModes:                   []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
+				StorageClassName:              sc,
+				PersistentVolumeSource: corev1.PersistentVolumeSource{
+					HostPath: &corev1.HostPathVolumeSource{Path: sp.path},
+				},
+				NodeAffinity: &corev1.VolumeNodeAffinity{
+					Required: &corev1.NodeSelector{
+						NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+							MatchExpressions: []corev1.NodeSelectorRequirement{{
+								Key:      "kubernetes.io/hostname",
+								Operator: corev1.NodeSelectorOpIn,
+								Values:   []string{node},
+							}},
+						}},
+					},
+				},
+				ClaimRef: &corev1.ObjectReference{
+					Kind: "PersistentVolumeClaim", APIVersion: "v1", Namespace: ns, Name: sp.claim,
+				},
+			},
+		}
+		if _, err := cli.Create(ctx, pv, metav1.CreateOptions{}); err != nil {
+			if apierrors.IsAlreadyExists(err) {
+				continue
+			}
+			return fmt.Errorf("创建 PV %s 失败: %w", sp.pv, err)
+		}
+		created++
+	}
+	if log != nil {
+		logf(log, "  local PV（现网布局）：redis-pv 共 %d 个 %s（新建 %d，存储类 %s）", len(specs), size, created, sc)
+	}
+	return nil
 }
 
 // ensureLocalPVsBySchema 按现网布局建 PV：PV 名/路径/PVC 都带序号，nodeAffinity 锁到第 i 台节点。
