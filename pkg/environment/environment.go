@@ -2,6 +2,8 @@ package environment
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"embed"
 	"fmt"
 	"io"
@@ -996,6 +998,11 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 			replicas, rf, minISR = 1, 1, 1
 			clusterID = "MkU3OEVBNTcwNTJENDM2Qk"
 			quorumVoters = fmt.Sprintf("0@kafka-kafka-controller-0.kafka-kafka-controller-headless.%s.svc.cluster.local:9093", ns)
+		} else {
+			// controller 和 broker 是两套 StatefulSet，各自 format 元数据日志；
+			// clusterId 不显式给的话两边会各生成一个，broker 起来就报
+			// INCONSISTENT_CLUSTER_ID。这里按命名空间生成固定值，两边共用。
+			clusterID = kafkaClusterID(ns)
 		}
 		brokerReplicas := 0
 		if !isIsolatedEnv(ctx) {
@@ -1322,6 +1329,15 @@ func datastoreAddr(ctx context.Context, cs *cluster.ClientSet, ns string, isolat
 		return "tidb-tidb.middleware:4000"
 	}
 	return "mysql-mysql.middleware:3306"
+}
+
+// kafkaClusterID 按命名空间生成固定的 KRaft cluster id（22 位 base64url）。
+// controller 和 broker 两套 StatefulSet 都要用它 format 元数据日志，否则 broker 启动会报
+// INCONSISTENT_CLUSTER_ID（两边各自随机生成了一个 id）。
+func kafkaClusterID(ns string) string {
+	sum := sha256.Sum256([]byte("clusterone-kafka-" + ns))
+	id := base64.RawURLEncoding.EncodeToString(sum[:])
+	return id[:22]
 }
 
 // businessCommonConfig 生成 pess/tbos chart 里 common-config 子 chart 的 values：
