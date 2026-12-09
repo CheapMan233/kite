@@ -318,6 +318,9 @@ spec:
 func waitKubeBlocksMySQL(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) {
 	cli := cs.K8sClient.ClientSet.CoreV1()
 	for i := 0; i < 96; i++ {
+		// KubeBlocks 会在实例创建后再次重渲染 InstanceSet（把镜像改回 docker.io/apecloud），
+		// 所以等待期间持续校正，一旦发现回退就改回中心仓并重建 Pod。
+		mirrorKubeBlocksInstanceSets(ctx, cs, ns, log)
 		ready := 0
 		for _, name := range []string{"mysql-mysql-0", "mysql-mysql-1", "mysql-mysql-2"} {
 			p, err := cli.Pods(ns).Get(ctx, name, metav1.GetOptions{})

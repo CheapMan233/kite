@@ -136,6 +136,7 @@ func ensureRedisPVs(ctx context.Context, cs *cluster.ClientSet, ns, size string,
 	specs := []struct{ pv, claim, path string }{
 		{"redis-pv-0", "redis-data-redis-master-0", "/data/redis/redis-pv-bitnami-0"},
 		{"redis-pv-1", "redis-data-redis-replica-0", "/data/redis/redis-pv-bitnami-1"},
+		{"redis-pv-2", "redis-data-redis-replica-1", "/data/redis/redis-pv-bitnami-2"},
 	}
 	created := 0
 	for i, sp := range specs {

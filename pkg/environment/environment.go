@@ -542,7 +542,16 @@ func ensureKafkaDataDirs(ctx context.Context, cs *cluster.ClientSet, log io.Writ
 		return
 	}
 	for _, n := range nodes.Items {
-		script := fmt.Sprintf("mkdir -p /hostdata/controller-%[1]s /hostdata/broker-%[1]s && chmod 777 /hostdata/controller-%[1]s /hostdata/broker-%[1]s && echo ok", n.Name)
+		// 与现网 /data 布局一致：kraft-controller-<i>、broker-<i>/data（i 为节点排序后的序号）
+		idx := 0
+		for _, other := range nodes.Items {
+			if other.Name < n.Name {
+				idx++
+			}
+		}
+		script := fmt.Sprintf(
+			"mkdir -p /hostdata/kraft-controller-%[1]d /hostdata/broker-%[1]d/data && "+
+				"chmod 777 /hostdata/kraft-controller-%[1]d /hostdata/broker-%[1]d /hostdata/broker-%[1]d/data && echo ok", idx)
 		jobName := "kafka-dirs-" + strings.ToLower(slugLabel(n.Name))
 		if len(jobName) > 60 {
 			jobName = jobName[:60]
