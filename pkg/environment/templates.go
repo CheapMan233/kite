@@ -315,7 +315,57 @@ func ensureKafkaWritable(ctx context.Context, cs *cluster.ClientSet, ns string, 
 		if err := ensureKafkaStsWritable(ctx, cs, ns, stsName, log); err != nil {
 			return err
 		}
+		if err := ensureKafkaStsClusterID(ctx, cs, ns, stsName, kafkaClusterID(ns), log); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+// ensureKafkaStsClusterID 给 kafka 容器补 KAFKA_KRAFT_CLUSTER_ID：
+// controller 和 broker 是两套 StatefulSet，chart 渲染不出来时两边各自随机 format，
+// broker 启动就报 INCONSISTENT_CLUSTER_ID；这里统一成按命名空间算出的固定值。
+func ensureKafkaStsClusterID(ctx context.Context, cs *cluster.ClientSet, ns, stsName, clusterID string, log io.Writer) error {
+	if clusterID == "" {
+		return nil
+	}
+	api := cs.K8sClient.ClientSet.AppsV1().StatefulSets(ns)
+	sts, err := api.Get(ctx, stsName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	changed := false
+	for i := range sts.Spec.Template.Spec.Containers {
+		c := &sts.Spec.Template.Spec.Containers[i]
+		if c.Name != "kafka" {
+			continue
+		}
+		found := false
+		for j := range c.Env {
+			if c.Env[j].Name == "KAFKA_KRAFT_CLUSTER_ID" {
+				if c.Env[j].Value != clusterID {
+					c.Env[j].Value = clusterID
+					changed = true
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			c.Env = append(c.Env, corev1.EnvVar{Name: "KAFKA_KRAFT_CLUSTER_ID", Value: clusterID})
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if _, err := api.Update(ctx, sts, metav1.UpdateOptions{}); err != nil {
+		return err
+	}
+	logf(log, "  %s 设置 KAFKA_KRAFT_CLUSTER_ID=%s", stsName, clusterID)
 	return nil
 }
 
