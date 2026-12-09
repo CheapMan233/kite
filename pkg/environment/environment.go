@@ -3,8 +3,8 @@ package environment
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"embed"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"regexp"
@@ -1078,8 +1078,8 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 				"log.cleanup.policy=delete\n"+
 				"allow.everyone.if.no.acl.found=true\n", rf, rf, rf, minISR, minISR),
 			"controller": map[string]interface{}{
-				"replicaCount":   replicas,
-				"minId":          0,
+				"replicaCount": replicas,
+				"minId":        0,
 				// 共享中间件是 controller / broker 分离拓扑（和现网 KubeBlocks 时代一致）：
 				// controller 只管元数据，业务流量走独立 broker；隔离环境单节点仍然合并成 1 个 Pod。
 				"controllerOnly": !isIsolatedEnv(ctx),

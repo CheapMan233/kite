@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sort"
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -69,9 +70,35 @@ func ensureLocalStorageClass(ctx context.Context, cs *cluster.ClientSet) error {
 	return nil
 }
 
-// ensureLocalPVs 为某个组件在指定命名空间按节点创建本地 PV，
-// PV 名与路径都带命名空间（避免 middleware 与 pess-test 等多环境互相占用同一批 PV），
-// 路径用宿主目录 /data/<comp>/<ns>/<node>，由 kubelet 在挂载时自动创建。
+// localPVSchema 定义「与现网 /data 布局一致」的 PV 命名/路径规则（来自 k8s-deploy 的
+// internal/config/placement.go 的 componentSchemas，逐字段对齐）：
+//   - PV 名：mysql-pv-%d / es-pv-%d / tdengine-data-%d / tidb-pd-%d / kafka-controller-data-%d ...
+//   - 绑定：用 claimRef 锁到具体 PVC（data-mysql-mysql-%d / data-elasticsearch-%d ...）
+//   - 路径：/data/mysql/mysql-%d、/data/elasticsearch/elasticsearch-%d、/data/tdengine/tdengine-%d/data ...
+//
+// 这样页面下发出来的 PV/目录与 deploy CLI、与现网 173.8 的 /data 结构完全一致，
+// 基线导出后可以用 deploy 接管、也能复用现网已有数据卷。
+type localPVSchema struct {
+	pvPrefix    string
+	claimPrefix string
+	pathFmt     string
+	replicas    int
+}
+
+var localPVSchemas = map[string]localPVSchema{
+	"mysql":         {"mysql-pv-%d", "data-mysql-mysql-%d", "/data/mysql/mysql-%d", 3},
+	"elasticsearch": {"es-pv-%d", "data-elasticsearch-%d", "/data/elasticsearch/elasticsearch-%d", 3},
+	"tdengine-data": {"tdengine-data-%d", "data-tdengine-%d", "/data/tdengine/tdengine-%d/data", 3},
+	"tdengine-log":  {"tdengine-log-%d", "log-tdengine-%d", "/data/tdengine/tdengine-%d/log", 3},
+	"tidb-pd":       {"tidb-pd-%d", "pd-tidb-pd-%d", "/data/tidb/pd-%d", 3},
+	"tidb-tikv":     {"tidb-tikv-%d", "tikv-tidb-tikv-%d", "/data/tidb/tikv-%d", 3},
+	"redis":         {"redis-pv-%d", "redis-pv-bitnami-%d", "/data/redis/redis-pv-bitnami-%d", 1},
+	"kafka":         {"kafka-controller-data-%d", "data-kafka-kafka-controller-%d", "/data/kafka/kraft-controller-%d", 3},
+}
+
+// ensureLocalPVs 为某个组件在指定命名空间按节点创建本地 PV。
+// 共享中间件用「现网布局」（claimRef 锁 PVC + /data/<comp>/<comp>-<i>），
+// 隔离环境仍用旧的 /data/<comp>/<ns>/<node>（内嵌清单的 PVC 绑的是组件专属存储类）。
 func ensureLocalPVs(ctx context.Context, cs *cluster.ClientSet, ns, comp, size string, perNode int, log io.Writer) error {
 	return ensureLocalPVsWithSC(ctx, cs, ns, comp, comp, size, perNode, log)
 }
@@ -80,6 +107,86 @@ func ensureLocalPVs(ctx context.Context, cs *cluster.ClientSet, ns, comp, size s
 // TDengine 的 data 和 log 是两套 PV，却共用同一个 chart 存储类（local-tdengine），
 // 名字前缀必须区分开，否则两套 PV 会重名。
 func ensureLocalPVsWithSC(ctx context.Context, cs *cluster.ClientSet, ns, nameComp, scComp, size string, perNode int, log io.Writer) error {
+	if schema, ok := localPVSchemas[nameComp]; ok && !isIsolatedEnv(ctx) {
+		return ensureLocalPVsBySchema(ctx, cs, ns, schema, size, log)
+	}
+	return ensureLocalPVsLegacy(ctx, cs, ns, nameComp, scComp, size, perNode, log)
+}
+
+// ensureLocalPVsBySchema 按现网布局建 PV：PV 名/路径/PVC 都带序号，nodeAffinity 锁到第 i 台节点。
+func ensureLocalPVsBySchema(ctx context.Context, cs *cluster.ClientSet, ns string, schema localPVSchema, size string, log io.Writer) error {
+	nodes, err := cs.K8sClient.ClientSet.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	names := make([]string, 0, len(nodes.Items))
+	for _, n := range nodes.Items {
+		names = append(names, n.Name)
+	}
+	sort.Strings(names)
+	qty, err := resource.ParseQuantity(size)
+	if err != nil {
+		return fmt.Errorf("容量 %q 非法: %w", size, err)
+	}
+	if err := ensureLocalStorageClass(ctx, cs); err != nil {
+		return fmt.Errorf("创建存储类失败: %w", err)
+	}
+	sc := LocalStorageClass
+	cli := cs.K8sClient.ClientSet.CoreV1().PersistentVolumes()
+	created := 0
+	for i := 0; i < schema.replicas && i < len(names); i++ {
+		pvName := fmt.Sprintf(schema.pvPrefix, i)
+		if _, err := cli.Get(ctx, pvName, metav1.GetOptions{}); err == nil {
+			continue
+		}
+		node := names[i]
+		pv := &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: pvName},
+			Spec: corev1.PersistentVolumeSpec{
+				Capacity:                      corev1.ResourceList{corev1.ResourceStorage: qty},
+				AccessModes:                   []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
+				StorageClassName:              sc,
+				// hostPath：kubelet 自动建目录（现网 PV 也用 local 路径，但目录由 deploy 的 mkdirs 建）
+				PersistentVolumeSource: corev1.PersistentVolumeSource{
+					HostPath: &corev1.HostPathVolumeSource{Path: fmt.Sprintf(schema.pathFmt, i)},
+				},
+				NodeAffinity: &corev1.VolumeNodeAffinity{
+					Required: &corev1.NodeSelector{
+						NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+							MatchExpressions: []corev1.NodeSelectorRequirement{{
+								Key:      "kubernetes.io/hostname",
+								Operator: corev1.NodeSelectorOpIn,
+								Values:   []string{node},
+							}},
+						}},
+					},
+				},
+				// 锁到具体 PVC，等价于现网 PV 的 claimRef：序号 i 的副本只会落第 i 台节点
+				ClaimRef: &corev1.ObjectReference{
+					Kind:       "PersistentVolumeClaim",
+					APIVersion: "v1",
+					Namespace:  ns,
+					Name:       fmt.Sprintf(schema.claimPrefix, i),
+				},
+			},
+		}
+		if _, err := cli.Create(ctx, pv, metav1.CreateOptions{}); err != nil {
+			if apierrors.IsAlreadyExists(err) {
+				continue
+			}
+			return fmt.Errorf("创建 PV %s 失败: %w", pvName, err)
+		}
+		created++
+	}
+	if log != nil {
+		logf(log, "  local PV（现网布局）：%s 共 %d 个 %s（新建 %d，存储类 %s）", schema.pvPrefix, schema.replicas, size, created, sc)
+	}
+	return nil
+}
+
+// ensureLocalPVsLegacy 是隔离环境用的旧布局：/data/<comp>/<ns>/<node>，组件专属存储类。
+func ensureLocalPVsLegacy(ctx context.Context, cs *cluster.ClientSet, ns, nameComp, scComp, size string, perNode int, log io.Writer) error {
 	nodes, err := cs.K8sClient.ClientSet.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return err

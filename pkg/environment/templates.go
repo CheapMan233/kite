@@ -384,7 +384,7 @@ func mirrorKubeBlocksInstanceSets(ctx context.Context, cs *cluster.ClientSet, ns
 	}
 }
 
-func ensureKafkaWritable(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {	// controller / broker 两套 StatefulSet 都要补（分离拓扑下 broker 也有自己的数据盘）
+func ensureKafkaWritable(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error { // controller / broker 两套 StatefulSet 都要补（分离拓扑下 broker 也有自己的数据盘）
 	for _, stsName := range []string{"kafka-kafka-controller", "kafka-kafka-broker"} {
 		if err := ensureKafkaStsWritable(ctx, cs, ns, stsName, log); err != nil {
 			return err
@@ -617,6 +617,24 @@ func patchTiDBCluster(ctx context.Context, cs *cluster.ClientSet, ns string, log
 		return err
 	}
 	gvr := schema.GroupVersionResource{Group: "pingcap.com", Version: "v1alpha1", Resource: "tidbclusters"}
+	// operator 刚创建 CR 时会持续改它（补默认值），这里重取重试，避免 "object has been modified"
+	var lastErr error
+	for attempt := 0; attempt < 6; attempt++ {
+		err := patchTiDBClusterOnce(ctx, cs, dyn, gvr, ns, log)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+	return lastErr
+}
+
+func patchTiDBClusterOnce(ctx context.Context, cs *cluster.ClientSet, dyn dynamic.Interface, gvr schema.GroupVersionResource, ns string, log io.Writer) error {
 	obj, err := dyn.Resource(gvr).Namespace(ns).Get(ctx, "tidb", metav1.GetOptions{})
 	if err != nil {
 		return err
