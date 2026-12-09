@@ -310,6 +310,24 @@ func applyMiddleware(ctx context.Context, cs *cluster.ClientSet, ns, db string, 
 // 本地盘 PV（hostPath）由 kubelet 以 root 创建，bitnami 镜像以 uid 1001 运行，
 // 入口脚本 mkdir /bitnami/kafka/config 会直接 Permission denied，必须先把挂载点 chown 过去。
 // fsGroup 对 hostPath 卷不生效，所以只能靠 initContainer。
+// mirrorKubeBlocksInstanceSetsFor 在指定时长内反复校正 InstanceSet 镜像：
+// KubeBlocks 渲染实例时用的是 addon 内置的 docker.io/apecloud/*，离线集群拉不动；
+// 而且 operator 可能在我们 patch 之后再重渲染一次，所以这里持续盯一段时间。
+func mirrorKubeBlocksInstanceSetsFor(ctx context.Context, cs *cluster.ClientSet, ns string, dur time.Duration, log io.Writer) {
+	deadline := time.Now().Add(dur)
+	for {
+		mirrorKubeBlocksInstanceSets(ctx, cs, ns, log)
+		if time.Now().After(deadline) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(10 * time.Second):
+		}
+	}
+}
+
 // mirrorKubeBlocksInstanceSets 把 KubeBlocks v1 的 InstanceSet 里 docker.io/apecloud 镜像改到中心仓。
 // v1.0 用 InstanceSet（自定义资源）而不是 StatefulSet 承载实例，mirrorApecloudImages 覆盖不到，
 // 离线集群会卡在 ImagePullBackOff（config-manager 用的是 accountProvision 镜像）。
@@ -622,11 +640,30 @@ func patchTiDBCluster(ctx context.Context, cs *cluster.ClientSet, ns string, log
 		"pd":   LocalStorageClassName("tidb-pd"),
 		"tikv": LocalStorageClassName("tidb-tikv"),
 	}
+	// 资源也按节点容量缩档（与 chart 组件同一套 rsplan）
+	var plan *mwPlan
+	if p := planMiddlewareResources(ctx, cs); p != nil {
+		plan = p
+		logf(log, "  资源规划：scale=%.2f（tidb pd/tikv/tidb 按档下发）", p.scale)
+	}
 	for _, comp := range []string{"pd", "tikv", "tidb"} {
 		if c, ok := spec[comp].(map[string]interface{}); ok {
 			c["image"] = img(comp)
 			if sc, ok := scOf[comp]; ok && hasStorageClass(ctx, cs, sc) {
 				c["storageClassName"] = sc
+			}
+			if plan != nil {
+				key := mwKey("tidb", comp)
+				if req, ok := plan.bySpec[key]; ok {
+					if lim, ok2 := plan.lim[key]; ok2 {
+						c["requests"] = map[string]interface{}{
+							"cpu": cpuString(req.cpu), "memory": memString(req.mem),
+						}
+						c["limits"] = map[string]interface{}{
+							"cpu": cpuString(lim.cpu), "memory": memString(lim.mem),
+						}
+					}
+				}
 			}
 		}
 	}

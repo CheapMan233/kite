@@ -515,11 +515,9 @@ func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, 
 			if err := applyManifests(ctx, cs, ns, kubeBlocksMySQLManifest(ns, mysqlReq, mysqlLim)); err != nil {
 				return fmt.Errorf("下发 KubeBlocks MySQL 集群失败: %w", err)
 			}
+			// KubeBlocks 渲染实例时用的是内置 docker.io/apecloud 镜像，先持续校正成中心仓
+			mirrorKubeBlocksInstanceSetsFor(ctx, cs, ns, 90*time.Second, log)
 			// 等三个副本起来（最多 8 分钟），后面的建库/业务步骤要连它
-			waitKubeBlocksMySQL(ctx, cs, ns, log)
-			// KubeBlocks 用 InstanceSet 承载实例，addon 镜像可能还是 docker.io/apecloud，
-			// 改到中心仓并重建 Pod（离线集群必需）
-			mirrorKubeBlocksInstanceSets(ctx, cs, ns, log)
 			waitKubeBlocksMySQL(ctx, cs, ns, log)
 			// 参数对齐（deploy 的 apply_mysql_config）：改实例 ConfigMap + 滚动重启
 			applyMySQLPresets(ctx, cs, ns, log)
