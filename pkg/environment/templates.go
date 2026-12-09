@@ -674,12 +674,18 @@ func patchTiDBClusterOnce(ctx context.Context, cs *cluster.ClientSet, dyn dynami
 				key := mwKey("tidb", comp)
 				if req, ok := plan.bySpec[key]; ok {
 					if lim, ok2 := plan.lim[key]; ok2 {
-						c["requests"] = map[string]interface{}{
-							"cpu": cpuString(req.cpu), "memory": memString(req.mem),
+						// 注意：requests/limits 里还有 storage，不能整体覆盖，只能改 cpu/memory
+						mergeRes := func(field string, cpu, mem string) {
+							m, _ := c[field].(map[string]interface{})
+							if m == nil {
+								m = map[string]interface{}{}
+							}
+							m["cpu"] = cpu
+							m["memory"] = mem
+							c[field] = m
 						}
-						c["limits"] = map[string]interface{}{
-							"cpu": cpuString(lim.cpu), "memory": memString(lim.mem),
-						}
+						mergeRes("requests", cpuString(req.cpu), memString(req.mem))
+						mergeRes("limits", cpuString(lim.cpu), memString(lim.mem))
 					}
 				}
 			}
