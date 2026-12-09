@@ -517,6 +517,8 @@ func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, 
 			}
 			// 等三个副本起来（最多 8 分钟），后面的建库/业务步骤要连它
 			waitKubeBlocksMySQL(ctx, cs, ns, log)
+			// 参数对齐（deploy 的 apply_mysql_config）：改实例 ConfigMap + 滚动重启
+			applyMySQLPresets(ctx, cs, ns, log)
 			return nil
 		} else if key == "middleware-kafka" {
 			// Kafka 走 helm chart（与 k8s-deploy 的 assets/charts/kafka 一致，combined 拓扑）。
