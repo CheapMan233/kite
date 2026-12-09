@@ -219,6 +219,8 @@ export function EnvironmentPage() {
   const [deploySteps, setDeploySteps] = useState<TemplateStep[]>([])
   // 中间件模板：下发时勾选要安装的组件（取消勾选的步骤不执行）
   const [excludedSteps, setExcludedSteps] = useState<number[]>([])
+  // 中间件模板：下发时选择数据库类型（TiDB / MySQL），覆盖模板里的参数
+  const [deployDB, setDeployDB] = useState('tidb')
   const isMiddlewareTemplate = !!deployTemplate && deployTemplate.name.includes('中间件')
   const [batchNS, setBatchNS] = useState('')
   const [batchVersion, setBatchVersion] = useState('')
@@ -404,6 +406,11 @@ export function EnvironmentPage() {
   const openDeploy = (t: Template) => {
     setDeployTemplate(t)
     setExcludedSteps([])
+    // 中间件模板：数据库类型默认取模板里那一步的参数（没有就按 TiDB）
+    const mwStep = t.steps.find(
+      (s) => s.type === 'builtin' && (s.builtin === 'middleware' || s.builtin === 'middleware-mysql')
+    )
+    setDeployDB(mwStep?.params?.db || 'tidb')
     setTargetCluster(currentCluster || clusters[0]?.name || '')
     // 默认选中最新的真实镜像版本，避免默认落到空的 latest
     const pickVersion = (s: TemplateStep) => {
@@ -528,7 +535,13 @@ export function EnvironmentPage() {
       toast.error('请选择目标集群')
       return
     }
-    const steps = deploySteps.filter((_, i) => !excludedSteps.includes(i))
+    const steps = deploySteps
+      .filter((_, i) => !excludedSteps.includes(i))
+      .map((s) =>
+        s.type === 'builtin' && (s.builtin === 'middleware' || s.builtin === 'middleware-mysql')
+          ? { ...s, params: { ...(s.params || {}), db: deployDB } }
+          : s
+      )
     if (steps.length === 0) {
       toast.error('请至少勾选一个组件')
       return
@@ -1873,6 +1886,23 @@ export function EnvironmentPage() {
                   </option>
                 ))}
               </select>
+            </div>
+          )}
+
+          {isMiddlewareTemplate && deploySteps.length > 0 && (
+            <div className="space-y-2 rounded-md border p-3">
+              <Label>数据库类型</Label>
+              <select
+                value={deployDB}
+                onChange={(e) => setDeployDB(e.target.value)}
+                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+              >
+                <option value="tidb">TiDB（TiDB Operator）</option>
+                <option value="mysql">MySQL（chart 下发）</option>
+              </select>
+              <p className="text-xs text-muted-foreground">
+                只影响「数据库（TiDB/MySQL）」这一步；TiDB 资源占用大，节点内存小时建议选 MySQL。
+              </p>
             </div>
           )}
 
