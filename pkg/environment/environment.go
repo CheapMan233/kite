@@ -1005,7 +1005,10 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 			clusterID = kafkaClusterID(ns)
 		}
 		brokerReplicas := 0
-		if !isIsolatedEnv(ctx) {
+		// 说明：共享中间件当前仍是 combined（3 个 Pod 同时当 controller+broker）。
+		// 分离拓扑（controllerOnly=true + broker.replicaCount=3）在这套 bitnami chart 上
+		// 还有 KRaft 初始化顺序 / clusterId 问题要解决，先把默认值保持为合并形态，避免半成品。
+		if false && !isIsolatedEnv(ctx) {
 			brokerReplicas = 3
 		}
 		values["kafka"] = map[string]interface{}{
@@ -1030,7 +1033,7 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 				"minId":          0,
 				// 共享中间件是 controller / broker 分离拓扑（和现网 KubeBlocks 时代一致）：
 				// controller 只管元数据，业务流量走独立 broker；隔离环境单节点仍然合并成 1 个 Pod。
-				"controllerOnly": !isIsolatedEnv(ctx),
+				"controllerOnly": false,
 				"extraConfig":    "metadata.log.dir=/bitnami/kafka/metadata\n",
 				"persistence": map[string]interface{}{
 					"enabled":      true,
