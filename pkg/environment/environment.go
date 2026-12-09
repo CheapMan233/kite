@@ -1338,10 +1338,19 @@ func datastoreAddr(ctx context.Context, cs *cluster.ClientSet, ns string, isolat
 // controller 和 broker 两套 StatefulSet 都要用它 format 元数据日志，否则 broker 启动会报
 // INCONSISTENT_CLUSTER_ID（两边各自随机生成了一个 id）。
 func kafkaClusterID(ns string) string {
+	// 必须是合法 22 位 base64url（Kafka 内部按 UUID 的 base64 校验）；
+	// 另外首字符不能是 '-'/'_'，否则 bitnami 启动脚本里的
+	// `kafka-storage format --cluster-id $KAFKA_KRAFT_CLUSTER_ID` 会把它当成选项解析，
+	// 报 "argument --cluster-id/-t: expected one argument"。
+	for i := 0; i < 64; i++ {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("clusterone-kafka-%s-%d", ns, i)))
+		id := base64.RawURLEncoding.EncodeToString(sum[:16])
+		if id[0] != '-' && id[0] != '_' {
+			return id
+		}
+	}
 	sum := sha256.Sum256([]byte("clusterone-kafka-" + ns))
-	// 必须是合法的 22 位 base64url（Kafka 内部按 UUID 的 base64 编码校验并会改写末位字符，
-	// 随便凑 22 个字符会导致 controller 存下的 id 和 broker env 里的不一致，报 INCONSISTENT_CLUSTER_ID）。
-	return base64.RawURLEncoding.EncodeToString(sum[:16])
+	return "A" + base64.RawURLEncoding.EncodeToString(sum[:16])[1:]
 }
 
 // businessCommonConfig 生成 pess/tbos chart 里 common-config 子 chart 的 values：
