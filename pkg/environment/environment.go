@@ -532,6 +532,55 @@ func cleanupNodeDir(ctx context.Context, cs *cluster.ClientSet, hostPath string)
 
 func ptrInt32(v int32) *int32 { return &v }
 
+// ensureKafkaDataDirs 在每个节点预建 kafka 的 hostPath 目录并放开写权限。
+// chart 用的是 hostPath PV，目录由 kubelet 以 root 创建，kafka 容器以 1001 运行，
+// 权限不对会直接 failed: mkdir /bitnami/kafka/config: Permission denied。
+func ensureKafkaDataDirs(ctx context.Context, cs *cluster.ClientSet, log io.Writer) {
+	cli := cs.K8sClient.ClientSet
+	nodes, err := cli.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return
+	}
+	for _, n := range nodes.Items {
+		script := fmt.Sprintf("mkdir -p /hostdata/controller-%[1]s /hostdata/broker-%[1]s && chmod 777 /hostdata/controller-%[1]s /hostdata/broker-%[1]s && echo ok", n.Name)
+		jobName := "kafka-dirs-" + strings.ToLower(slugLabel(n.Name))
+		if len(jobName) > 60 {
+			jobName = jobName[:60]
+		}
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: "kube-system"},
+			Spec: batchv1.JobSpec{
+				TTLSecondsAfterFinished: ptrInt32(60),
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						NodeSelector:  map[string]string{"kubernetes.io/hostname": n.Name},
+						RestartPolicy: corev1.RestartPolicyNever,
+						Containers: []corev1.Container{{
+							Name:    "mkdir",
+							Image:   CentralRegistry + "/kubesphereio/busybox:latest",
+							Command: []string{"sh", "-c", script},
+							VolumeMounts: []corev1.VolumeMount{{
+								Name: "hostdata", MountPath: "/hostdata",
+							}},
+						}},
+						Volumes: []corev1.Volume{{
+							Name: "hostdata",
+							VolumeSource: corev1.VolumeSource{
+								HostPath: &corev1.HostPathVolumeSource{Path: "/data/kafka"},
+							},
+						}},
+					},
+				},
+			},
+		}
+		if _, err := cli.BatchV1().Jobs("kube-system").Create(ctx, job, metav1.CreateOptions{}); err != nil {
+			if !k8serrors.IsAlreadyExists(err) {
+				logf(log, "  [警告] 预建 kafka 数据目录失败（%s）: %v", n.Name, err)
+			}
+		}
+	}
+}
+
 // cleanupLegacyKafkaPVs 删掉老版本 chart 建的 local: 类型 PV（kafka-*-data-*），
 // 让新 chart 用 hostPath 重建。PV 的 volume source 不可变，同名 PV 不删就永远挂在旧语义上：
 // local 要求节点目录预先存在，实际会报 MountVolume.NewMounter ... path does not exist。

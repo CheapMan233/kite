@@ -498,6 +498,9 @@ func runOneStep(ctx context.Context, timeout time.Duration, cs *cluster.ClientSe
 				// 新 chart 改成了 hostPath，但 PV 的 volume source 不可改、同名 PV 会一直沿用旧的，
 				// 导致 Pod 卡在 path does not exist。这里把旧的 local: PV 删掉让 chart 重建。
 				cleanupLegacyKafkaPVs(stepCtx, cs, log)
+				// hostPath 目录由 kubelet 用 root 建，kafka 以 1001 写会 Permission denied，
+				// 先把目录建好并放开权限
+				ensureKafkaDataDirs(stepCtx, cs, log)
 			}
 		}
 		// 中间件 chart 的 step.Version 是 chart 版本，不是镜像 tag（业务 chart 才是镜像 tag）
