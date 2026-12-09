@@ -443,6 +443,13 @@ func installTiDB(ctx context.Context, cs *cluster.ClientSet, ns string, log io.W
 	if err := installChart(ctx, cs, ns, "tidb", "middleware", "tidb", tidbVer, "", CentralRegistry+"/pingcap", log); err != nil {
 		return fmt.Errorf("下发 tidb 失败: %w", err)
 	}
+	// 生产基线用组件专属 local 静态 PV：pd 每节点 5Gi、tikv 每节点 20Gi
+	if err := ensureLocalPVsWithSC(ctx, cs, ns, "tidb-pd", "tidb-pd", "5Gi", 1, log); err != nil {
+		logf(log, "  [警告] 创建 tidb-pd 本地 PV 失败: %v", err)
+	}
+	if err := ensureLocalPVsWithSC(ctx, cs, ns, "tidb-tikv", "tidb-tikv", "20Gi", 1, log); err != nil {
+		logf(log, "  [警告] 创建 tidb-tikv 本地 PV 失败: %v", err)
+	}
 	if err := mirrorPingcapImages(ctx, cs, ns, log); err != nil {
 		logf(log, "  [警告] 改写 tidb 镜像仓库失败: %v", err)
 	}
@@ -553,18 +560,16 @@ func patchTiDBCluster(ctx context.Context, cs *cluster.ClientSet, ns string, log
 	} else {
 		spec["discovery"] = map[string]interface{}{"image": img("tidb-operator")}
 	}
-	// 存储类优先级：longhorn（动态供给）> local-path（本地静态）> local-storage（本地静态）
-	sc := ""
-	for _, cand := range []string{"longhorn", "local-path", "local-storage"} {
-		if hasStorageClass(ctx, cs, cand) {
-			sc = cand
-			break
-		}
+	// 存储类：生产基线是「组件专属 local 静态 PV」（pd 5Gi / tikv 20Gi，每节点一块），
+	// 不用 longhorn 动态卷——三节点上 longhorn 副本策略和 tikv 的本地盘语义不匹配。
+	scOf := map[string]string{
+		"pd":   LocalStorageClassName("tidb-pd"),
+		"tikv": LocalStorageClassName("tidb-tikv"),
 	}
 	for _, comp := range []string{"pd", "tikv", "tidb"} {
 		if c, ok := spec[comp].(map[string]interface{}); ok {
 			c["image"] = img(comp)
-			if sc != "" {
+			if sc, ok := scOf[comp]; ok && hasStorageClass(ctx, cs, sc) {
 				c["storageClassName"] = sc
 			}
 		}
@@ -572,7 +577,7 @@ func patchTiDBCluster(ctx context.Context, cs *cluster.ClientSet, ns string, log
 	if _, err := dyn.Resource(gvr).Namespace(ns).Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
 		return err
 	}
-	logf(log, "  TidbCluster 已修正：镜像 -> %s/pingcap/*:%s，存储类 -> %s", CentralRegistry, version, sc)
+	logf(log, "  TidbCluster 已修正：镜像 -> %s/pingcap/*:%s，存储类 -> pd:%s tikv:%s", CentralRegistry, version, scOf["pd"], scOf["tikv"])
 	return nil
 }
 

@@ -1054,10 +1054,10 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 			clusterID = kafkaClusterID(ns)
 		}
 		brokerReplicas := 0
-		// 说明：共享中间件当前仍是 combined（3 个 Pod 同时当 controller+broker）。
-		// 分离拓扑（controllerOnly=true + broker.replicaCount=3）在这套 bitnami chart 上
-		// 还有 KRaft 初始化顺序 / clusterId 问题要解决，先把默认值保持为合并形态，避免半成品。
-		if false && !isIsolatedEnv(ctx) {
+		// 生产基线：controller / broker 分离（3 + 3），参数按 k8s-deploy 的现值来：
+		// controller 1C/2Gi 请求、2C/4Gi 限制；broker 4C/8Gi 请求、8C/8Gi 限制。
+		// 隔离环境资源小，仍然合并成 1 个 Pod。
+		if !isIsolatedEnv(ctx) {
 			brokerReplicas = 3
 		}
 		values["kafka"] = map[string]interface{}{
@@ -1082,7 +1082,7 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 				"minId":          0,
 				// 共享中间件是 controller / broker 分离拓扑（和现网 KubeBlocks 时代一致）：
 				// controller 只管元数据，业务流量走独立 broker；隔离环境单节点仍然合并成 1 个 Pod。
-				"controllerOnly": false,
+				"controllerOnly": !isIsolatedEnv(ctx),
 				"extraConfig":    "metadata.log.dir=/bitnami/kafka/metadata\n",
 				"persistence": map[string]interface{}{
 					"enabled":      true,
@@ -1092,8 +1092,9 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 				},
 				"logPersistence": map[string]interface{}{"enabled": false},
 				"resources": map[string]interface{}{
-					"requests": map[string]interface{}{"cpu": "300m", "memory": "768Mi"},
-					"limits":   map[string]interface{}{"cpu": "1", "memory": "1536Mi"},
+					// 生产基线（k8s-deploy kafka-cluster.yaml）：controller 1C/2Gi 请求、2C/4Gi 限制
+					"requests": map[string]interface{}{"cpu": "1", "memory": "2Gi"},
+					"limits":   map[string]interface{}{"cpu": "2", "memory": "4Gi"},
 				},
 			},
 			"broker": map[string]interface{}{
@@ -1107,8 +1108,9 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 				},
 				"logPersistence": map[string]interface{}{"enabled": false},
 				"resources": map[string]interface{}{
-					"requests": map[string]interface{}{"cpu": "300m", "memory": "768Mi"},
-					"limits":   map[string]interface{}{"cpu": "1", "memory": "1536Mi"},
+					// 生产基线：broker 4C/8Gi 请求、8C/8Gi 限制
+					"requests": map[string]interface{}{"cpu": "4", "memory": "8Gi"},
+					"limits":   map[string]interface{}{"cpu": "8", "memory": "8Gi"},
 				},
 			},
 		}
