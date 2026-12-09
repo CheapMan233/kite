@@ -392,10 +392,29 @@ func DeleteEnvironment(ctx context.Context, cs *cluster.ClientSet, name string) 
 	// 先记下该命名空间占用的 PV，命名空间删完再清 PV 与 Longhorn 卷，避免它们的
 	// claimRef 指向已消失的 PVC 而长期停在 Released。
 	var vols []string
+	seen := map[string]bool{}
+	addVol := func(name string) {
+		if name != "" && !seen[name] {
+			seen[name] = true
+			vols = append(vols, name)
+		}
+	}
 	if pvcs, err := cli.CoreV1().PersistentVolumeClaims(ns).List(ctx, metav1.ListOptions{}); err == nil {
 		for _, pvc := range pvcs.Items {
-			if b := pvc.Spec.VolumeName; b != "" {
-				vols = append(vols, b)
+			addVol(pvc.Spec.VolumeName)
+		}
+	}
+	// 只靠 PVC 会漏两类 PV：ensureLocalPVs 预建但没被单副本 Pod 绑定的（Available），
+	// 以及早期 chart 里 claimRef 已失效的（Released）。这两类不跟着命名空间消失，
+	// 会长期占着 PV 和 /data 下的目录，所以按 claimRef.namespace 和名字里带 -<ns>- 一并收进来。
+	if pvList, err := cli.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{}); err == nil {
+		for _, pv := range pvList.Items {
+			if pv.Spec.ClaimRef != nil && pv.Spec.ClaimRef.Namespace == ns {
+				addVol(pv.Name)
+				continue
+			}
+			if strings.Contains(pv.Name, "-"+ns+"-") {
+				addVol(pv.Name)
 			}
 		}
 	}
@@ -450,6 +469,8 @@ func DeleteEnvironment(ctx context.Context, cs *cluster.ClientSet, name string) 
 		}
 		_ = cli.CoreV1().PersistentVolumes().Delete(ctx, pvName, metav1.DeleteOptions{})
 	}
+	// 兜底清一遍组件目录（PV 被手工删过、或预建未挂载的目录）
+	cleanupEnvDirs(ctx, cs, ns)
 	return nil
 }
 
@@ -508,6 +529,55 @@ func cleanupNodeDir(ctx context.Context, cs *cluster.ClientSet, hostPath string)
 }
 
 func ptrInt32(v int32) *int32 { return &v }
+
+// cleanupEnvDirs 按组件清一遍 /data/<comp>/<ns>：PV 和 PVC 都删掉后目录仍可能残留
+// （例如 PV 被手工删除、或预建 PV 从未被挂载），统一兜底清一次。
+func cleanupEnvDirs(ctx context.Context, cs *cluster.ClientSet, ns string) {
+	comps := []string{"elasticsearch", "redis", "mysql", "tdengine", "tdengine-data", "tdengine-log", "kafka"}
+	paths := make([]string, 0, len(comps))
+	for _, c := range comps {
+		paths = append(paths, "/hostdata/"+c+"/"+ns)
+	}
+	script := "rm -rf " + strings.Join(paths, " ") + " && echo cleaned"
+	cli := cs.K8sClient.ClientSet
+	nodes, err := cli.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return
+	}
+	for _, n := range nodes.Items {
+		jobName := "cleanup-env-" + strings.ToLower(slugLabel(ns)) + "-" + n.Name
+		if len(jobName) > 60 {
+			jobName = jobName[:60]
+		}
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: "kube-system"},
+			Spec: batchv1.JobSpec{
+				TTLSecondsAfterFinished: ptrInt32(60),
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						NodeSelector:  map[string]string{"kubernetes.io/hostname": n.Name},
+						RestartPolicy: corev1.RestartPolicyNever,
+						Containers: []corev1.Container{{
+							Name:    "cleanup",
+							Image:   CentralRegistry + "/kubesphereio/busybox:latest",
+							Command: []string{"sh", "-c", script},
+							VolumeMounts: []corev1.VolumeMount{{
+								Name: "hostdata", MountPath: "/hostdata",
+							}},
+						}},
+						Volumes: []corev1.Volume{{
+							Name: "hostdata",
+							VolumeSource: corev1.VolumeSource{
+								HostPath: &corev1.HostPathVolumeSource{Path: "/data"},
+							},
+						}},
+					},
+				},
+			},
+		}
+		_, _ = cli.BatchV1().Jobs("kube-system").Create(ctx, job, metav1.CreateOptions{})
+	}
+}
 
 // deleteLonghornVolume 尽力删除 Longhorn 卷（CR 不在或已删都视为成功）。
 func deleteLonghornVolume(ctx context.Context, cs *cluster.ClientSet, name string) error {
