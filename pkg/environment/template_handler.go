@@ -507,6 +507,12 @@ func runOneStep(ctx context.Context, timeout time.Duration, cs *cluster.ClientSe
 		if step.Project == "middleware" {
 			switch step.Chart {
 			case "kafka":
+				// 本地盘 PV 是 kubelet 用 root 建的，kafka 以 1001 运行会报
+				// "mkdir: cannot create directory '/bitnami/kafka/config': Permission denied"，
+				// 装完补一个 root initContainer 改权限（幂等）。
+				if err := ensureKafkaWritable(stepCtx, cs, targetNS, log); err != nil {
+					logf(log, "  [警告] 修正 kafka 数据目录权限失败: %v", err)
+				}
 				if err := ensureServiceAlias(stepCtx, cs, targetNS, "kafka", "kafka-kafka"); err != nil {
 					logf(log, "  [警告] 创建 kafka 别名 Service 失败: %v", err)
 				}
@@ -648,7 +654,7 @@ func middlewareTemplateSteps(db string) []model.TemplateStep {
 	out = append(out, model.TemplateStep{Type: "helm", Name: "kafka", Project: "middleware", Chart: "kafka", Version: "0.1.1"})
 	out = append(out, model.TemplateStep{Type: "helm", Name: "redis", Project: "middleware", Chart: "redis", Version: "0.1.0"})
 	out = append(out, model.TemplateStep{Type: "helm", Name: "elasticsearch", Project: "middleware", Chart: "elasticsearch", Version: "0.1.1"})
-	out = append(out, model.TemplateStep{Type: "helm", Name: "tdengine", Project: "middleware", Chart: "tdengine", Version: "0.1.1"})
+	out = append(out, model.TemplateStep{Type: "helm", Name: "tdengine", Project: "middleware", Chart: "tdengine", Version: "0.1.2"})
 	return out
 }
 
@@ -737,7 +743,7 @@ func seedMiddlewareTemplate() {
 	chartOfBuiltin := map[string]model.TemplateStep{
 		"middleware-redis":         {Type: "helm", Name: "redis", Project: "middleware", Chart: "redis", Version: "0.1.0"},
 		"middleware-elasticsearch": {Type: "helm", Name: "elasticsearch", Project: "middleware", Chart: "elasticsearch", Version: "0.1.1"},
-		"middleware-tdengine":      {Type: "helm", Name: "tdengine", Project: "middleware", Chart: "tdengine", Version: "0.1.1"},
+		"middleware-tdengine":      {Type: "helm", Name: "tdengine", Project: "middleware", Chart: "tdengine", Version: "0.1.2"},
 	}
 	hasHelm := map[string]bool{}
 	for _, s := range steps {

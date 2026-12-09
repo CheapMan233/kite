@@ -267,6 +267,79 @@ func ensureKubeBlocks(ctx context.Context, cs *cluster.ClientSet, log io.Writer)
 	return fmt.Errorf("KubeBlocks CRD 超时未就绪")
 }
 
+// kubeBlocksMySQLManifest 是 KubeBlocks 管理的 MySQL 集群定义（与 k8s-deploy 的
+// assets/charts/kubeblocks+mysql+redis+kafka/mysql-ha-cluster.yaml 一致）：
+// clusterDef=mysql、topology=semisync、3 副本、每副本一块 10Gi 本地盘。
+func kubeBlocksMySQLManifest(ns string) string {
+	return strings.ReplaceAll(`
+apiVersion: apps.kubeblocks.io/v1
+kind: Cluster
+metadata:
+  name: mysql
+  namespace: __NS__
+spec:
+  clusterDef: mysql
+  topology: semisync
+  terminationPolicy: Delete
+  componentSpecs:
+    - name: mysql
+      serviceVersion: "5.7.44"
+      replicas: 3
+      resources:
+        limits:
+          cpu: "2"
+          memory: "4Gi"
+        requests:
+          cpu: "1"
+          memory: "2Gi"
+      volumeClaimTemplates:
+        - name: data
+          spec:
+            accessModes:
+              - ReadWriteOnce
+            storageClassName: local-mysql
+            resources:
+              requests:
+                storage: 10Gi
+`, "__NS__", ns)
+}
+
+// waitKubeBlocksMySQL 等 KubeBlocks MySQL 的 3 个副本 Ready，超时不报错只提醒，
+// 因为后面的建库步骤自己会重试。
+func waitKubeBlocksMySQL(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) {
+	cli := cs.K8sClient.ClientSet.CoreV1()
+	for i := 0; i < 96; i++ {
+		ready := 0
+		for _, name := range []string{"mysql-mysql-0", "mysql-mysql-1", "mysql-mysql-2"} {
+			p, err := cli.Pods(ns).Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				continue
+			}
+			if p.Status.Phase == corev1.PodRunning {
+				for _, c := range p.Status.ContainerStatuses {
+					if c.Ready {
+						ready++
+						break
+					}
+				}
+			}
+		}
+		if ready == 3 {
+			logf(log, "  KubeBlocks MySQL 三副本已就绪")
+			return
+		}
+		if i%10 == 0 {
+			logf(log, "  等待 KubeBlocks MySQL 副本就绪（%d/3）…", ready)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+	}
+	logf(log, "  [警告] KubeBlocks MySQL 8 分钟内未全部就绪，继续后续步骤")
+}
+
 // 底座下发（provision）只跑 kk，Longhorn 不在 kk addons 里；这里注册补装钩子，
 // 让「基础底座（K8s + Longhorn）」这条路装完 K8s 就把 Longhorn 补上。
 func init() {
@@ -346,17 +419,19 @@ func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, 
 				logf(log, "  数据库类型: TiDB（不依赖 KubeBlocks）")
 				return installTiDB(ctx, cs, ns, log)
 			}
-			logf(log, "  数据库类型: MySQL（chart 下发，不依赖 KubeBlocks）")
-			if err := ensureLocalStorageClass(ctx, cs); err != nil {
-				return fmt.Errorf("创建 local-storage 存储类失败: %w", err)
+			logf(log, "  数据库类型: MySQL（KubeBlocks 主从三节点，带本地 PV）")
+			if err := ensureKubeBlocks(ctx, cs, log); err != nil {
+				return fmt.Errorf("安装 KubeBlocks 失败: %w", err)
 			}
+			// 三个副本各落一块本地盘（每节点 10Gi，存储类 local-mysql）
 			if err := ensureLocalPVs(ctx, cs, ns, "mysql", "10Gi", 1, log); err != nil {
 				return fmt.Errorf("创建 mysql 本地 PV 失败: %w", err)
 			}
-			if err := installChart(ctx, cs, ns, "mysql", "middleware", "mysql",
-				chartVersionOrDefault("middleware/mysql", "mysql", "0.1.2"), "", "", log); err != nil {
-				return fmt.Errorf("下发 mysql chart 失败: %w", err)
+			if err := applyManifests(ctx, cs, ns, kubeBlocksMySQLManifest(ns)); err != nil {
+				return fmt.Errorf("下发 KubeBlocks MySQL 集群失败: %w", err)
 			}
+			// 等三个副本起来（最多 8 分钟），后面的建库/业务步骤要连它
+			waitKubeBlocksMySQL(ctx, cs, ns, log)
 			return nil
 		} else if key == "middleware-kafka" {
 			// Kafka 走 helm chart（与 k8s-deploy 的 assets/charts/kafka 一致，combined 拓扑）。
