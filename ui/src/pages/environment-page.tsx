@@ -1910,23 +1910,30 @@ export function EnvironmentPage() {
             <div className="space-y-2 rounded-md border p-3">
               <Label>组件选择（取消勾选的组件本次不安装）</Label>
               <div className="grid grid-cols-2 gap-2">
-                {deploySteps.map((s, i) => (
-                  <label key={i} className="flex items-center gap-2 text-sm">
-                    <input
-                      type="checkbox"
-                      checked={!excludedSteps.includes(i)}
-                      onChange={(e) => {
-                        const checked = e.target.checked
-                        setExcludedSteps((prev) =>
-                          checked ? prev.filter((x) => x !== i) : [...prev, i]
-                        )
-                      }}
-                    />
-                    <span className="font-mono text-xs">
-                      {s.chart || s.builtin || s.type}
-                    </span>
-                  </label>
-                ))}
+                {deploySteps.map((s, i) => {
+                  // 数据库那一步由上面的「数据库类型」控制，不再作为可勾选组件出现，
+                  // 否则选了 TiDB 还会看到一个 middleware-mysql。
+                  if (s.type === 'builtin' && (s.builtin === 'middleware' || s.builtin === 'middleware-mysql')) {
+                    return null
+                  }
+                  return (
+                    <label key={i} className="flex items-center gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={!excludedSteps.includes(i)}
+                        onChange={(e) => {
+                          const checked = e.target.checked
+                          setExcludedSteps((prev) =>
+                            checked ? prev.filter((x) => x !== i) : [...prev, i]
+                          )
+                        }}
+                      />
+                      <span className="font-mono text-xs">
+                        {s.chart || s.builtin || s.type}
+                      </span>
+                    </label>
+                  )
+                })}
               </div>
             </div>
           )}
@@ -1975,7 +1982,9 @@ export function EnvironmentPage() {
                     <td className="px-2 py-1.5 font-mono text-xs">
                       {s.type === 'helm'
                         ? chartKey(s.project, s.chart)
-                        : `[${s.type}] ${s.name || ''}`}
+                        : s.builtin === 'middleware' || s.builtin === 'middleware-mysql'
+                          ? `[builtin] 数据库（${deployDB === 'mysql' ? 'MySQL' : 'TiDB'}）`
+                          : `[${s.type}] ${s.name || ''}`}
                     </td>
                     <td className="px-2 py-1.5">
                       {s.type === 'helm' ? (
