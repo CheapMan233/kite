@@ -530,6 +530,30 @@ func cleanupNodeDir(ctx context.Context, cs *cluster.ClientSet, hostPath string)
 
 func ptrInt32(v int32) *int32 { return &v }
 
+// cleanupLegacyKafkaPVs 删掉老版本 chart 建的 local: 类型 PV（kafka-*-data-*），
+// 让新 chart 用 hostPath 重建。PV 的 volume source 不可变，同名 PV 不删就永远挂在旧语义上：
+// local 要求节点目录预先存在，实际会报 MountVolume.NewMounter ... path does not exist。
+func cleanupLegacyKafkaPVs(ctx context.Context, cs *cluster.ClientSet, log io.Writer) {
+	cli := cs.K8sClient.ClientSet.CoreV1()
+	pvs, err := cli.PersistentVolumes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return
+	}
+	for _, pv := range pvs.Items {
+		if pv.Spec.Local == nil {
+			continue
+		}
+		if !strings.HasPrefix(pv.Name, "kafka-controller-data-") && !strings.HasPrefix(pv.Name, "kafka-broker-data-") {
+			continue
+		}
+		if err := cli.PersistentVolumes().Delete(ctx, pv.Name, metav1.DeleteOptions{}); err != nil {
+			logf(log, "  [警告] 删除旧 kafka PV %s 失败: %v", pv.Name, err)
+			continue
+		}
+		logf(log, "  删除旧 kafka PV（local → hostPath）：%s", pv.Name)
+	}
+}
+
 // cleanupEnvDirs 按组件清一遍 /data/<comp>/<ns>：PV 和 PVC 都删掉后目录仍可能残留
 // （例如 PV 被手工删除、或预建 PV 从未被挂载），统一兜底清一次。
 func cleanupEnvDirs(ctx context.Context, cs *cluster.ClientSet, ns string) {

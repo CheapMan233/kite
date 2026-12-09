@@ -493,6 +493,11 @@ func runOneStep(ctx context.Context, timeout time.Duration, cs *cluster.ClientSe
 				if err := ensureLocalPVsWithSC(stepCtx, cs, targetNS, "tdengine-log", "tdengine", "10Gi", 1, log); err != nil {
 					logf(log, "  [警告] 创建 tdengine-log 本地 PV 失败: %v", err)
 				}
+			case "kafka":
+				// 老版本 chart 的 kafka-*-data-* PV 是 local: 类型（要求节点目录预先存在），
+				// 新 chart 改成了 hostPath，但 PV 的 volume source 不可改、同名 PV 会一直沿用旧的，
+				// 导致 Pod 卡在 path does not exist。这里把旧的 local: PV 删掉让 chart 重建。
+				cleanupLegacyKafkaPVs(stepCtx, cs, log)
 			}
 		}
 		// 中间件 chart 的 step.Version 是 chart 版本，不是镜像 tag（业务 chart 才是镜像 tag）
