@@ -1318,6 +1318,7 @@ func businessCommonConfig(ctx context.Context, cs *cluster.ClientSet, ns string)
 	}
 	// 数据库：MySQL 或 TiDB，按现场存在的 pod 选
 	dbHost, dbPort, dbPass := "mysql-mysql", "3306", "cnit"
+	dbUser := "root"
 	cli := cs.K8sClient.ClientSet
 	if _, err := cli.CoreV1().Pods(mwNS).Get(ctx, "tidb-tidb-0", metav1.GetOptions{}); err == nil {
 		dbHost, dbPort = "tidb-tidb", "4000"
@@ -1326,14 +1327,14 @@ func businessCommonConfig(ctx context.Context, cs *cluster.ClientSet, ns string)
 				dbPass = v
 			}
 		}
-	} else if s, err := cli.CoreV1().Secrets(mwNS).Get(ctx, "mysql-mysql-account-root", metav1.GetOptions{}); err == nil {
-		if v := strings.TrimSpace(string(s.Data["password"])); v != "" {
-			dbPass = v
-		}
+	} else if _, err := cli.CoreV1().Secrets(mwNS).Get(ctx, "mysql-mysql-account-root", metav1.GetOptions{}); err == nil {
+		// KubeBlocks 场景有两个密码：root 是内部管理用的（KB 自己维护、会变），
+		// 业务统一用 init-databases 建的服务账号 yjtbos，不要把 root 发给业务。
+		dbUser, dbPass = "yjtbos", "Tencent123"
 	}
 	fqdn := func(svc string) string { return svc + "." + mwNS + ".svc.cluster.local" }
 	mysqlCfg := map[string]interface{}{
-		"host": fqdn(dbHost), "port": dbPort, "user": "root", "password": dbPass, "database": "cnit",
+		"host": fqdn(dbHost), "port": dbPort, "user": dbUser, "password": dbPass, "database": "cnit",
 	}
 	redisCfg := map[string]interface{}{"host": fqdn("redis"), "port": "6379"}
 	esCfg := map[string]interface{}{"url": "http://" + fqdn("elasticsearch") + ":9200"}
@@ -1365,6 +1366,8 @@ func serviceEnv(isolated bool) map[string]string {
 	}
 	return map[string]string{
 		"MYSQL_ADDR":           "mysql-mysql" + suffix + ":3306",
+		"MYSQL_USER":           "yjtbos",
+		"MYSQL_PASSWORD":       "Tencent123",
 		"REDIS_ADDR":           "redis" + suffix + ":6379",
 		"REDIS_PASSWORD":       "cnit",
 		"REDIS_SENTINEL_ADDRS": "redis-redis-sentinel-redis-sentinel" + suffix + ":26379",
