@@ -15,6 +15,7 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiextensionsclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
@@ -340,6 +341,65 @@ func waitKubeBlocksMySQL(ctx context.Context, cs *cluster.ClientSet, ns string, 
 	logf(log, "  [警告] KubeBlocks MySQL 8 分钟内未全部就绪，继续后续步骤")
 }
 
+// mirrorKubeBlocksAddonImages 把 KubeBlocks addon 自带镜像（docker.io/apecloud/*）改到中心仓。
+// addon 的 ComponentVersion 里写死了 docker.io/apecloud/xxx，离线集群拉不动
+// （实测 mysql 卡在 Init:ImagePullBackOff，报 registry-1.docker.io 解析失败）。
+func mirrorKubeBlocksAddonImages(ctx context.Context, cs *cluster.ClientSet, log io.Writer) error {
+	dyn, err := dynamic.NewForConfig(cs.K8sClient.Configuration)
+	if err != nil {
+		return err
+	}
+	gvr := schema.GroupVersionResource{Group: "apps.kubeblocks.io", Version: "v1", Resource: "componentversions"}
+	list, err := dyn.Resource(gvr).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	rewrite := func(img string) (string, bool) {
+		if strings.HasPrefix(img, "docker.io/apecloud/") {
+			return CentralRegistry + "/apecloud/" + strings.TrimPrefix(img, "docker.io/apecloud/"), true
+		}
+		return img, false
+	}
+	for _, obj := range list.Items {
+		releases, found, _ := unstructured.NestedSlice(obj.Object, "spec", "releases")
+		if !found {
+			continue
+		}
+		changed := false
+		for i, r := range releases {
+			rel, ok := r.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			images, ok := rel["images"].(map[string]interface{})
+			if !ok {
+				continue
+			}
+			for k, v := range images {
+				s, ok := v.(string)
+				if !ok {
+					continue
+				}
+				if nv, ok := rewrite(s); ok {
+					images[k] = nv
+					changed = true
+				}
+			}
+			releases[i] = rel
+		}
+		if !changed {
+			continue
+		}
+		_ = unstructured.SetNestedSlice(obj.Object, releases, "spec", "releases")
+		if _, err := dyn.Resource(gvr).Update(ctx, &obj, metav1.UpdateOptions{}); err != nil {
+			logf(log, "  [警告] 改写 ComponentVersion %s 镜像失败: %v", obj.GetName(), err)
+		} else {
+			logf(log, "  addon 镜像改中心仓: %s", obj.GetName())
+		}
+	}
+	return nil
+}
+
 // 底座下发（provision）只跑 kk，Longhorn 不在 kk addons 里；这里注册补装钩子，
 // 让「基础底座（K8s + Longhorn）」这条路装完 K8s 就把 Longhorn 补上。
 func init() {
@@ -422,6 +482,10 @@ func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, 
 			logf(log, "  数据库类型: MySQL（KubeBlocks 主从三节点，带本地 PV）")
 			if err := ensureKubeBlocks(ctx, cs, log); err != nil {
 				return fmt.Errorf("安装 KubeBlocks 失败: %w", err)
+			}
+			// addon 的 ComponentVersion 里写死 docker.io/apecloud/*，离线集群拉不动，先改中心仓
+			if err := mirrorKubeBlocksAddonImages(ctx, cs, log); err != nil {
+				logf(log, "  [警告] 改写 KubeBlocks addon 镜像失败: %v", err)
 			}
 			// 三个副本各落一块本地盘（每节点 10Gi，存储类 local-mysql）
 			if err := ensureLocalPVs(ctx, cs, ns, "mysql", "10Gi", 1, log); err != nil {
