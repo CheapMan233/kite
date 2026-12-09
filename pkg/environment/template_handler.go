@@ -380,6 +380,11 @@ func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []
 	failures := 0
 	okCount := 0
 	logf(log, "== 执行模板到命名空间 %s（%d 步）==", ns, len(steps))
+	// 每台节点预建全部中间件副本目录（对齐现网 /data 结构）：
+	// 放在模板开头统一做一次，KubeBlocks（builtin 步骤）与 chart 步骤都能用上。
+	if ns == "middleware" || ns == "" {
+		ensureMiddlewareDataDirs(ctx, cs, log)
+	}
 	// 前置内置步骤（中间件等）排在业务 Helm 之前，命名空间必须先建好
 	if ns != "" {
 		if err := createNamespace(ctx, cs, ns); err != nil {
