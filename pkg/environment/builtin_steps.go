@@ -271,8 +271,8 @@ func ensureKubeBlocks(ctx context.Context, cs *cluster.ClientSet, log io.Writer)
 // kubeBlocksMySQLManifest 是 KubeBlocks 管理的 MySQL 集群定义（与 k8s-deploy 的
 // assets/charts/kubeblocks+mysql+redis+kafka/mysql-ha-cluster.yaml 一致）：
 // clusterDef=mysql、topology=semisync、3 副本、每副本一块 10Gi 本地盘。
-func kubeBlocksMySQLManifest(ns string) string {
-	return strings.ReplaceAll(`
+func kubeBlocksMySQLManifest(ns string, req, lim mwRes) string {
+	m := `
 apiVersion: apps.kubeblocks.io/v1
 kind: Cluster
 metadata:
@@ -288,11 +288,11 @@ spec:
       replicas: 3
       resources:
         limits:
-          cpu: "2"
-          memory: "4Gi"
+          cpu: "__LIMCPU__"
+          memory: "__LIMMEM__"
         requests:
-          cpu: "1"
-          memory: "2Gi"
+          cpu: "__REQCPU__"
+          memory: "__REQMEM__"
       volumeClaimTemplates:
         - name: data
           spec:
@@ -302,7 +302,15 @@ spec:
             resources:
               requests:
                 storage: 10Gi
-`, "__NS__", ns)
+`
+	r := strings.NewReplacer(
+		"__NS__", ns,
+		"__REQCPU__", cpuString(req.cpu),
+		"__REQMEM__", memString(req.mem),
+		"__LIMCPU__", cpuString(lim.cpu),
+		"__LIMMEM__", memString(lim.mem),
+	)
+	return r.Replace(m)
 }
 
 // waitKubeBlocksMySQL 等 KubeBlocks MySQL 的 3 个副本 Ready，超时不报错只提醒，
@@ -491,7 +499,20 @@ func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, 
 			if err := ensureLocalPVs(ctx, cs, ns, "mysql", "10Gi", 1, log); err != nil {
 				return fmt.Errorf("创建 mysql 本地 PV 失败: %w", err)
 			}
-			if err := applyManifests(ctx, cs, ns, kubeBlocksMySQLManifest(ns)); err != nil {
+			// 资源按节点容量规划（与 chart 组件同一套 rsplan 逻辑）
+			mysqlReq := mwRes{cpu: 1000, mem: 2048}
+			mysqlLim := mwRes{cpu: 2000, mem: 4096}
+			if plan := planMiddlewareResources(ctx, cs); plan != nil {
+				if r, ok := plan.bySpec[mwKey("mysql", "")]; ok {
+					mysqlReq = r
+				}
+				if l, ok := plan.lim[mwKey("mysql", "")]; ok {
+					mysqlLim = l
+				}
+				logf(log, "  资源规划：scale=%.2f（mysql requests %s/%s，limits %s/%s）",
+					plan.scale, cpuString(mysqlReq.cpu), memString(mysqlReq.mem), cpuString(mysqlLim.cpu), memString(mysqlLim.mem))
+			}
+			if err := applyManifests(ctx, cs, ns, kubeBlocksMySQLManifest(ns, mysqlReq, mysqlLim)); err != nil {
 				return fmt.Errorf("下发 KubeBlocks MySQL 集群失败: %w", err)
 			}
 			// 等三个副本起来（最多 8 分钟），后面的建库/业务步骤要连它

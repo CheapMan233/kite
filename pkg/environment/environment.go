@@ -1156,6 +1156,58 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 				values["sentinel"] = map[string]interface{}{"quorum": 1}
 			}
 		}
+		// 按节点容量规划资源（移植自 k8s-deploy/internal/rsplan）：
+		// requests 随 scale 缩放、limits 至少 2×requests，ES/Kafka 的堆跟着 limits 走。
+		if plan := planMiddlewareResources(ctx, cs); plan != nil {
+			apply := func(comp, block string) (mwRes, mwRes, bool) {
+				key := mwKey(comp, block)
+				r, ok1 := plan.bySpec[key]
+				l, ok2 := plan.lim[key]
+				return r, l, ok1 && ok2
+			}
+			switch chartName {
+			case "elasticsearch":
+				if r, l, ok := apply("elasticsearch", ""); ok {
+					values["resources"] = planResourcesValues(r, l)
+					h := heapMiB(l.mem, 512, 4096)
+					values["javaOpts"] = fmt.Sprintf("-Xms%dm -Xmx%dm", h, h)
+				}
+			case "tdengine":
+				if r, l, ok := apply("tdengine", ""); ok {
+					values["resources"] = planResourcesValues(r, l)
+				}
+			case "kafka":
+				kv, _ := values["kafka"].(map[string]interface{})
+				if kv != nil {
+					if r, l, ok := apply("kafka", "controller"); ok {
+						if c, _ := kv["controller"].(map[string]interface{}); c != nil {
+							c["resources"] = planResourcesValues(r, l)
+							h := heapMiB(l.mem, 256, 1536)
+							c["heapOpts"] = fmt.Sprintf("-Xmx%dm -Xms%dm", h, h)
+						}
+					}
+					if r, l, ok := apply("kafka", "broker"); ok {
+						if b, _ := kv["broker"].(map[string]interface{}); b != nil {
+							b["resources"] = planResourcesValues(r, l)
+							h := heapMiB(l.mem, 256, 1536)
+							b["heapOpts"] = fmt.Sprintf("-Xmx%dm -Xms%dm", h, h)
+						}
+					}
+				}
+			case "redis":
+				if r, l, ok := apply("redis", "master"); ok {
+					if m, _ := values["master"].(map[string]interface{}); m != nil {
+						m["resources"] = planResourcesValues(r, l)
+					}
+				}
+				if r, l, ok := apply("redis", "replica"); ok {
+					if m, _ := values["replica"].(map[string]interface{}); m != nil {
+						m["resources"] = planResourcesValues(r, l)
+					}
+				}
+			}
+			logf(log, "  资源规划：scale=%.2f（按节点容量自动缩档）", plan.scale)
+		}
 	}
 	// 业务（pess/tbos）的中间件地址统一用环境变量注入：
 	// 隔离环境指向同命名空间的中间件，共享中间件模式指向 middleware 命名空间。
