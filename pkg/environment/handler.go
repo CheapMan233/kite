@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/zxh326/kite/pkg/cluster"
 	"github.com/zxh326/kite/pkg/model"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // provisionTask 环境下发任务的进度与日志。
@@ -151,11 +152,28 @@ func GetProvisionStatusHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, t)
 }
 
+// resolveEnvNamespace 把「环境名」解析成真实命名空间：
+// 共享中间件的环境就叫 middleware，业务环境叫 pess-xxx，两种都要认，
+// 不能一律套 "pess-" 前缀（否则 middleware 会被解析成不存在的 pess-middleware）。
+func resolveEnvNamespace(ctx context.Context, cs *cluster.ClientSet, name string) string {
+	cli := cs.K8sClient.ClientSet.CoreV1().Namespaces()
+	if _, err := cli.Get(ctx, name, metav1.GetOptions{}); err == nil {
+		return name
+	}
+	if prefixed := "pess-" + name; prefixed != name {
+		if _, err := cli.Get(ctx, prefixed, metav1.GetOptions{}); err == nil {
+			return prefixed
+		}
+	}
+	return name
+}
+
 // GetEnvironmentPodsHandler GET /api/v1/environments/:name/pods
 func GetEnvironmentPodsHandler(c *gin.Context) {
 	cs := c.MustGet("cluster").(*cluster.ClientSet)
 	name := c.Param("name")
-	pods, err := ListEnvironmentPods(c.Request.Context(), cs, "pess-"+name)
+	ns := resolveEnvNamespace(c.Request.Context(), cs, name)
+	pods, err := ListEnvironmentPods(c.Request.Context(), cs, ns)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
@@ -173,7 +191,8 @@ func UpdateEnvMetaHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if err := SetEnvMeta(c.Request.Context(), cs, "pess-"+name, meta); err != nil {
+	ns := resolveEnvNamespace(c.Request.Context(), cs, name)
+	if err := SetEnvMeta(c.Request.Context(), cs, ns, meta); err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
