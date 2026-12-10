@@ -486,7 +486,7 @@ PY
 if grep -q 'registry.mirrors."docker.io"' "$CFG" 2>/dev/null; then
   systemctl restart containerd && sleep 3 && echo CONTAINERD_RESTARTED
 fi
-`, centralRegistry, centralRegistry)
+`, centralRegistry)
 	for _, n := range nodes {
 		out, err := runNodeCommand(n, script)
 		if err != nil {
