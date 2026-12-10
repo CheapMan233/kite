@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/gin-gonic/gin"
+	"github.com/zxh326/kite/pkg/baseline"
 	"github.com/zxh326/kite/pkg/model"
 )
 
@@ -107,9 +108,14 @@ func runUninstall(task *uninstallTask, cluster *model.Cluster) {
 		return
 	}
 
-	kk := locateKK("/data/pkg")
+	// kk 在「当前生效的 k8s 基线」里（与下发时同一份），不能写死 /data/pkg
+	kkDir := baseline.Dir("k8s")
+	if kkDir == "" {
+		kkDir = "/data/pkg"
+	}
+	kk := locateKK(kkDir)
 	if kk == "" {
-		fmt.Fprintf(logFile, "[clusterone] 未找到 kk 二进制（/data/pkg/kubekey/kk）\n")
+		fmt.Fprintf(logFile, "[clusterone] 未找到 kk 二进制（%s/kubekey/kk）\n", kkDir)
 		markUninstallStatus(task, "failed")
 		return
 	}
