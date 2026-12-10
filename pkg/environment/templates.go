@@ -1436,6 +1436,40 @@ func stripNodePorts(manifest string) string {
 	return strings.Join(out, "\n---\n")
 }
 
+// stripNodePortsForce 无条件删掉所有 Service 的 nodePort（集群 node-port-range 不支持时兜底）。
+func stripNodePortsForce(manifest string) string {
+	docs := strings.Split(manifest, "\n---\n")
+	out := make([]string, 0, len(docs))
+	for _, doc := range docs {
+		if strings.TrimSpace(doc) == "" {
+			continue
+		}
+		var obj map[string]interface{}
+		if err := yaml.Unmarshal([]byte(doc), &obj); err != nil {
+			out = append(out, doc)
+			continue
+		}
+		if kind, _ := obj["kind"].(string); kind == "Service" {
+			if spec, ok := obj["spec"].(map[string]interface{}); ok {
+				if ports, ok := spec["ports"].([]interface{}); ok {
+					for _, p := range ports {
+						if pm, ok := p.(map[string]interface{}); ok {
+							delete(pm, "nodePort")
+						}
+					}
+				}
+			}
+		}
+		b, err := yaml.Marshal(obj)
+		if err != nil {
+			out = append(out, doc)
+			continue
+		}
+		out = append(out, string(b))
+	}
+	return strings.Join(out, "\n---\n")
+}
+
 func stripObj(obj map[string]interface{}) {
 	kind, _ := obj["kind"].(string)
 	spec, _ := obj["spec"].(map[string]interface{})

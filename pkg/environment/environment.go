@@ -1092,7 +1092,15 @@ func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, proje
 		time.Sleep(3 * time.Second)
 	}
 	if err := applyManifests(ctx, cs, ns, rest); err != nil {
-		return fmt.Errorf("apply %s 失败: %w", release, err)
+		// 集群的 node-port-range 可能不含 chart 写死的 nodePort（现网 80-40000 可以，
+		// 默认 30000-32767 的集群不行）。这种情况退回「删掉 nodePort 让 K8s 自己分配」。
+		if !strings.Contains(err.Error(), "not in the valid range") {
+			return fmt.Errorf("apply %s 失败: %w", release, err)
+		}
+		rest = stripNodePortsForce(rest)
+		if err2 := applyManifests(ctx, cs, ns, rest); err2 != nil {
+			return fmt.Errorf("apply %s 失败: %w", release, err2)
+		}
 	}
 	if strings.TrimSpace(hooks) != "" {
 		// hook 资源（如 kubeblocks 的 addon）依赖同 chart 里的 CRD，CRD 落地需要时间，
