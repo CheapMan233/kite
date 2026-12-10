@@ -839,6 +839,8 @@ func renderContainerdSetupScript(registryIP string) string {
 
 // containerdSetupScript 配置 containerd：systemd unit + CRI config（Harbor 为 insecure registry）+ 启动。
 const containerdSetupScript = `set -e
+# 重装/重建集群时 /etc/containerd 可能已被清掉，不建目录会导致写 config.toml 直接失败
+mkdir -p /etc/containerd /usr/local/sbin
 __HOSTS_LINE__cat > /etc/systemd/system/containerd.service <<'UNIT'
 [Unit]
 Description=containerd container runtime
