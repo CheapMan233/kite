@@ -741,17 +741,30 @@ func cleanupLegacyKafkaPVs(ctx context.Context, cs *cluster.ClientSet, log io.Wr
 // cleanupEnvDirs 按组件清一遍 /data/<comp>/<ns>：PV 和 PVC 都删掉后目录仍可能残留
 // （例如 PV 被手工删除、或预建 PV 从未被挂载），统一兜底清一次。
 func cleanupEnvDirs(ctx context.Context, cs *cluster.ClientSet, ns string) {
-	comps := []string{"elasticsearch", "redis", "mysql", "tdengine", "tdengine-data", "tdengine-log", "kafka"}
+	comps := []string{"elasticsearch", "redis", "mysql", "tdengine", "tdengine-data", "tdengine-log", "kafka", "tidb"}
 	paths := make([]string, 0, len(comps))
 	for _, c := range comps {
 		paths = append(paths, "/hostdata/"+c+"/"+ns)
 	}
-	script := "rm -rf " + strings.Join(paths, " ") + " && echo cleaned"
 	cli := cs.K8sClient.ClientSet
 	nodes, err := cli.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return
 	}
+	// 旧布局残留：/data/<comp>/<节点名>（早期按节点摊目录）、/data/tdengine/{data,log}（0.1.2 之前 chart 的挂载点）、
+	// /data/tdengine-data|log 两个历史根目录。节点名目录与根目录只在为空时删（rmdir），
+	// 最后再清一遍各组件下的空目录（历史环境留下的空脚手架，如 probe-mw/node2），有数据的目录不动。
+	rmdirs := []string{"/hostdata/tdengine-data", "/hostdata/tdengine-log"}
+	for _, n := range nodes.Items {
+		for _, c := range comps {
+			rmdirs = append(rmdirs, "/hostdata/"+c+"/"+n.Name)
+		}
+	}
+	script := "rm -rf " + strings.Join(paths, " ") + " /hostdata/tdengine/data /hostdata/tdengine/log" +
+		"; rmdir " + strings.Join(rmdirs, " ") + " 2>/dev/null" +
+		"; for c in elasticsearch redis mysql tdengine kafka tidb; do" +
+		" find /hostdata/$c -mindepth 1 -maxdepth 2 -type d -empty -delete 2>/dev/null; done" +
+		"; echo cleaned"
 	for _, n := range nodes.Items {
 		jobName := "cleanup-env-" + strings.ToLower(slugLabel(ns)) + "-" + n.Name
 		if len(jobName) > 60 {
