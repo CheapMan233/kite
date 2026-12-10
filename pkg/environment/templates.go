@@ -1251,6 +1251,15 @@ func runSQLViaHelperPod(ctx context.Context, cs *cluster.ClientSet, ns, host str
 	return fmt.Errorf("SQL 客户端 Pod %s 超时未完成", name)
 }
 
+// mysqlRootPrefix 返回在 MySQL 容器里以 root 执行 SQL 的前缀命令。
+// KubeBlocks 只建了 root@localhost（无口令），而预设参数把 skip_name_resolve 打开后，
+// 127.0.0.1 不再解析成 localhost，`-h127.0.0.1 -uroot` 会报 Host '127.0.0.1' is not allowed。
+// 所以优先走 socket 免密，失败再退回 socket + 口令。
+func mysqlRootPrefix(pwd string) string {
+	return `if mysql -uroot -N -e "select 1" >/dev/null 2>&1; then ` + sqlPasswordExport("") +
+		`else ` + sqlPasswordExport(pwd) + `fi; `
+}
+
 // initDatabases 创建 PESS/TBOS 所需的 13 个数据库 + yjtbos 用户。
 func initDatabases(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
 	pod, ctr, pwd := datastoreTarget(ctx, cs, ns)
@@ -1261,7 +1270,7 @@ func initDatabases(ctx context.Context, cs *cluster.ClientSet, ns string, log io
 		logf(log, "  13 个数据库 + yjtbos 用户已创建（TiDB，经临时客户端 Pod）")
 		return nil
 	}
-	cmd := sqlPasswordEnv(pwd) + `mysql -h127.0.0.1 -uroot -e "` + initDatabasesSQL + `"`
+	cmd := mysqlRootPrefix(pwd) + `mysql -uroot -e "` + initDatabasesSQL + `"`
 	var lastErr error
 	for i := 0; i < 36; i++ {
 		if err := execInPod(ctx, cs, ns, pod, ctr, cmd); err == nil {
@@ -1481,7 +1490,7 @@ func writeDefaultLicense(ctx context.Context, cs *cluster.ClientSet, ns string, 
 		logf(log, "  默认 license 已写入 base.license（general，有效期：生效=写入时间，到期=一个月后）")
 		return nil
 	}
-	cmd := fmt.Sprintf("%secho %s | base64 -d > /tmp/lic.sql && mysql -h127.0.0.1 -uroot base < /tmp/lic.sql", sqlPasswordExport(pwd), b64)
+	cmd := fmt.Sprintf("%secho %s | base64 -d > /tmp/lic.sql && mysql -uroot base < /tmp/lic.sql", mysqlRootPrefix(pwd), b64)
 	// base.license 表由 auth 服务启动时自己建（init-databases.sh 只建空库），
 	// 这里要等它把表建出来，否则会 table doesn't exist
 	var lastErr error
@@ -1826,7 +1835,7 @@ func execSQL(ctx context.Context, cs *cluster.ClientSet, ns, sql string, log io.
 		Resource("pods").Name(pod).Namespace(ns).SubResource("exec").
 		VersionedParams(&corev1.PodExecOptions{
 			Container: ctr,
-			Command:   []string{"sh", "-c", sqlPasswordEnv(pwd) + "mysql -h127.0.0.1 -uroot tbos"},
+			Command:   []string{"sh", "-c", mysqlRootPrefix(pwd) + "mysql -uroot tbos"},
 			Stdin:     true,
 			Stdout:    true,
 			Stderr:    true,
