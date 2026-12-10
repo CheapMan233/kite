@@ -237,6 +237,16 @@ func clusterNodeIP(ctx context.Context, cs *cluster.ClientSet) string {
 
 // serviceNodePortURL 返回 NodePort Service 指定端口名的对外地址（非 NodePort 或未分配端口则返回空）。
 // portName 为空时取第一个已分配 NodePort 的端口；指定端口名不存在时同样回退到第一个。
+// firstNodePortURL 依次尝试多个 Service 名，返回第一个 NodePort 地址（TBOS 的对外入口是 web-remote）。
+func firstNodePortURL(ctx context.Context, cs *cluster.ClientSet, ns, nodeIP string, svcs []string, scheme string) string {
+	for _, svc := range svcs {
+		if u := serviceNodePortURL(ctx, cs, ns, svc, "", scheme, nodeIP); u != "" {
+			return u
+		}
+	}
+	return ""
+}
+
 func serviceNodePortURL(ctx context.Context, cs *cluster.ClientSet, ns, svc, portName, scheme, nodeIP string) string {
 	if nodeIP == "" {
 		return ""
@@ -367,7 +377,7 @@ func ListEnvironments(ctx context.Context, cs *cluster.ClientSet) ([]Environment
 			// PESS 的 nginx 在 80 端口无条件 301 到 https://$host/（丢端口），
 			// 所以对外只能给 https 的 NodePort，http 的 NodePort 点进去会连到不存在的 443
 			WebURL:  serviceNodePortURL(ctx, cs, ns.Name, "web-client", "https", "https", nodeIP),
-			TbosURL: serviceNodePortURL(ctx, cs, ns.Name, "web", "http", "http", nodeIP),
+			TbosURL: firstNodePortURL(ctx, cs, ns.Name, nodeIP, []string{"web-remote", "web"}, "http"),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Namespace < out[j].Namespace })
@@ -1180,6 +1190,11 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 		return "", nil, err
 	}
 	serviceValues := map[string]interface{}{"type": "ClusterIP"}
+	// 对外访问的 web 服务保留 NodePort（PESS 的 web-client、TBOS 的 web-remote），
+	// 其余统一 ClusterIP：环境列表里的「访问地址」就是按 NodePort 拼出来的。
+	if chartName == "web-client" || chartName == "web-remote" {
+		serviceValues["type"] = "NodePort"
+	}
 	// chart 默认 Service 可能写死 nodePort（如 web-client 的 80/443、snmp-server 的 6850/161）；
 	// ClusterIP 不允许 nodePort，否则 apply 被拒（"may not be used when type is 'ClusterIP'"）。
 	// 注意 helm -f 是深度合并：只删 key 会被 chart 默认值补回来，必须显式置 null 覆盖。
