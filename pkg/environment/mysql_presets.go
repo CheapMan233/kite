@@ -44,7 +44,10 @@ func mysqlPresets(maxConnections int) []mysqlPreset {
 		{"tmp_table_size", "67108864"},
 		{"max_heap_table_size", "67108864"},
 		{"general_log", "OFF"},
-		{"skip_name_resolve", "ON"},
+		// 注意：deploy 基线里是 skip_name_resolve=ON，但 KubeBlocks 的 HA sidecar（syncer）
+		// 用 kbadmin@127.0.0.1 连库，打开后 127.0.0.1 不再解析成 localhost，会 Access denied 起不来，
+		// 所以这里显式关掉（KubeBlocks 场景与裸 MySQL 的差异点）。
+		{"skip_name_resolve", "OFF"},
 		{"interactive_timeout", "600"},
 	}
 }

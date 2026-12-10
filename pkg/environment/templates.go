@@ -1170,25 +1170,32 @@ FLUSH PRIVILEGES;`
 // datastoreTarget 找到数据库实际可用的 Pod/容器/root 密码：
 // 普通 MySQL 是 mysql-mysql-0 + Secret mysql-mysql-account-root(password)；
 // TiDB 是 tidb-tidb-0 + Secret tidb-init(root，Operator 的 initializer.createPassword 生成)。
-func datastoreTarget(ctx context.Context, cs *cluster.ClientSet, ns string) (pod, container, password string) {
+func datastoreTarget(ctx context.Context, cs *cluster.ClientSet, ns string) (dbNS, pod, container, password string) {
 	cli := cs.K8sClient.ClientSet
 	candidates := []struct{ pod, ctr, secret, key string }{
 		{"mysql-mysql-0", "mysql", "mysql-mysql-account-root", "password"},
 		{"tidb-tidb-0", "tidb", "tidb-init", "root"},
 	}
-	for _, c := range candidates {
-		if _, err := cli.CoreV1().Pods(ns).Get(ctx, c.pod, metav1.GetOptions{}); err != nil {
-			continue
-		}
-		pwd := "cnit"
-		if s, err := cli.CoreV1().Secrets(ns).Get(ctx, c.secret, metav1.GetOptions{}); err == nil {
-			if v := strings.TrimSpace(string(s.Data[c.key])); v != "" {
-				pwd = v
-			}
-		}
-		return c.pod, c.ctr, pwd
+	// 共享中间件在 middleware 命名空间；隔离环境（pess-xxx）的步骤要跨命名空间找库
+	namespaces := []string{ns}
+	if ns != "middleware" {
+		namespaces = append(namespaces, "middleware")
 	}
-	return "mysql-mysql-0", "mysql", "cnit"
+	for _, n := range namespaces {
+		for _, c := range candidates {
+			if _, err := cli.CoreV1().Pods(n).Get(ctx, c.pod, metav1.GetOptions{}); err != nil {
+				continue
+			}
+			pwd := "cnit"
+			if s, err := cli.CoreV1().Secrets(n).Get(ctx, c.secret, metav1.GetOptions{}); err == nil {
+				if v := strings.TrimSpace(string(s.Data[c.key])); v != "" {
+					pwd = v
+				}
+			}
+			return n, c.pod, c.ctr, pwd
+		}
+	}
+	return "middleware", "mysql-mysql-0", "mysql", "cnit"
 }
 
 // sqlPasswordEnv 返回放进 shell 命令前缀的 `MYSQL_PWD='...'`（避免把密码写在 mysql 参数里，
@@ -1262,9 +1269,9 @@ func mysqlRootPrefix(pwd string) string {
 
 // initDatabases 创建 PESS/TBOS 所需的 13 个数据库 + yjtbos 用户。
 func initDatabases(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
-	pod, ctr, pwd := datastoreTarget(ctx, cs, ns)
+	dbNS, pod, ctr, pwd := datastoreTarget(ctx, cs, ns)
 	if ctr == "tidb" {
-		if err := runSQLViaHelperPod(ctx, cs, ns, "tidb-tidb", 4000, pwd, initDatabasesSQL); err != nil {
+		if err := runSQLViaHelperPod(ctx, cs, dbNS, "tidb-tidb", 4000, pwd, initDatabasesSQL); err != nil {
 			return fmt.Errorf("建库失败: %w", err)
 		}
 		logf(log, "  13 个数据库 + yjtbos 用户已创建（TiDB，经临时客户端 Pod）")
@@ -1273,7 +1280,7 @@ func initDatabases(ctx context.Context, cs *cluster.ClientSet, ns string, log io
 	cmd := mysqlRootPrefix(pwd) + `mysql -uroot -e "` + initDatabasesSQL + `"`
 	var lastErr error
 	for i := 0; i < 36; i++ {
-		if err := execInPod(ctx, cs, ns, pod, ctr, cmd); err == nil {
+		if err := execInPod(ctx, cs, dbNS, pod, ctr, cmd); err == nil {
 			lastErr = nil
 			break
 		} else {
@@ -1482,9 +1489,9 @@ func writeDefaultLicense(ctx context.Context, cs *cluster.ClientSet, ns string, 
 		"'GeneralLicense','0000-00-00 00:00:00',NOW(3),DATE_ADD(NOW(3), INTERVAL 1 MONTH) " +
 		"WHERE NOT EXISTS (SELECT 1 FROM base.license WHERE type='general')"
 	b64 := base64.StdEncoding.EncodeToString([]byte(sql))
-	pod, ctr, pwd := datastoreTarget(ctx, cs, ns)
+	dbNS, pod, ctr, pwd := datastoreTarget(ctx, cs, ns)
 	if ctr == "tidb" {
-		if err := runSQLViaHelperPod(ctx, cs, ns, "tidb-tidb", 4000, pwd, "CREATE DATABASE IF NOT EXISTS base; USE base;\n"+sql); err != nil {
+		if err := runSQLViaHelperPod(ctx, cs, dbNS, "tidb-tidb", 4000, pwd, "CREATE DATABASE IF NOT EXISTS base; USE base;\n"+sql); err != nil {
 			return fmt.Errorf("写入默认 license 失败: %w", err)
 		}
 		logf(log, "  默认 license 已写入 base.license（general，有效期：生效=写入时间，到期=一个月后）")
@@ -1495,7 +1502,7 @@ func writeDefaultLicense(ctx context.Context, cs *cluster.ClientSet, ns string, 
 	// 这里要等它把表建出来，否则会 table doesn't exist
 	var lastErr error
 	for i := 0; i < 36; i++ {
-		if err := execInPod(ctx, cs, ns, pod, ctr, cmd); err == nil {
+		if err := execInPod(ctx, cs, dbNS, pod, ctr, cmd); err == nil {
 			logf(log, "  默认 license 已写入 base.license（general，有效期：生效=写入时间，到期=一个月后）")
 			return nil
 		} else {
@@ -1827,12 +1834,12 @@ func execInPod(ctx context.Context, cs *cluster.ClientSet, ns, pod, container, c
 // execSQL 在数据库 pod 里执行一段 SQL（通过 stdin 传入，用于 tbos ddl 等模板初始化）。
 func execSQL(ctx context.Context, cs *cluster.ClientSet, ns, sql string, log io.Writer) error {
 	cli := cs.K8sClient.ClientSet
-	pod, ctr, pwd := datastoreTarget(ctx, cs, ns)
+	dbNS, pod, ctr, pwd := datastoreTarget(ctx, cs, ns)
 	if ctr == "tidb" {
-		return runSQLViaHelperPod(ctx, cs, ns, "tidb-tidb", 4000, pwd, "CREATE DATABASE IF NOT EXISTS tbos; USE tbos;\n"+sql)
+		return runSQLViaHelperPod(ctx, cs, dbNS, "tidb-tidb", 4000, pwd, "CREATE DATABASE IF NOT EXISTS tbos; USE tbos;\n"+sql)
 	}
 	req := cli.CoreV1().RESTClient().Post().
-		Resource("pods").Name(pod).Namespace(ns).SubResource("exec").
+		Resource("pods").Name(pod).Namespace(dbNS).SubResource("exec").
 		VersionedParams(&corev1.PodExecOptions{
 			Container: ctr,
 			Command:   []string{"sh", "-c", mysqlRootPrefix(pwd) + "mysql -uroot tbos"},
