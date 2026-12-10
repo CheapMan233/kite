@@ -1316,9 +1316,10 @@ func initDatabases(ctx context.Context, cs *cluster.ClientSet, ns string, log io
 		return nil
 	}
 	// KubeBlocks 只建 root@localhost，业务 Pod 从自己 IP 连过来会 Access denied；
-	// 这里补一个 root@'%'（口令与 Secret 一致），与 TiDB 的 root@'%' 行为对齐。
-	rootSQL := fmt.Sprintf("CREATE USER IF NOT EXISTS 'root'@'%%' IDENTIFIED BY '%s';\n"+
-		"GRANT ALL PRIVILEGES ON *.* TO 'root'@'%%' WITH GRANT OPTION;\n", strings.ReplaceAll(pwd, "'", "''"))
+	// 这里补 root@'%'，口令用 deploy 基线的 cnit（业务镜像里写死的就是这个）。
+	rootSQL := "CREATE USER IF NOT EXISTS 'root'@'%' IDENTIFIED BY 'cnit';\n" +
+		"ALTER USER 'root'@'%' IDENTIFIED BY 'cnit';\n" +
+		"GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' WITH GRANT OPTION;\n"
 	cmd := mysqlAdminPrefix(ctx, cs, dbNS, pwd) + `mysql ${MH:-} -u"$MU" -e "` + rootSQL + initDatabasesSQL + `"`
 	var lastErr error
 	for i := 0; i < 36; i++ {
