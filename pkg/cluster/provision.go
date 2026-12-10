@@ -1009,6 +1009,10 @@ spec:
     clusterName: cluster.local
     autoRenewCerts: true
     containerManager: containerd
+    # 与现网一致：PESS web-client 用 nodePort 80/443、TBOS web-remote 用 6080，
+    # 默认范围 30000-32767 建不出来，必须放开到 80-40000。
+    apiserverArgs:
+      - service-node-port-range=80-40000
     imageRepo: "registry.aliyuncs.com/google_containers"
   etcd:
     type: kubekey
