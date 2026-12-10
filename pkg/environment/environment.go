@@ -255,7 +255,13 @@ func serviceNodePortURL(ctx context.Context, cs *cluster.ClientSet, ns, svc, por
 	if err != nil || s.Spec.Type != corev1.ServiceTypeNodePort {
 		return ""
 	}
-	format := func(port int32) string { return fmt.Sprintf("%s://%s:%d", scheme, nodeIP, port) }
+	format := func(port int32) string {
+		// 默认端口不写出来：https:443、http:80（现网 pess 就是 https://<ip>）
+		if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
+			return fmt.Sprintf("%s://%s", scheme, nodeIP)
+		}
+		return fmt.Sprintf("%s://%s:%d", scheme, nodeIP, port)
+	}
 	for _, p := range s.Spec.Ports {
 		if portName != "" && p.Name != portName {
 			continue

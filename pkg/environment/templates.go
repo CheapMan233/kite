@@ -1444,6 +1444,15 @@ func stripObj(obj map[string]interface{}) {
 	}
 	switch kind {
 	case "Service":
+		// 对外 web 服务保留 chart 里的 nodePort（现网 pess web-client=80/443、tbos web-remote=6080，
+		// 集群 node-port-range 是 80-40000）；其余服务统一 ClusterIP，删掉 nodePort 让 K8s 自己分配。
+		name := ""
+		if meta, ok := obj["metadata"].(map[string]interface{}); ok {
+			name, _ = meta["name"].(string)
+		}
+		if name == "web-client" || name == "web-remote" {
+			break
+		}
 		ports, _ := spec["ports"].([]interface{})
 		for _, p := range ports {
 			if pm, ok := p.(map[string]interface{}); ok {
