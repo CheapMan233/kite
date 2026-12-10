@@ -475,7 +475,7 @@ func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, 
 	case "middleware":
 		db := strings.ToLower(strings.TrimSpace(params["db"]))
 		if db == "" {
-			db = "mysql"
+			db = "tidb"
 		}
 		return applyMiddleware(ctx, cs, ns, db, log)
 	case "middleware-mysql", "middleware-kafka", "middleware-redis", "middleware-elasticsearch", "middleware-tdengine":
@@ -483,10 +483,10 @@ func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, 
 		if !ok {
 			return fmt.Errorf("未知的中间件组件: %s", key)
 		}
-		// 数据库：db=tidb 走 TiDB Operator；其余装 middleware/mysql chart（不依赖 KubeBlocks）。
+		// 数据库：db=mysql 走 KubeBlocks；默认（含未指定）走 TiDB Operator。
 		if key == "middleware-mysql" {
 			db := strings.ToLower(strings.TrimSpace(params["db"]))
-			if db == "tidb" {
+			if db != "mysql" {
 				logf(log, "  数据库类型: TiDB（不依赖 KubeBlocks）")
 				return installTiDB(ctx, cs, ns, log)
 			}
