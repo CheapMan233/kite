@@ -1290,6 +1290,21 @@ func mysqlRootPrefix(pwd string) string {
 		`else ` + sqlPasswordExport(pwd) + `fi; `
 }
 
+// mysqlAdminPrefix 返回在 MySQL 容器里执行管理 SQL 的前缀。
+// KubeBlocks 的账号都是 @'%'，且 skip_name_resolve=ON 后 127.0.0.1 / socket 都不匹配，
+// 只能经 Service（mysql-mysql）用 kbadmin 连；没有 kbadmin 时退回 root（socket 免密或带口令）。
+func mysqlAdminPrefix(ctx context.Context, cs *cluster.ClientSet, ns, pwd string) string {
+	if s, err := cs.K8sClient.ClientSet.CoreV1().Secrets(ns).Get(ctx, "mysql-mysql-account-kbadmin", metav1.GetOptions{}); err == nil {
+		u := strings.TrimSpace(string(s.Data["username"]))
+		p := strings.TrimSpace(string(s.Data["password"]))
+		if u != "" && p != "" {
+			return "export MYSQL_PWD='" + strings.ReplaceAll(p, "'", `'\''`) + "'; MH='-hmysql-mysql'; MU='" + u + "'; "
+		}
+	}
+	return `if mysql -uroot -N -e "select 1" >/dev/null 2>&1; then export MYSQL_PWD=''; MH=''; MU='root'; else ` +
+		sqlPasswordExport(pwd) + `MH=''; MU='root'; fi; `
+}
+
 // initDatabases 创建 PESS/TBOS 所需的 13 个数据库 + yjtbos 用户。
 func initDatabases(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error {
 	dbNS, pod, ctr, pwd := datastoreTarget(ctx, cs, ns)
@@ -1300,7 +1315,7 @@ func initDatabases(ctx context.Context, cs *cluster.ClientSet, ns string, log io
 		logf(log, "  13 个数据库 + yjtbos 用户已创建（TiDB，经临时客户端 Pod）")
 		return nil
 	}
-	cmd := mysqlRootPrefix(pwd) + `mysql -uroot -e "` + initDatabasesSQL + `"`
+	cmd := mysqlAdminPrefix(ctx, cs, dbNS, pwd) + `mysql ${MH:-} -u"$MU" -e "` + initDatabasesSQL + `"`
 	var lastErr error
 	for i := 0; i < 36; i++ {
 		if err := execInPod(ctx, cs, dbNS, pod, ctr, cmd); err == nil {
@@ -1520,7 +1535,7 @@ func writeDefaultLicense(ctx context.Context, cs *cluster.ClientSet, ns string, 
 		logf(log, "  默认 license 已写入 base.license（general，有效期：生效=写入时间，到期=一个月后）")
 		return nil
 	}
-	cmd := fmt.Sprintf("%secho %s | base64 -d > /tmp/lic.sql && mysql -uroot base < /tmp/lic.sql", mysqlRootPrefix(pwd), b64)
+	cmd := fmt.Sprintf("%secho %s | base64 -d > /tmp/lic.sql && mysql ${MH:-} -u\"$MU\" base < /tmp/lic.sql", mysqlAdminPrefix(ctx, cs, dbNS, pwd), b64)
 	// base.license 表由 auth 服务启动时自己建（init-databases.sh 只建空库），
 	// 这里要等它把表建出来，否则会 table doesn't exist
 	var lastErr error
@@ -1865,7 +1880,7 @@ func execSQL(ctx context.Context, cs *cluster.ClientSet, ns, sql string, log io.
 		Resource("pods").Name(pod).Namespace(dbNS).SubResource("exec").
 		VersionedParams(&corev1.PodExecOptions{
 			Container: ctr,
-			Command:   []string{"sh", "-c", mysqlRootPrefix(pwd) + "mysql -uroot tbos"},
+			Command:   []string{"sh", "-c", mysqlAdminPrefix(ctx, cs, dbNS, pwd) + `mysql ${MH:-} -u"$MU" tbos`},
 			Stdin:     true,
 			Stdout:    true,
 			Stderr:    true,
