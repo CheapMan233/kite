@@ -1315,7 +1315,11 @@ func initDatabases(ctx context.Context, cs *cluster.ClientSet, ns string, log io
 		logf(log, "  13 个数据库 + yjtbos 用户已创建（TiDB，经临时客户端 Pod）")
 		return nil
 	}
-	cmd := mysqlAdminPrefix(ctx, cs, dbNS, pwd) + `mysql ${MH:-} -u"$MU" -e "` + initDatabasesSQL + `"`
+	// KubeBlocks 只建 root@localhost，业务 Pod 从自己 IP 连过来会 Access denied；
+	// 这里补一个 root@'%'（口令与 Secret 一致），与 TiDB 的 root@'%' 行为对齐。
+	rootSQL := fmt.Sprintf("CREATE USER IF NOT EXISTS 'root'@'%%' IDENTIFIED BY '%s';\n"+
+		"GRANT ALL PRIVILEGES ON *.* TO 'root'@'%%' WITH GRANT OPTION;\n", strings.ReplaceAll(pwd, "'", "''"))
+	cmd := mysqlAdminPrefix(ctx, cs, dbNS, pwd) + `mysql ${MH:-} -u"$MU" -e "` + rootSQL + initDatabasesSQL + `"`
 	var lastErr error
 	for i := 0; i < 36; i++ {
 		if err := execInPod(ctx, cs, dbNS, pod, ctr, cmd); err == nil {
