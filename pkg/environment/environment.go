@@ -1196,16 +1196,18 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 		return "", nil, err
 	}
 	serviceValues := map[string]interface{}{"type": "ClusterIP"}
-	// 对外访问的 web 服务保留 NodePort（PESS 的 web-client、TBOS 的 web-remote），
-	// 其余统一 ClusterIP：环境列表里的「访问地址」就是按 NodePort 拼出来的。
-	if chartName == "web-client" || chartName == "web-remote" {
+	// 对外访问的 web 服务保留 NodePort 和 chart 里写死的 nodePort
+	// （现网 pess web-client=80/443、tbos web-remote=6080，集群 node-port-range 是 80-40000）；
+	// 其余服务统一 ClusterIP：环境列表里的「访问地址」就是按 NodePort 拼出来的。
+	keepNodePort := chartName == "web-client" || chartName == "web-remote"
+	if keepNodePort {
 		serviceValues["type"] = "NodePort"
 	}
-	// chart 默认 Service 可能写死 nodePort（如 web-client 的 80/443、snmp-server 的 6850/161）；
-	// ClusterIP 不允许 nodePort，否则 apply 被拒（"may not be used when type is 'ClusterIP'"）。
+	// chart 默认 Service 可能写死 nodePort（如 snmp-server 的 6850/161）；ClusterIP 不允许 nodePort，
+	// 否则 apply 被拒（"may not be used when type is 'ClusterIP'"）。
 	// 注意 helm -f 是深度合并：只删 key 会被 chart 默认值补回来，必须显式置 null 覆盖。
 	// ports 既可能是数组（snmp-server），也可能是 map（web-client 的 http/https）。
-	if svc, ok := loaded.Values["service"].(map[string]interface{}); ok {
+	if svc, ok := loaded.Values["service"].(map[string]interface{}); ok && !keepNodePort {
 		switch ports := svc["ports"].(type) {
 		case []interface{}:
 			if len(ports) > 0 {
