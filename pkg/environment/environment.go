@@ -1206,13 +1206,19 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 			serviceValues["ports"] = ports
 		}
 	}
+	// 业务副本数：TBOS 与现网一致是双副本（chart 默认 1，deploy 侧靠 values 抬到 2）；
+	// PESS 隔离环境单副本，其余保持 1。
+	replicaCount := 1
+	if project == "tbos" && !isIsolatedEnv(ctx) {
+		replicaCount = 2
+	}
 	values := map[string]interface{}{
 		"namespace": ns,
 		// 部分 chart 的 Service 写死了非法 nodePort（web-client:80、collector-remote:27481、web-remote:6080 等），
 		// 统一改成 ClusterIP，对外端口由 exposeServices 按 K8s 合法区间分配
 		"service": serviceValues,
 		// 目标环境要求所有服务单副本
-		"replicaCount": 1,
+		"replicaCount": replicaCount,
 		// chart 里绑死了 k8s-node1 这类 selector，目标集群节点名不同会导致 Pending，统一清空
 		"nodeSelector": map[string]interface{}{},
 		"affinity":     map[string]interface{}{},
