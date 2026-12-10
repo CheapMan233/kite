@@ -605,6 +605,11 @@ func ensureMiddlewareDataDirs(ctx context.Context, cs *cluster.ClientSet, log io
 // 有 mysql 子目录的说明是真数据，一律不动。
 func cleanPartialMySQLDataDirs(ctx context.Context, cs *cluster.ClientSet, log io.Writer) {
 	cli := cs.K8sClient.ClientSet
+	// 只在「还没有 KubeBlocks MySQL 集群」时清理：已有集群时目录里就是真实数据，
+	// 而且清理 Job 会和新起的 mysqld 抢同一个目录（实测把正在初始化的副本清掉 → CrashLoop）。
+	if clusterExists(ctx, cs, "mysql-mysql") {
+		return
+	}
 	nodes, err := cli.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return
@@ -654,6 +659,44 @@ done; echo done`
 			}
 		}
 	}
+	// 必须等清理跑完再继续：否则 Job 会和刚起来的 mysqld 抢同一个数据目录，
+	// 把正在初始化的副本清掉，表现为 CrashLoop + "--initialize ... files in it"。
+	deadline := time.Now().Add(90 * time.Second)
+	for time.Now().Before(deadline) {
+		pending := false
+		for _, n := range nodes.Items {
+			name := strings.ToLower("mysql-clean-" + slugLabel(n.Name))
+			if len(name) > 60 {
+				name = name[:60]
+			}
+			j, err := cli.BatchV1().Jobs("kube-system").Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				continue
+			}
+			if j.Status.Succeeded == 0 && j.Status.Failed == 0 {
+				pending = true
+			}
+		}
+		if !pending {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(3 * time.Second):
+		}
+	}
+}
+
+// clusterExists 判断 KubeBlocks 的 Cluster CR 是否已存在（GVR: apps.kubeblocks.io/v1）。
+func clusterExists(ctx context.Context, cs *cluster.ClientSet, name string) bool {
+	dyn, err := dynamic.NewForConfig(cs.K8sClient.Configuration)
+	if err != nil {
+		return false
+	}
+	gvr := schema.GroupVersionResource{Group: "apps.kubeblocks.io", Version: "v1", Resource: "clusters"}
+	_, err = dyn.Resource(gvr).Namespace("middleware").Get(ctx, name, metav1.GetOptions{})
+	return err == nil
 }
 
 // ensureKafkaDataDirs 在每个节点预建 kafka 的 hostPath 目录并放开写权限。
