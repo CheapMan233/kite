@@ -540,18 +540,41 @@ func installTiDB(ctx context.Context, cs *cluster.ClientSet, ns string, log io.W
 
 // ensureMySQLAliasService 创建 mysql-mysql Service（3306 → TiDB 4000），与业务侧写死的 mysql-mysql:3306 对齐。
 func ensureMySQLAliasService(ctx context.Context, cs *cluster.ClientSet, ns string) error {
-	svc := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: "mysql-mysql", Namespace: ns},
-		Spec: corev1.ServiceSpec{
-			Selector: map[string]string{
-				"app.kubernetes.io/component": "tidb",
-				"app.kubernetes.io/instance":  "tidb",
+	// 业务侧（PESS/TBOS）写死的是 mysql.middleware:3306；TiDB 的 Service 叫 tidb-tidb:4000，
+	// 所以建一个同名 mysql Service 做端口映射；mysql-mysql 一并保留（部分组件用这个名字）。
+	for _, name := range []string{"mysql", "mysql-mysql"} {
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Spec: corev1.ServiceSpec{
+				Selector: map[string]string{
+					"app.kubernetes.io/component": "tidb",
+					"app.kubernetes.io/instance":  "tidb",
+				},
+				Ports: []corev1.ServicePort{{Name: "mysql", Port: 3306, TargetPort: intstr.FromInt(4000)}},
 			},
-			Ports: []corev1.ServicePort{{Name: "mysql", Port: 3306, TargetPort: intstr.FromInt(4000)}},
+		}
+		if _, err := cs.K8sClient.ClientSet.CoreV1().Services(ns).Create(ctx, svc, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureMySQLExternalNameAlias 给 KubeBlocks MySQL 建 mysql → mysql-mysql 的 ExternalName 别名
+// （与 deploy 的 externalNameAliasScript 一致，业务侧统一用 mysql.middleware:3306）。
+func ensureMySQLExternalNameAlias(ctx context.Context, cs *cluster.ClientSet, ns string) error {
+	cli := cs.K8sClient.ClientSet.CoreV1().Services(ns)
+	if _, err := cli.Get(ctx, "mysql", metav1.GetOptions{}); err == nil {
+		return nil
+	}
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "mysql", Namespace: ns},
+		Spec: corev1.ServiceSpec{
+			Type:         corev1.ServiceTypeExternalName,
+			ExternalName: "mysql-mysql." + ns + ".svc.cluster.local",
 		},
 	}
-	_, err := cs.K8sClient.ClientSet.CoreV1().Services(ns).Create(ctx, svc, metav1.CreateOptions{})
-	if err != nil && !apierrors.IsAlreadyExists(err) {
+	if _, err := cli.Create(ctx, svc, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
 		return err
 	}
 	return nil

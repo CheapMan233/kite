@@ -526,6 +526,10 @@ func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, 
 			mirrorKubeBlocksInstanceSetsFor(ctx, cs, ns, 90*time.Second, log)
 			// 等三个副本起来（最多 8 分钟），后面的建库/业务步骤要连它
 			waitKubeBlocksMySQL(ctx, cs, ns, log)
+			// 业务侧统一用 mysql.middleware:3306，KubeBlocks 的 Service 叫 mysql-mysql，补一个别名
+			if err := ensureMySQLExternalNameAlias(ctx, cs, ns); err != nil {
+				logf(log, "  [警告] 创建 mysql 别名 Service 失败: %v", err)
+			}
 			// 参数对齐（deploy 的 apply_mysql_config）：改实例 ConfigMap + 滚动重启
 			applyMySQLPresets(ctx, cs, ns, log)
 			return nil
