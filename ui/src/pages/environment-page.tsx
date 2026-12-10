@@ -1062,7 +1062,9 @@ export function EnvironmentPage() {
                   <th className="px-3 py-2 text-left">命名空间</th>
                   <th className="px-3 py-2 text-left">状态</th>
                   <th className="px-3 py-2 text-left">标签</th>
-                  <th className="px-3 py-2 text-left">访问地址</th>
+                  {envsInTab.some((e) => e.webUrl || e.tbosUrl) && (
+                    <th className="px-3 py-2 text-left">访问地址</th>
+                  )}
                   <th className="px-3 py-2 text-right">操作</th>
                 </tr>
               </thead>
@@ -1104,41 +1106,42 @@ export function EnvironmentPage() {
                         )}
                       </div>
                     </td>
-                    <td className="px-3 py-2">
-                      <div className="flex flex-col gap-0.5 text-xs">
-                        {e.webUrl ? (
-                          <a
-                            href={e.webUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            title="PESS 用自签名证书；浏览器提示不安全时选择「继续前往」即可"
-                            className="inline-flex w-fit items-center gap-1 font-mono text-primary hover:underline"
-                          >
-                            <span className="rounded bg-muted px-1 py-0.5 text-[10px] font-sans text-muted-foreground">
-                              PESS
-                            </span>
-                            {e.webUrl}
-                          </a>
-                        ) : (
-                          <span className="text-muted-foreground">PESS —</span>
-                        )}
-                        {e.tbosUrl ? (
-                          <a
-                            href={e.tbosUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex w-fit items-center gap-1 font-mono text-primary hover:underline"
-                          >
-                            <span className="rounded bg-muted px-1 py-0.5 text-[10px] font-sans text-muted-foreground">
-                              TBOS
-                            </span>
-                            {e.tbosUrl}
-                          </a>
-                        ) : (
-                          <span className="text-muted-foreground">TBOS —</span>
-                        )}
-                      </div>
-                    </td>
+                    {envsInTab.some((e) => e.webUrl || e.tbosUrl) && (
+                      <td className="px-3 py-2">
+                        <div className="flex flex-col gap-0.5 text-xs">
+                          {e.webUrl && (
+                            <a
+                              href={e.webUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              title="PESS 用自签名证书；浏览器提示不安全时选择「继续前往」即可"
+                              className="inline-flex w-fit items-center gap-1 font-mono text-primary hover:underline"
+                            >
+                              <span className="rounded bg-muted px-1 py-0.5 text-[10px] font-sans text-muted-foreground">
+                                PESS
+                              </span>
+                              {e.webUrl}
+                            </a>
+                          )}
+                          {e.tbosUrl && (
+                            <a
+                              href={e.tbosUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex w-fit items-center gap-1 font-mono text-primary hover:underline"
+                            >
+                              <span className="rounded bg-muted px-1 py-0.5 text-[10px] font-sans text-muted-foreground">
+                                TBOS
+                              </span>
+                              {e.tbosUrl}
+                            </a>
+                          )}
+                          {!e.webUrl && !e.tbosUrl && (
+                            <span className="text-muted-foreground">—</span>
+                          )}
+                        </div>
+                      </td>
+                    )}
                     <td className="px-3 py-2 text-right">
                       <Button size="sm" variant="ghost" onClick={() => void openEnvPods(e)}>
                         详情
