@@ -614,10 +614,14 @@ func cleanPartialMySQLDataDirs(ctx context.Context, cs *cluster.ClientSet, log i
 	if err != nil {
 		return
 	}
+	// KubeBlocks 的 mysql 镜像把 datadir 放在 <PV>/data 下（<PV>/data/mysql 是系统库），
+	// 所以「有真实数据」的判据是 data/mysql + data/ibdata1 都在；只有脚手架（log/binlog/temp）
+	// 或初始化到一半的残缺 data 目录都要清掉，否则 mysqld 会报
+	// `--initialize specified but the data directory has files in it` 起不来。
 	script := `for i in 0 1 2; do
   d=/hostdata/mysql/mysql-$i
   [ -d "$d" ] || continue
-  [ -d "$d/mysql" ] && continue
+  if [ -d "$d/data/mysql" ] && [ -f "$d/data/ibdata1" ]; then continue; fi
   [ -z "$(ls -A "$d" 2>/dev/null)" ] && continue
   rm -rf "$d"/* "$d"/.[!.]* 2>/dev/null
   echo "cleared $d"
