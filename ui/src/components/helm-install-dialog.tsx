@@ -31,6 +31,7 @@ import { Label } from '@/components/ui/label'
 import { NamespaceSelector } from '@/components/selector/namespace-selector'
 import { SimpleYamlEditor } from '@/components/simple-yaml-editor'
 import { YamlFileTreeViewerNative as YamlFileTreeViewer } from '@/components/yaml-file-tree-viewer-native'
+import { getCurrentCluster } from '@/lib/current-cluster'
 
 function defaultReleaseName(name: string) {
   return (
@@ -52,6 +53,8 @@ export function HelmInstallDialog({
 }) {
   const { t } = useTranslation()
   const navigate = useNavigate()
+  // 装到当前选中的集群（顶部/侧边栏的集群切换器），这里显示出来避免装错地方
+  const targetCluster = getCurrentCluster() || ''
   const [releaseName, setReleaseName] = useState(() =>
     defaultReleaseName(chart.name)
   )
@@ -206,6 +209,11 @@ export function HelmInstallDialog({
             </DialogTitle>
             <DialogDescription>
               {chart.repositoryName}/{chart.name}:{chart.version}
+              {targetCluster ? (
+                <span className="ml-2 rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                  集群 {targetCluster}
+                </span>
+              ) : null}
             </DialogDescription>
           </DialogHeader>
 
@@ -277,6 +285,9 @@ export function HelmInstallDialog({
                     className="w-48"
                   />
                 </div>
+                <p className="text-xs text-muted-foreground">
+                  左边下拉选已有命名空间，右边可直接输入新名称（不存在会自动创建）。
+                </p>
               </div>
             </div>
 
