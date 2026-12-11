@@ -199,15 +199,16 @@ func UpdateEnvMetaHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, meta)
 }
 
-// DeleteEnvironmentHandler DELETE /api/v1/admin/environments/:name
+// DeleteEnvironmentHandler DELETE /api/v1/admin/environments/:name?dropDatabases=true
 func DeleteEnvironmentHandler(c *gin.Context) {
 	cs := c.MustGet("cluster").(*cluster.ClientSet)
 	name := c.Param("name")
-	if err := DeleteEnvironment(c.Request.Context(), cs, name); err != nil {
+	dropDB := c.Query("dropDatabases") == "true"
+	if err := deleteEnvironment(c.Request.Context(), cs, name, dropDB, c.Writer); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"status": "deleted"})
+	c.JSON(http.StatusOK, gin.H{"status": "deleted", "dropDatabases": dropDB})
 }
 
 // CloneEnvironmentHandler POST /api/v1/environments/clone

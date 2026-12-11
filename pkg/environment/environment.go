@@ -395,6 +395,11 @@ func ListEnvironments(ctx context.Context, cs *cluster.ClientSet) ([]Environment
 // 只做 K8s 资源清理；节点上的宿主目录（local PV 的 /data/...）随 PV 删除后不再被引用，
 // 需要彻底删盘请配合节点清理（见返回值里的统计）。
 func DeleteEnvironment(ctx context.Context, cs *cluster.ClientSet, name string) error {
+	return deleteEnvironment(ctx, cs, name, false, nil)
+}
+
+// deleteEnvironment 卸载环境；dropDB 为真时连 PESS/TBOS 共用的 13 个业务库一起清掉。
+func deleteEnvironment(ctx context.Context, cs *cluster.ClientSet, name string, dropDB bool, log io.Writer) error {
 	ns := strings.TrimSpace(name)
 	if ns == "" {
 		return fmt.Errorf("环境名不能为空")
@@ -489,6 +494,12 @@ func DeleteEnvironment(ctx context.Context, cs *cluster.ClientSet, name string) 
 	}
 	// 兜底清一遍组件目录（PV 被手工删过、或预建未挂载的目录）
 	cleanupEnvDirs(ctx, cs, ns)
+	// 业务库在 middleware 的 TiDB/MySQL 里，命名空间删完再清，避免应用还在写
+	if dropDB {
+		if err := DropBusinessDatabases(ctx, cs, log); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

@@ -8,6 +8,7 @@ import { naturalSortBy } from '@/lib/natural-sort'
 import { usePageTitle } from '@/hooks/use-page-title'
 import { useCluster } from '@/hooks/use-cluster'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import {
   Dialog,
   DialogContent,
@@ -242,6 +243,8 @@ export function EnvironmentPage() {
   const [logTask, setLogTask] = useState<DeployTask | null>(null)
   const [envPods, setEnvPods] = useState<{ env: EnvironmentInfo; pods: EnvironmentPod[] } | null>(null)
   const [envToDelete, setEnvToDelete] = useState<EnvironmentInfo | null>(null)
+  // 卸载时是否连 PESS/TBOS 共用的 13 个业务库一起清掉（默认不清，需显式勾选）
+  const [dropDbOnDelete, setDropDbOnDelete] = useState(false)
   const [deletingEnv, setDeletingEnv] = useState(false)
   const [cloneOpen, setCloneOpen] = useState(false)
   const [cloneSource, setCloneSource] = useState('demo1')
@@ -727,11 +730,13 @@ export function EnvironmentPage() {
       )
     )
     try {
+      const q = dropDbOnDelete ? '?dropDatabases=true' : ''
       await apiClient.delete(
-        `/_clusters/${encodeURIComponent(target.cluster)}/environments/${encodeURIComponent(target.name)}`
+        `/_clusters/${encodeURIComponent(target.cluster)}/environments/${encodeURIComponent(target.name)}${q}`
       )
-      toast.success('删除已提交')
+      toast.success(dropDbOnDelete ? '删除已提交（含清理业务库）' : '删除已提交')
       setEnvToDelete(null)
+      setDropDbOnDelete(false)
       void load(true)
     } catch (err) {
       toast.error((err as Error)?.message || '删除失败')
@@ -1466,6 +1471,23 @@ export function EnvironmentPage() {
               会卸载该环境所有 Helm release 并删除命名空间 {envToDelete?.namespace}，不可恢复。
             </DialogDescription>
           </DialogHeader>
+          <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 p-3">
+            <Checkbox
+              id="drop-db-on-delete"
+              checked={dropDbOnDelete}
+              onCheckedChange={(v) => setDropDbOnDelete(v === true)}
+              disabled={deletingEnv}
+            />
+            <div className="space-y-1">
+              <Label htmlFor="drop-db-on-delete" className="text-sm font-medium">
+                同时清理数据库
+              </Label>
+              <p className="text-xs text-muted-foreground">
+                删除 PESS/TBOS 共用的 13 个业务库（alarm、asset、base、cloudPESS 等）及全部数据，
+                不可恢复。PESS 和 TBOS 一起卸载时勾选；只卸其中一个请勿勾选，否则另一个会丢数据。
+              </p>
+            </div>
+          </div>
           <DialogFooter>
             <Button
               variant="outline"

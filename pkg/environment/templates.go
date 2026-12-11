@@ -1190,6 +1190,34 @@ CREATE USER IF NOT EXISTS 'yjtbos'@'%' IDENTIFIED BY 'Tencent123';
 GRANT ALL PRIVILEGES ON *.* TO 'yjtbos'@'%';
 FLUSH PRIVILEGES;`
 
+// businessDatabases 是 PESS/TBOS 共用的 13 个业务库（与 initDatabasesSQL 保持一致）。
+var businessDatabases = []string{
+	"alarm", "asset", "base", "cloudPESS", "cnit", "dutyManager", "gateway",
+	"message", "personalHub", "report", "tbos", "wiki", "workOrder",
+}
+
+// DropBusinessDatabases 清空 PESS/TBOS 的业务库：卸载环境时按需调用。
+// PESS 与 TBOS 共用这 13 个库，两者都卸载后库里的数据已无意义，重新下发会重新建库。
+func DropBusinessDatabases(ctx context.Context, cs *cluster.ClientSet, log io.Writer) error {
+	var sb strings.Builder
+	for _, db := range businessDatabases {
+		sb.WriteString("DROP DATABASE IF EXISTS `" + db + "`;\n")
+	}
+	dbNS, pod, ctr, pwd := datastoreTarget(ctx, cs, "middleware")
+	if ctr == "tidb" {
+		if err := runSQLViaHelperPod(ctx, cs, dbNS, "tidb-tidb", 4000, pwd, sb.String()); err != nil {
+			return fmt.Errorf("清理业务库失败: %w", err)
+		}
+	} else {
+		cmd := mysqlAdminPrefix(ctx, cs, dbNS, pwd) + `mysql ${MH:-} -u"$MU" -e "` + sb.String() + `"`
+		if err := execInPod(ctx, cs, dbNS, pod, ctr, cmd); err != nil {
+			return fmt.Errorf("清理业务库失败: %w", err)
+		}
+	}
+	logf(log, "  已清理 %d 个业务库", len(businessDatabases))
+	return nil
+}
+
 // datastoreTarget 找到数据库实际可用的 Pod/容器/root 密码：
 // 普通 MySQL 是 mysql-mysql-0 + Secret mysql-mysql-account-root(password)；
 // TiDB 是 tidb-tidb-0 + Secret tidb-init(root，Operator 的 initializer.createPassword 生成)。
