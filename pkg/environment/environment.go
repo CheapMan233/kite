@@ -869,6 +869,11 @@ func cleanupEnvDirs(ctx context.Context, cs *cluster.ClientSet, ns string) {
 	for _, c := range comps {
 		paths = append(paths, "/hostdata/"+c+"/"+ns)
 	}
+	// pess 的 administration chart 把 unix socket 与备份目录挂在宿主机 /data/cnit 上，
+	// 不在组件目录里，卸载时要单独清掉，否则 /data 下会一直留一个 cnit。
+	if strings.HasPrefix(ns, "pess") {
+		paths = append(paths, "/hostdata/cnit")
+	}
 	cli := cs.K8sClient.ClientSet
 	nodes, err := cli.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
