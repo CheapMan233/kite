@@ -20,6 +20,9 @@ import (
 const (
 	ChartSourceRepository  = "repository"
 	ChartSourceArtifactHub = "artifacthub"
+	// ChartSourceRegistry 是 Harbor OCI 里的 chart：ChartURL 本身就是完整 oci:// 引用，
+	// 不需要在 helm_repositories 里查仓库记录。
+	ChartSourceRegistry = "registry"
 
 	artifactHubHelmPackageAPIURL = "https://artifacthub.io/api/v1/packages/helm/"
 )
@@ -36,7 +39,7 @@ type artifactHubPackage struct {
 }
 
 func ResolveChartRepository(repositoryName, source string) (*model.HelmRepository, error) {
-	if repositoryName == "" || source == ChartSourceArtifactHub {
+	if repositoryName == "" || source == ChartSourceArtifactHub || source == ChartSourceRegistry {
 		return nil, nil
 	}
 	var repository model.HelmRepository
