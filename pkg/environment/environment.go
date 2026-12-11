@@ -14,6 +14,7 @@ import (
 
 	"github.com/zxh326/kite/pkg/cluster"
 	"github.com/zxh326/kite/pkg/helmutil"
+	"github.com/zxh326/kite/pkg/model"
 	kregistry "github.com/zxh326/kite/pkg/registry"
 	chart "helm.sh/helm/v4/pkg/chart/v2"
 	batchv1 "k8s.io/api/batch/v1"
@@ -494,6 +495,9 @@ func deleteEnvironment(ctx context.Context, cs *cluster.ClientSet, name string, 
 	}
 	// 兜底清一遍组件目录（PV 被手工删过、或预建未挂载的目录）
 	cleanupEnvDirs(ctx, cs, ns)
+	// 上面按命名空间删目录时会把「预建但还没被 Pod 用上」的空副本目录一起带走，
+	// 这里按当前数据库类型把每节点全副本目录重新补齐（对齐现网 /data 结构）。
+	ensureMiddlewareDataDirs(ctx, cs, log, detectMiddlewareDB(ctx, cs))
 	// 业务库在 middleware 的 TiDB/MySQL 里，命名空间删完再清，避免应用还在写
 	if dropDB {
 		if err := DropBusinessDatabases(ctx, cs, log); err != nil {
@@ -561,31 +565,76 @@ func ptrInt32(v int32) *int32 { return &v }
 
 // middlewareDataDirs 是现网 /data 下每个组件要预建的目录（与 k8s-deploy 的 mkdirs 一致）：
 // 每台节点都建全量副本目录，Pod 落在哪台都能直接挂载，外部巡检看到的 /data 结构也一致。
-var middlewareDataDirs = []string{
-	"/data/mysql/mysql-0", "/data/mysql/mysql-1", "/data/mysql/mysql-2",
-	"/data/elasticsearch/elasticsearch-0", "/data/elasticsearch/elasticsearch-1", "/data/elasticsearch/elasticsearch-2",
-	"/data/tdengine/tdengine-0/data", "/data/tdengine/tdengine-1/data", "/data/tdengine/tdengine-2/data",
-	"/data/tdengine/tdengine-0/log", "/data/tdengine/tdengine-1/log", "/data/tdengine/tdengine-2/log",
-	"/data/kafka/kraft-controller-0", "/data/kafka/kraft-controller-1", "/data/kafka/kraft-controller-2",
-	"/data/kafka/broker-0/data", "/data/kafka/broker-1/data", "/data/kafka/broker-2/data",
-	"/data/redis/redis-pv-bitnami-0", "/data/redis/redis-pv-bitnami-1", "/data/redis/redis-pv-bitnami-2",
-	"/data/tidb/pd-0", "/data/tidb/pd-1", "/data/tidb/pd-2",
-	"/data/tidb/tikv-0", "/data/tidb/tikv-1", "/data/tidb/tikv-2",
+// middlewareDataDirs 返回该数据库类型下每台节点应预建的目录（全副本集，对齐现网 /data 结构）。
+// 每台节点都要有 0/1/2 三个副本目录，Pod 落到哪台都能直接挂；用不到的数据库组件不建。
+func middlewareDataDirs(dbType string) []string {
+	dirs := []string{
+		"/data/elasticsearch/elasticsearch-0", "/data/elasticsearch/elasticsearch-1", "/data/elasticsearch/elasticsearch-2",
+		"/data/tdengine/tdengine-0/data", "/data/tdengine/tdengine-1/data", "/data/tdengine/tdengine-2/data",
+		"/data/tdengine/tdengine-0/log", "/data/tdengine/tdengine-1/log", "/data/tdengine/tdengine-2/log",
+		"/data/kafka/kraft-controller-0", "/data/kafka/kraft-controller-1", "/data/kafka/kraft-controller-2",
+		"/data/kafka/broker-0/data", "/data/kafka/broker-1/data", "/data/kafka/broker-2/data",
+		"/data/redis/redis-pv-bitnami-0", "/data/redis/redis-pv-bitnami-1", "/data/redis/redis-pv-bitnami-2",
+	}
+	if dbType == "mysql" {
+		return append(dirs,
+			"/data/mysql/mysql-0", "/data/mysql/mysql-1", "/data/mysql/mysql-2")
+	}
+	return append(dirs,
+		"/data/tidb/pd-0", "/data/tidb/pd-1", "/data/tidb/pd-2",
+		"/data/tidb/tikv-0", "/data/tidb/tikv-1", "/data/tidb/tikv-2")
+}
+
+// middlewareDBTypeFromSteps 从模板步骤推断数据库类型（内置步骤 middleware-mysql 的 db 参数），默认 tidb。
+func middlewareDBTypeFromSteps(steps []model.TemplateStep) string {
+	for _, s := range steps {
+		if s.Builtin == "middleware-mysql" {
+			if s.Params["db"] == "mysql" {
+				return "mysql"
+			}
+			return "tidb"
+		}
+	}
+	return "tidb"
+}
+
+// detectMiddlewareDB 按集群里实际存在的 Service 判断数据库类型（默认 tidb）。
+func detectMiddlewareDB(ctx context.Context, cs *cluster.ClientSet) string {
+	cli := cs.K8sClient.ClientSet
+	if _, err := cli.CoreV1().Services("middleware").Get(ctx, "tidb-tidb", metav1.GetOptions{}); err == nil {
+		return "tidb"
+	}
+	if _, err := cli.CoreV1().Services("middleware").Get(ctx, "mysql-mysql", metav1.GetOptions{}); err == nil {
+		return "mysql"
+	}
+	return "tidb"
 }
 
 // ensureMiddlewareDataDirs 在每台节点预建中间件数据目录并放开权限（对齐现网 mkdirs）。
-func ensureMiddlewareDataDirs(ctx context.Context, cs *cluster.ClientSet, log io.Writer) {
+// 未使用的数据库组件只清空目录（有数据则保留），避免 TiDB 环境里残留空的 /data/mysql。
+func ensureMiddlewareDataDirs(ctx context.Context, cs *cluster.ClientSet, log io.Writer, dbType string) {
 	cli := cs.K8sClient.ClientSet
 	nodes, err := cli.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return
 	}
-	paths := make([]string, 0, len(middlewareDataDirs))
-	for _, p := range middlewareDataDirs {
+	if dbType != "mysql" {
+		dbType = "tidb"
+	}
+	paths := make([]string, 0, len(middlewareDataDirs(dbType)))
+	for _, p := range middlewareDataDirs(dbType) {
 		paths = append(paths, "/hostdata"+strings.TrimPrefix(p, "/data"))
 	}
+	// 未使用的数据库组件：只删空目录，有数据就留着（避免误删切库前的数据）
+	unused := "mysql"
+	if dbType == "mysql" {
+		unused = "tidb"
+	}
 	script := "mkdir -p " + strings.Join(paths, " ") +
-		" && chmod -R 777 /hostdata/mysql /hostdata/elasticsearch /hostdata/tdengine /hostdata/kafka /hostdata/redis /hostdata/tidb && echo ok"
+		" && chmod -R 777 /hostdata/mysql /hostdata/elasticsearch /hostdata/tdengine /hostdata/kafka /hostdata/redis /hostdata/tidb 2>/dev/null" +
+		" ; find /hostdata/" + unused + " -mindepth 1 -maxdepth 2 -type d -empty -delete 2>/dev/null" +
+		" ; rmdir /hostdata/" + unused + " 2>/dev/null" +
+		" ; echo ok"
 	for _, n := range nodes.Items {
 		jobName := "mw-dirs-" + strings.ToLower(slugLabel(n.Name))
 		if len(jobName) > 60 {
@@ -623,7 +672,7 @@ func ensureMiddlewareDataDirs(ctx context.Context, cs *cluster.ClientSet, log io
 			}
 		}
 	}
-	logf(log, "  已预建中间件数据目录（每节点 %d 个，对齐现网 /data 布局）", len(middlewareDataDirs))
+	logf(log, "  已预建中间件数据目录（每节点 %d 个，对齐现网 /data 布局）", len(paths))
 }
 
 // cleanPartialMySQLDataDirs 清掉「上次没初始化完」的 mysql 数据目录：
@@ -836,8 +885,6 @@ func cleanupEnvDirs(ctx context.Context, cs *cluster.ClientSet, ns string) {
 	}
 	script := "rm -rf " + strings.Join(paths, " ") + " /hostdata/tdengine/data /hostdata/tdengine/log" +
 		"; rmdir " + strings.Join(rmdirs, " ") + " 2>/dev/null" +
-		"; for c in elasticsearch redis mysql tdengine kafka tidb; do" +
-		" find /hostdata/$c -mindepth 1 -maxdepth 2 -type d -empty -delete 2>/dev/null; done" +
 		"; echo cleaned"
 	for _, n := range nodes.Items {
 		jobName := "cleanup-env-" + strings.ToLower(slugLabel(ns)) + "-" + n.Name

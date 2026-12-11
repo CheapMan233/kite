@@ -383,7 +383,7 @@ func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []
 	// 每台节点预建全部中间件副本目录（对齐现网 /data 结构）：
 	// 放在模板开头统一做一次，KubeBlocks（builtin 步骤）与 chart 步骤都能用上。
 	if ns == "middleware" || ns == "" {
-		ensureMiddlewareDataDirs(ctx, cs, log)
+		ensureMiddlewareDataDirs(ctx, cs, log, middlewareDBTypeFromSteps(steps))
 	}
 	// 前置内置步骤（中间件等）排在业务 Helm 之前，命名空间必须先建好
 	if ns != "" {
@@ -476,7 +476,11 @@ func runOneStep(ctx context.Context, timeout time.Duration, cs *cluster.ClientSe
 		// 中间件 chart 的 PVC 都挂 local-storage，先把每个节点的静态 PV 建出来
 		if step.Project == "middleware" {
 			// 每台节点预建全部副本目录（对齐现网 /data 结构，Pod 落哪台都能挂）
-			ensureMiddlewareDataDirs(stepCtx, cs, log)
+			dbType := "tidb"
+			if step.Chart == "mysql" {
+				dbType = "mysql"
+			}
+			ensureMiddlewareDataDirs(stepCtx, cs, log, dbType)
 			if err := ensureLocalStorageClass(stepCtx, cs); err != nil {
 				logf(log, "  [警告] 创建 local-storage 存储类失败: %v", err)
 			}
