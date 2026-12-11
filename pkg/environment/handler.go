@@ -204,11 +204,22 @@ func DeleteEnvironmentHandler(c *gin.Context) {
 	cs := c.MustGet("cluster").(*cluster.ClientSet)
 	name := c.Param("name")
 	dropDB := c.Query("dropDatabases") == "true"
+	// 只有 PESS/TBOS 共用那 13 个业务库，其它命名空间（如 middleware）没有「清库」概念
+	if dropDB && !sharesBusinessDatabases(name) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "只有 PESS/TBOS 环境支持同时清理业务库"})
+		return
+	}
 	if err := deleteEnvironment(c.Request.Context(), cs, name, dropDB, c.Writer); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "deleted", "dropDatabases": dropDB})
+}
+
+// sharesBusinessDatabases 判断该命名空间是否使用 PESS/TBOS 共用的业务库。
+func sharesBusinessDatabases(ns string) bool {
+	n := strings.ToLower(strings.TrimSpace(ns))
+	return n == "pess" || n == "tbos" || strings.HasPrefix(n, "pess-")
 }
 
 // CloneEnvironmentHandler POST /api/v1/environments/clone

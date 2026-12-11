@@ -162,6 +162,14 @@ interface DeployTask {
   createdAt: string
 }
 
+// PESS/TBOS 共用同一套 13 个业务库，只有卸载这两个环境时「同时清理数据库」才有意义；
+// middleware / 其它命名空间不该出现这个选项。
+const sharesBusinessDatabase = (name?: string | null) => {
+  if (!name) return false
+  const n = name.toLowerCase()
+  return n === 'pess' || n === 'tbos' || n.startsWith('pess-')
+}
+
 const newStep = (type: TemplateStep['type']): TemplateStep => ({
   type,
   name: '',
@@ -1166,7 +1174,10 @@ export function EnvironmentPage() {
                         variant="ghost"
                         className="text-destructive"
                         disabled={e.phase === 'Terminating'}
-                        onClick={() => setEnvToDelete(e)}
+                        onClick={() => {
+                          setDropDbOnDelete(false)
+                          setEnvToDelete(e)
+                        }}
                       >
                         删除
                       </Button>
@@ -1471,23 +1482,25 @@ export function EnvironmentPage() {
               会卸载该环境所有 Helm release 并删除命名空间 {envToDelete?.namespace}，不可恢复。
             </DialogDescription>
           </DialogHeader>
-          <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 p-3">
-            <Checkbox
-              id="drop-db-on-delete"
-              checked={dropDbOnDelete}
-              onCheckedChange={(v) => setDropDbOnDelete(v === true)}
-              disabled={deletingEnv}
-            />
-            <div className="space-y-1">
-              <Label htmlFor="drop-db-on-delete" className="text-sm font-medium">
-                同时清理数据库
-              </Label>
-              <p className="text-xs text-muted-foreground">
-                删除 PESS/TBOS 共用的 13 个业务库（alarm、asset、base、cloudPESS 等）及全部数据，
-                不可恢复。PESS 和 TBOS 一起卸载时勾选；只卸其中一个请勿勾选，否则另一个会丢数据。
-              </p>
+          {sharesBusinessDatabase(envToDelete?.name) && (
+            <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 p-3">
+              <Checkbox
+                id="drop-db-on-delete"
+                checked={dropDbOnDelete}
+                onCheckedChange={(v) => setDropDbOnDelete(v === true)}
+                disabled={deletingEnv}
+              />
+              <div className="space-y-1">
+                <Label htmlFor="drop-db-on-delete" className="text-sm font-medium">
+                  同时清理数据库
+                </Label>
+                <p className="text-xs text-muted-foreground">
+                  删除 PESS/TBOS 共用的 13 个业务库（alarm、asset、base、cloudPESS 等）及全部数据，
+                  不可恢复。PESS 和 TBOS 一起卸载时勾选；只卸其中一个请勿勾选，否则另一个会丢数据。
+                </p>
+              </div>
             </div>
-          </div>
+          )}
           <DialogFooter>
             <Button
               variant="outline"
