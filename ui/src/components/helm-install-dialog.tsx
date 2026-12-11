@@ -31,7 +31,14 @@ import { Label } from '@/components/ui/label'
 import { NamespaceSelector } from '@/components/selector/namespace-selector'
 import { SimpleYamlEditor } from '@/components/simple-yaml-editor'
 import { YamlFileTreeViewerNative as YamlFileTreeViewer } from '@/components/yaml-file-tree-viewer-native'
-import { getCurrentCluster } from '@/lib/current-cluster'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import { useCluster } from '@/hooks/use-cluster'
 
 function defaultReleaseName(name: string) {
   return (
@@ -53,8 +60,9 @@ export function HelmInstallDialog({
 }) {
   const { t } = useTranslation()
   const navigate = useNavigate()
-  // 装到当前选中的集群（顶部/侧边栏的集群切换器），这里显示出来避免装错地方
-  const targetCluster = getCurrentCluster() || ''
+  // 这个页面没有侧边栏，集群必须在这里能选：切换后全局当前集群跟着变，
+  // 命名空间列表与安装请求都指向同一个集群。
+  const { clusters, currentCluster, setCurrentCluster } = useCluster()
   const [releaseName, setReleaseName] = useState(() =>
     defaultReleaseName(chart.name)
   )
@@ -209,11 +217,6 @@ export function HelmInstallDialog({
             </DialogTitle>
             <DialogDescription>
               {chart.repositoryName}/{chart.name}:{chart.version}
-              {targetCluster ? (
-                <span className="ml-2 rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-                  集群 {targetCluster}
-                </span>
-              ) : null}
             </DialogDescription>
           </DialogHeader>
 
@@ -256,39 +259,70 @@ export function HelmInstallDialog({
               </div>
 
               <div className="grid gap-2">
-                <Label htmlFor="helm-release-namespace">
-                  {t('common.fields.namespace', { defaultValue: 'Namespace' })}
-                </Label>
-                <div className="flex flex-wrap items-center gap-2">
-                  <NamespaceSelector
-                    selectedNamespace={namespace}
-                    handleNamespaceChange={(value) => {
-                      setNamespace(value)
-                      setIsNamespaceManual(false)
-                      setDryRunPreview(null)
-                    }}
-                    disabled={isInstalling || isDryRunning || !!dryRunPreview}
-                    triggerClassName="w-44 sm:w-44 sm:min-w-0"
-                    modal
-                  />
-                  <Input
-                    id="helm-release-namespace"
-                    value={namespace}
-                    onChange={(event) => {
-                      setNamespace(event.target.value)
-                      setIsNamespaceManual(true)
-                      setCreateNamespace(true)
-                      setDryRunPreview(null)
-                    }}
-                    disabled={isInstalling || isDryRunning || !!dryRunPreview}
-                    required
-                    className="w-48"
-                  />
-                </div>
+                <Label htmlFor="helm-target-cluster">集群</Label>
+                <Select
+                  value={currentCluster || ''}
+                  onValueChange={(value) => {
+                    setDryRunPreview(null)
+                    void setCurrentCluster(value)
+                  }}
+                  disabled={
+                    isInstalling ||
+                    isDryRunning ||
+                    !!dryRunPreview ||
+                    clusters.length === 0
+                  }
+                >
+                  <SelectTrigger id="helm-target-cluster">
+                    <SelectValue placeholder="选择集群" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {clusters.map((c) => (
+                      <SelectItem key={c.name} value={c.name}>
+                        {c.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
                 <p className="text-xs text-muted-foreground">
-                  左边下拉选已有命名空间，右边可直接输入新名称（不存在会自动创建）。
+                  装到该集群，切换后命名空间列表同步刷新。
                 </p>
               </div>
+            </div>
+
+            <div className="grid gap-2">
+              <Label htmlFor="helm-release-namespace">
+                {t('common.fields.namespace', { defaultValue: 'Namespace' })}
+              </Label>
+              <div className="flex flex-wrap items-center gap-2">
+                <NamespaceSelector
+                  selectedNamespace={namespace}
+                  handleNamespaceChange={(value) => {
+                    setNamespace(value)
+                    setIsNamespaceManual(false)
+                    setDryRunPreview(null)
+                  }}
+                  disabled={isInstalling || isDryRunning || !!dryRunPreview}
+                  triggerClassName="w-44 sm:w-44 sm:min-w-0"
+                  modal
+                />
+                <Input
+                  id="helm-release-namespace"
+                  value={namespace}
+                  onChange={(event) => {
+                    setNamespace(event.target.value)
+                    setIsNamespaceManual(true)
+                    setCreateNamespace(true)
+                    setDryRunPreview(null)
+                  }}
+                  disabled={isInstalling || isDryRunning || !!dryRunPreview}
+                  required
+                  className="w-48"
+                />
+              </div>
+              <p className="text-xs text-muted-foreground">
+                左边下拉选已有命名空间，右边可直接输入新名称（不存在会自动创建）。
+              </p>
             </div>
 
             {dryRunPreview ? (
