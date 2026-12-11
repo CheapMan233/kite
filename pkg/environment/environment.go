@@ -1866,6 +1866,8 @@ func rewriteManifest(s, ns string) string {
 	env := strings.TrimPrefix(ns, "pess-")
 	s = strings.ReplaceAll(s, "registry.cnit.local:5000", CentralRegistry)
 	s = strings.ReplaceAll(s, "registry.cnit.local", CentralRegistry)
+	// kite 平台 chart 的镜像写死在 ghcr.io（离线环境拉不到），改走中心仓
+	s = strings.ReplaceAll(s, "ghcr.io/kite-org/", CentralRegistry+"/kite-org/")
 	s = strings.ReplaceAll(s, "pess-bob", ns)
 	s = strings.ReplaceAll(s, "alice-", env+"-")
 	s = strings.ReplaceAll(s, "kf0102-", env+"-")

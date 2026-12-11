@@ -938,6 +938,20 @@ func seedFullTemplate() {
 						model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", tpl.ID).Update("steps", string(b))
 					}
 				}
+				// kite 平台组件要装在独立命名空间 kite-system（与现网一致），
+				// 早期模板没写 Namespace，会跟着模板命名空间落到 middleware 里。
+				fixed := false
+				for i := range steps {
+					if steps[i].Type == "helm" && steps[i].Chart == "kite" && steps[i].Namespace == "" {
+						steps[i].Namespace = "kite-system"
+						fixed = true
+					}
+				}
+				if fixed {
+					if b, err := json.Marshal(steps); err == nil {
+						model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", tpl.ID).Update("steps", string(b))
+					}
+				}
 			}
 		}
 		// Kafka 从内置 KubeBlocks 步骤迁到 bitnami chart
@@ -955,7 +969,7 @@ func seedFullTemplate() {
 	steps = append(steps,
 		model.TemplateStep{Type: "helm", Name: "longhorn", Project: "middleware", Chart: "longhorn", Version: "0.1.0"},
 		model.TemplateStep{Type: "helm", Name: "kube-prometheus-stack", Project: "middleware", Chart: "kube-prometheus-stack", Version: "87.19.0"},
-		model.TemplateStep{Type: "helm", Name: "kite", Project: "middleware", Chart: "kite", Version: "0.17.0"},
+		model.TemplateStep{Type: "helm", Name: "kite", Project: "middleware", Chart: "kite", Version: "0.17.0", Namespace: "kite-system"},
 	)
 	for _, c := range pessCharts {
 		steps = append(steps, model.TemplateStep{Type: "helm", Name: c.release, Project: c.project, Chart: c.chart})
