@@ -1269,8 +1269,9 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 	serviceValues := map[string]interface{}{"type": "ClusterIP"}
 	// 对外访问的 web 服务保留 NodePort 和 chart 里写死的 nodePort
 	// （现网 pess web-client=80/443、tbos web-remote=6080，集群 node-port-range 是 80-40000）；
+	// kite 控制台在现网是 NodePort 30080，chart 只给 ClusterIP，这里一并放开。
 	// 其余服务统一 ClusterIP：环境列表里的「访问地址」就是按 NodePort 拼出来的。
-	keepNodePort := chartName == "web-client" || chartName == "web-remote"
+	keepNodePort := chartName == "web-client" || chartName == "web-remote" || chartName == "kite"
 	if keepNodePort {
 		serviceValues["type"] = "NodePort"
 	}
@@ -1596,7 +1597,28 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 		manifest = strings.ReplaceAll(manifest, "namespace: middleware", "namespace: "+ns)
 		manifest = appendRedisService(manifest, ns)
 	}
+	if chartName == "kite" {
+		// chart 只给 ClusterIP、也不支持 nodePort；现网控制台是 NodePort 30080，
+		// 这里在渲染结果上补齐（chart 本体不动，保持和上游一致）。
+		manifest = pinKiteNodePort(manifest)
+	}
 	return manifest, values, nil
+}
+
+// pinKiteNodePort 把 kite 控制台的 Service 改成 NodePort 30080（与现网一致）。
+func pinKiteNodePort(manifest string) string {
+	docs := strings.Split(manifest, "\n---\n")
+	for i, doc := range docs {
+		if !strings.Contains(doc, "kind: Service") || !strings.Contains(doc, "name: kite") {
+			continue
+		}
+		doc = strings.Replace(doc, "type: ClusterIP", "type: NodePort", 1)
+		if !strings.Contains(doc, "nodePort:") && strings.Contains(doc, "port: 8080") {
+			doc = strings.Replace(doc, "port: 8080", "port: 8080\n      nodePort: 30080", 1)
+		}
+		docs[i] = doc
+	}
+	return strings.Join(docs, "\n---\n")
 }
 
 // checkWorkloadsHealthy 在下发结束后检查命名空间里的工作负载：

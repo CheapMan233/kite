@@ -3,6 +3,7 @@ package environment
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"sort"
@@ -92,3 +93,32 @@ var errNotFound = &notFoundError{}
 type notFoundError struct{}
 
 func (*notFoundError) Error() string { return "not found" }
+
+// verifyChartPullable 检查 Harbor 里该 chart 的 manifest 是否真能拉到。
+// Harbor 里会出现「tag 还在、manifest blob 丢了」的坏 artifact，此时 helm pull 只报
+// `not found`，很容易误判成网络或权限问题，所以下发前先探一遍。
+func verifyChartPullable(ctx context.Context, project, chart, version string) error {
+	cv, _ := resolveChartRef(ctx, project, chart, version)
+	if cv == "" {
+		return fmt.Errorf("中心仓里没有 %s/%s 的 chart 版本", project, chart)
+	}
+	u := common.RegistryURL + "/v2/" + url.PathEscape(project) + "/" + url.PathEscape(chart) +
+		"/manifests/" + url.PathEscape(cv)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return err
+	}
+	req.SetBasicAuth(common.RegistryUsername, common.RegistryPassword)
+	req.Header.Set("Accept",
+		"application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("访问中心仓失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("chart %s:%s 在中心仓不可拉取（HTTP %d），需要重新推送该 chart",
+			chart, cv, resp.StatusCode)
+	}
+	return nil
+}
