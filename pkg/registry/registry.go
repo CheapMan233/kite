@@ -216,6 +216,14 @@ type ChartDetail struct {
 	Templates   []ChartFile `json:"templates"`
 }
 
+// ConfigHandler 返回当前配置的 Harbor 地址，供前端在下发时预填「镜像仓库」。
+func (r *Registry) ConfigHandler(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{
+		"url":  r.baseURL,
+		"host": r.host(),
+	})
+}
+
 // ListRepositoriesHandler 返回全部仓库（含类型与 tag），带短 TTL 缓存。
 func (r *Registry) ListRepositoriesHandler(c *gin.Context) {
 	repos, err := r.ListRepositories(c.Request.Context())

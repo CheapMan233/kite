@@ -353,6 +353,15 @@ export const fetchArtifactHubCharts = (options?: {
   )
 }
 
+export interface RegistryConfig {
+  url: string
+  host: string
+}
+
+export const fetchRegistryConfig = (): Promise<RegistryConfig> => {
+  return fetchAPI<RegistryConfig>('/registry/config')
+}
+
 export const fetchRegistryCharts = (): Promise<HelmChartList> => {
   return fetchAPI<HelmChartList>('/charts/registry')
 }

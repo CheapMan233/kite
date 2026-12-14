@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import * as yaml from 'js-yaml'
 import { Loader2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -12,6 +12,7 @@ import type {
 } from '@/types/api'
 import {
   dryRunInstallHelmRelease,
+  fetchRegistryConfig,
   installHelmRelease,
   useHelmChartContent,
 } from '@/lib/api'
@@ -69,6 +70,22 @@ export function HelmInstallDialog({
   const [namespace, setNamespace] = useState('default')
   const [isNamespaceManual, setIsNamespaceManual] = useState(false)
   const [createNamespace, setCreateNamespace] = useState(true)
+  // 下发时选择的镜像仓：chart 里写死的 ghcr.io/docker.io 等公网镜像会改到这个仓库
+  const [imageRegistry, setImageRegistry] = useState('')
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    fetchRegistryConfig()
+      .then((cfg) => {
+        if (!cancelled && cfg?.host) {
+          setImageRegistry((cur) => cur || cfg.host)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [open])
   const [valuesYaml, setValuesYaml] = useState('')
   const [error, setError] = useState('')
   const [isInstalling, setIsInstalling] = useState(false)
@@ -131,6 +148,7 @@ export function HelmInstallDialog({
       source: chart.source,
       createNamespace: isNamespaceManual && createNamespace,
       values,
+      imageRegistry: imageRegistry.trim(),
     }
 
     return { targetNamespace, request }
@@ -288,6 +306,23 @@ export function HelmInstallDialog({
                   装到该集群，切换后命名空间列表同步刷新。
                 </p>
               </div>
+            </div>
+
+            <div className="grid gap-2">
+              <Label htmlFor="helm-image-registry">镜像仓库</Label>
+              <Input
+                id="helm-image-registry"
+                value={imageRegistry}
+                onChange={(event) => {
+                  setImageRegistry(event.target.value)
+                  setDryRunPreview(null)
+                }}
+                placeholder="如 192.168.173.21"
+                disabled={isInstalling || isDryRunning || !!dryRunPreview}
+              />
+              <p className="text-xs text-muted-foreground">
+                chart 里写死的 ghcr.io / docker.io 等公网镜像会改到这个仓库；留空则不替换。
+              </p>
             </div>
 
             <div className="grid gap-2">

@@ -243,6 +243,8 @@ export interface HelmReleaseInstallRequest {
   description?: string
   createNamespace?: boolean
   wait?: boolean
+  /** 下发时选择的镜像仓；chart 里写死的公网镜像会改到该仓库 */
+  imageRegistry?: string
 }
 
 export interface HelmReleaseUpgradeRequest {

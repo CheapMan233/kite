@@ -45,6 +45,9 @@ type helmReleaseInstallRequest struct {
 	Description     string                 `json:"description"`
 	CreateNamespace bool                   `json:"createNamespace"`
 	Wait            bool                   `json:"wait"`
+	// ImageRegistry 是下发时选定的镜像仓（如 192.168.173.21）：chart 里写死的公网镜像
+	// （ghcr.io/docker.io 等）会改到这个仓库；留空则不替换。
+	ImageRegistry string `json:"imageRegistry"`
 }
 
 func NewHelmReleaseHandler() *HelmReleaseHandler    { return &HelmReleaseHandler{} }
@@ -119,6 +122,11 @@ func (h *HelmReleaseHandler) runInstall(c *gin.Context, dryRun bool) (rel *relea
 	loadedChart, err := helmutil.LoadArchive(req.ChartURL, repository)
 	if err != nil {
 		return nil, http.StatusBadRequest, err
+	}
+	// 模板固定（chart 里是 ghcr.io/docker.io 等公网地址），下发时选择 Harbor 仓，
+	// 把模板里的公网镜像改到所选仓库。
+	if req.ImageRegistry != "" {
+		helmutil.RewriteImageRegistry(loadedChart, req.ImageRegistry)
 	}
 
 	cfg, err := h.actionConfig(c, namespace)

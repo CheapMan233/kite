@@ -178,6 +178,7 @@ func registerProtectedRoutes(r *gin.RouterGroup, authHandler *auth.AuthHandler, 
 
 	registryClient := registry.NewRegistry()
 	api.GET("/registry/repositories", authHandler.RequireAuth(), registryClient.ListRepositoriesHandler)
+	api.GET("/registry/config", authHandler.RequireAuth(), registryClient.ConfigHandler)
 	api.GET("/registry/charts/:project/:name", authHandler.RequireAuth(), registryClient.GetChartDetailHandler)
 	api.DELETE("/registry/repositories/:project/:name", authHandler.RequireAuth(), authHandler.RequireAdmin(), registryClient.DeleteRepositoryHandler)
 	api.DELETE("/registry/tags", authHandler.RequireAuth(), authHandler.RequireAdmin(), registryClient.DeleteTagHandler)
