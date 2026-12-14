@@ -450,7 +450,9 @@ func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []
 		if helmNS == "" {
 			helmNS = ns
 		}
-		if helmNS != "" {
+		// 只有「隔离环境」（pess-xxx）才需要这套收尾：它会额外下发中间件 + 建库 + RBAC，
+		// 普通的 chart 组合模板（比如只装个控制台）不该被灌一整套中间件进来。
+		if strings.HasPrefix(helmNS, "pess-") {
 			provisionEnvironmentAfterInstall(ctx, cs, helmNS, log)
 		}
 	}
