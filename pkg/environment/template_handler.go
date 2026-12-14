@@ -383,16 +383,21 @@ func runTemplate(ctx context.Context, cs *cluster.ClientSet, ns string, steps []
 	// 下发前先确认所有 chart 都能从中心仓拉到：Harbor 里「tag 在、manifest 丢了」的坏
 	// artifact 要等部署到那一步才报 not found，容易被当成网络问题，这里直接前置拦下。
 	var unreachable []string
+	checked := 0
 	for _, s := range steps {
 		if s.Type != "helm" || s.Project == "" || s.Chart == "" {
 			continue
 		}
+		checked++
 		if err := verifyChartPullable(ctx, s.Project, s.Chart, s.Version); err != nil {
 			unreachable = append(unreachable, fmt.Sprintf("  %s（%s/%s）: %v", s.Name, s.Project, s.Chart, err))
 		}
 	}
 	if len(unreachable) > 0 {
 		return fmt.Errorf("下发前检查未通过，以下 chart 不可用：\n%s", strings.Join(unreachable, "\n"))
+	}
+	if checked > 0 {
+		logf(log, "  下发前检查：%d 个 chart 均可从中心仓拉取", checked)
 	}
 	// 每台节点预建全部中间件副本目录（对齐现网 /data 结构）：
 	// 放在模板开头统一做一次，KubeBlocks（builtin 步骤）与 chart 步骤都能用上。
