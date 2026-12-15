@@ -34,6 +34,15 @@ func RewriteImageRegistry(c *chart.Chart, registry string) {
 		}
 		return s
 	}
+	rewriteChartTree(c, rewrite)
+}
+
+// rewriteChartTree 递归处理 chart 及其子 chart：kube-prometheus-stack 这类
+// 带 dependencies 的 chart，镜像写在子 chart 的模板/默认值里，只改顶层会漏。
+func rewriteChartTree(c *chart.Chart, rewrite func(string) string) {
+	if c == nil {
+		return
+	}
 	for _, t := range c.Templates {
 		if t != nil && len(t.Data) > 0 {
 			t.Data = []byte(rewrite(string(t.Data)))
@@ -43,6 +52,9 @@ func RewriteImageRegistry(c *chart.Chart, registry string) {
 		if v, ok := rewriteRegistryValues(c.Values, rewrite).(map[string]interface{}); ok {
 			c.Values = v
 		}
+	}
+	for _, dep := range c.Dependencies() {
+		rewriteChartTree(dep, rewrite)
 	}
 }
 
