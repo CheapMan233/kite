@@ -256,6 +256,8 @@ export interface HelmReleaseUpgradeRequest {
   forceConflicts?: boolean
   wait?: boolean
   rollbackOnFailure?: boolean
+  /** 升级到新 chart 时把 chart 里写死的公网镜像改到该仓库 */
+  imageRegistry?: string
 }
 
 export interface HelmReleaseAutoUpgrade {

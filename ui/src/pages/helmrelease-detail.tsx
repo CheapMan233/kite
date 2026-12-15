@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import {
   IconCircleCheckFilled,
   IconExclamationCircle,
@@ -21,6 +21,7 @@ import type {
 } from '@/types/api'
 import {
   dryRunUpgradeHelmRelease,
+  fetchRegistryConfig,
   rollbackHelmRelease,
   upgradeHelmRelease,
   useArtifactHubCharts,
@@ -57,6 +58,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
   Select,
@@ -974,6 +976,22 @@ function UpgradeHelmReleaseDialog({
   const [wait, setWait] = useState(false)
   const [rollbackOnFailure, setRollbackOnFailure] = useState(false)
   const [ignoreMetadataChanges, setIgnoreMetadataChanges] = useState(false)
+  // 升级到新 chart 时同样按所选镜像仓改写公网镜像
+  const [imageRegistry, setImageRegistry] = useState('')
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    fetchRegistryConfig()
+      .then((cfg) => {
+        if (!cancelled && cfg?.host) {
+          setImageRegistry((cur) => cur || cfg.host)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [open])
   const releaseDefaultValues = useMemo(
     () => yaml.dump(release.spec?.defaultValues || {}, { indent: 2 }),
     [release.spec?.defaultValues]
@@ -1108,6 +1126,7 @@ function UpgradeHelmReleaseDialog({
       forceConflicts,
       wait,
       rollbackOnFailure,
+      imageRegistry: imageRegistry.trim(),
     }
   }
 
@@ -1301,6 +1320,23 @@ function UpgradeHelmReleaseDialog({
                   </p>
                 ) : null}
               </div>
+            </div>
+
+            <div className="grid gap-2">
+              <Label htmlFor="helm-upgrade-image-registry">镜像仓库</Label>
+              <Input
+                id="helm-upgrade-image-registry"
+                value={imageRegistry}
+                onChange={(event) => {
+                  setImageRegistry(event.target.value)
+                  setDryRunPreview(null)
+                }}
+                placeholder="如 192.168.173.21"
+                disabled={isUpgrading || isDryRunning || !!dryRunPreview}
+              />
+              <p className="text-xs text-muted-foreground">
+                chart 里写死的 ghcr.io / docker.io 等公网镜像会改到这个仓库；留空则不替换。
+              </p>
             </div>
 
             {dryRunPreview ? (

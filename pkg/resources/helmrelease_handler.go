@@ -124,8 +124,11 @@ func (h *HelmReleaseHandler) runInstall(c *gin.Context, dryRun bool) (rel *relea
 		return nil, http.StatusBadRequest, err
 	}
 	// 模板固定（chart 里是 ghcr.io/docker.io 等公网地址），下发时选择 Harbor 仓，
-	// 把模板里的公网镜像改到所选仓库。
+	// 把模板里的公网镜像改到所选仓库；先探活，避免装完才发现镜像仓不可达。
 	if req.ImageRegistry != "" {
+		if err := helmutil.ProbeRegistry(ctx, req.ImageRegistry); err != nil {
+			return nil, http.StatusBadRequest, err
+		}
 		helmutil.RewriteImageRegistry(loadedChart, req.ImageRegistry)
 	}
 
@@ -286,6 +289,8 @@ type helmReleaseActionRequest struct {
 	ForceConflicts    bool                   `json:"forceConflicts"`
 	Wait              bool                   `json:"wait"`
 	RollbackOnFailure bool                   `json:"rollbackOnFailure"`
+	// ImageRegistry 与安装一致：升级到新 chart 时把公网镜像改到所选镜像仓。
+	ImageRegistry string `json:"imageRegistry"`
 }
 
 func (h *HelmReleaseHandler) Upgrade(c *gin.Context) {
@@ -346,6 +351,12 @@ func (h *HelmReleaseHandler) runUpgrade(c *gin.Context, dryRun bool) (result hel
 		chartToUpgrade, err = helmutil.LoadArchive(req.ChartURL, repository)
 		if err != nil {
 			return helmReleaseRunResult{}, http.StatusBadRequest, err
+		}
+		if req.ImageRegistry != "" {
+			if err := helmutil.ProbeRegistry(ctx, req.ImageRegistry); err != nil {
+				return helmReleaseRunResult{}, http.StatusBadRequest, err
+			}
+			helmutil.RewriteImageRegistry(chartToUpgrade, req.ImageRegistry)
 		}
 	}
 
