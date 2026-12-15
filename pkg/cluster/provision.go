@@ -470,7 +470,7 @@ changed = False
 if 'registry.mirrors."docker.io"' not in s:
     anchor = '[plugins."io.containerd.cri.v1.images".registry.mirrors]'
     if anchor in s:
-        s = s.replace(anchor, anchor + '\n        [plugins."io.containerd.cri.v1.images".registry.mirrors."docker.io"]\n          endpoint = ["http://%%s"]' % sys.argv[2], 1)
+        s = s.replace(anchor, anchor + '\n        [plugins."io.containerd.cri.v1.images".registry.mirrors."docker.io"]\n          endpoint = ["http://%%s"]' %% sys.argv[2], 1)
         changed = True
 if 'registry.configs."docker.io".auth' not in s and 'registry.configs."192.168.173.21".auth' not in s:
     anchor = '[plugins."io.containerd.cri.v1.images".registry.configs]'
