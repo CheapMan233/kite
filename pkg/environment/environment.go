@@ -1570,6 +1570,12 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 	if len(imageValues) > 0 {
 		values["image"] = imageValues
 	}
+	if chartName == "kite" {
+		// 集群内控制台的镜像仓地址：不注入就会落到代码默认值 127.0.0.1，
+		// 镜像仓页面、Helm 弹窗预填、模板下发全部指错。
+		// 离线包导出时 values 里的中心仓地址会被改写成节点本地仓（registry.cnit.local:5000）。
+		values["extraEnvs"] = appendChartEnv(loaded.Values["extraEnvs"], "REGISTRY_URL", "http://"+CentralRegistry)
+	}
 	// 统一用 helm template 渲染、剔除 nodePort 行后再 apply：
 	// chart 里写死的 nodePort（80/6080/27481…）与 ClusterIP 类型冲突或超出合法区间，不能直接提交给 API Server
 	rel, err := helmutil.InstallRelease(ctx, cfg, loaded, values, helmutil.InstallReleaseOptions{
@@ -1871,6 +1877,30 @@ func mergeChartEnv(values map[string]interface{}, defaultEnv interface{}, want m
 		}
 		values["env"] = env
 	}
+}
+
+// appendChartEnv 在 chart 默认 extraEnvs 基础上追加/覆盖一个环境变量（kite chart 用 extraEnvs）。
+func appendChartEnv(defaultEnv interface{}, name, value string) []interface{} {
+	out := []interface{}{}
+	seen := false
+	if env, ok := defaultEnv.([]interface{}); ok {
+		for _, item := range env {
+			m, ok := item.(map[string]interface{})
+			if !ok {
+				out = append(out, item)
+				continue
+			}
+			if n, _ := m["name"].(string); n == name {
+				m["value"] = value
+				seen = true
+			}
+			out = append(out, m)
+		}
+	}
+	if !seen {
+		out = append(out, map[string]interface{}{"name": name, "value": value})
+	}
+	return out
 }
 
 // rewriteChartRefs 重写 chart 模板与默认值：registry.cnit.local → 中心仓；pess-bob → 当前 ns。
