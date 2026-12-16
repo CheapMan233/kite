@@ -489,7 +489,7 @@ func runOneStep(ctx context.Context, timeout time.Duration, cs *cluster.ClientSe
 		}
 		targetNS := step.Namespace
 		if targetNS == "" {
-			targetNS = ns
+			targetNS = defaultHelmNamespace(step, ns)
 		}
 		if err := createNamespace(stepCtx, cs, targetNS); err != nil {
 			logf(log, "  警告: 建命名空间失败: %v", err)
@@ -604,7 +604,10 @@ func runOneStep(ctx context.Context, timeout time.Duration, cs *cluster.ClientSe
 		}
 		targetNS := step.Namespace
 		if targetNS == "" {
-			targetNS = ns
+			// 内置步骤没写命名空间时按组件归属推导：中间件/数据库初始化归 middleware，
+			// 其余（收尾等）跟随模板默认命名空间。全量模板的 kite 步骤写了 kite-system，
+			// 默认 ns 会取成 kite-system，不能让它把 KubeBlocks MySQL 等中间件也装进去。
+			targetNS = defaultStepNamespace(step, ns)
 		}
 		if targetNS == "" {
 			return fmt.Errorf("未指定命名空间")
@@ -619,6 +622,45 @@ func runOneStep(ctx context.Context, timeout time.Duration, cs *cluster.ClientSe
 		return nil
 	default:
 		return fmt.Errorf("未知步骤类型: %s", step.Type)
+	}
+}
+
+// defaultHelmNamespace 步骤没写 Namespace 时的默认命名空间。
+// 全量模板里 kite 步骤写了 kite-system，模板默认 ns 会被带偏，所以每个 project
+// 都按归属给默认命名空间：middleware 的 chart 归 middleware（kite 除外），
+// pess 归 pess，tbos 归 tbos；其余才用模板默认 ns。
+func defaultHelmNamespace(step model.TemplateStep, tplNS string) string {
+	switch step.Project {
+	case "middleware":
+		switch step.Chart {
+		case "kube-prometheus-stack":
+			// 监控组件与 deploy（deploy_monitoring.go prometheusNS="monitoring"）一致，
+			// 不能按 project=middleware 塞进 middleware
+			return "monitoring"
+		case "kite":
+			return "kite-system"
+		default:
+			return "middleware"
+		}
+	case "pess":
+		return "pess"
+	case "tbos":
+		return "tbos"
+	default:
+		return tplNS
+	}
+}
+
+// defaultStepNamespace 内置步骤没写 Namespace 时的默认命名空间。
+// 中间的数据库/中间件类内置动作归 middleware；其余（收尾等）才用模板默认 ns。
+func defaultStepNamespace(step model.TemplateStep, tplNS string) string {
+	switch {
+	case strings.HasPrefix(step.Builtin, "middleware"):
+		return "middleware"
+	case step.Builtin == "init-databases" || step.Builtin == "tbos-ddl":
+		return "middleware"
+	default:
+		return tplNS
 	}
 }
 
@@ -973,6 +1015,25 @@ func seedFullTemplate() {
 						model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", tpl.ID).Update("steps", string(b))
 					}
 				}
+				// 全量模板里的 longhorn helm 步骤迁回内嵌清单（Harbor 那个 0.1.0 chart 拉不下来）
+				migrated := false
+				for i := range steps {
+					if steps[i].Type == "helm" && steps[i].Chart == "longhorn" {
+						steps[i] = model.TemplateStep{Type: "builtin", Builtin: "longhorn", Name: "longhorn"}
+						migrated = true
+					}
+					// 监控组件与 deploy 一致放 monitoring；早期模板没写 Namespace，
+					// 会被模板默认 ns（kite-system）带偏
+					if steps[i].Type == "helm" && steps[i].Chart == "kube-prometheus-stack" && steps[i].Namespace == "" {
+						steps[i].Namespace = "monitoring"
+						migrated = true
+					}
+				}
+				if migrated {
+					if b, err := json.Marshal(steps); err == nil {
+						model.DB.Model(&model.EnvironmentTemplate{}).Where("id = ?", tpl.ID).Update("steps", string(b))
+					}
+				}
 			}
 		}
 		// Kafka 从内置 KubeBlocks 步骤迁到 bitnami chart
@@ -987,9 +1048,11 @@ func seedFullTemplate() {
 	// 数据库初始化：中间件就绪后建业务库 + TBOS 库表，再装业务
 	steps = append(steps, builtinStep("init-databases"), builtinStep("tbos-ddl"))
 	// 平台组件：存储 + 监控（含 Grafana）+ 控制台
+	// Longhorn 没有可用的 OCI chart（Harbor 里的 0.1.0 是占位/损坏 artifact），
+	// 直接用内嵌清单 apply，和「基础底座」模板保持一致。
 	steps = append(steps,
-		model.TemplateStep{Type: "helm", Name: "longhorn", Project: "middleware", Chart: "longhorn", Version: "0.1.0"},
-		model.TemplateStep{Type: "helm", Name: "kube-prometheus-stack", Project: "middleware", Chart: "kube-prometheus-stack", Version: "87.19.0"},
+		model.TemplateStep{Type: "builtin", Builtin: "longhorn", Name: "longhorn"},
+		model.TemplateStep{Type: "helm", Name: "kube-prometheus-stack", Project: "middleware", Chart: "kube-prometheus-stack", Version: "87.19.0", Namespace: "monitoring"},
 		model.TemplateStep{Type: "helm", Name: "kite", Project: "middleware", Chart: "kite", Version: "0.17.0", Namespace: "kite-system"},
 	)
 	for _, c := range pessCharts {

@@ -49,10 +49,41 @@ func mysqlPresets(maxConnections int) []mysqlPreset {
 	}
 }
 
+// waitKubeBlocksMySQLReady 等 KubeBlocks MySQL 集群真正 Ready（role probe 成功、账号初始化完成）：
+// 只有 pod Ready 不代表 KubeBlocks 完成了主从角色标记和账号创建，此时改 my.cnf
+// （尤其打开 skip_name_resolve）会让账号初始化失败、role probe 永久超时。
+func waitKubeBlocksMySQLReady(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) {
+	dyn, err := dynamic.NewForConfig(cs.K8sClient.Configuration)
+	if err != nil {
+		return
+	}
+	gvr := schema.GroupVersionResource{Group: "apps.kubeblocks.io", Version: "v1", Resource: "clusters"}
+	for i := 0; i < 60; i++ {
+		obj, err := dyn.Resource(gvr).Namespace(ns).Get(ctx, "mysql", metav1.GetOptions{})
+		if err == nil {
+			if phase, _, _ := unstructured.NestedString(obj.Object, "status", "phase"); phase == "Running" {
+				return
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+	}
+	if log != nil {
+		logf(log, "  [警告] 等待 KubeBlocks MySQL 集群 Ready 超时，继续对齐参数")
+	}
+}
+
 // applyMySQLPresets 在 KubeBlocks MySQL 起来后对齐参数并滚动重启。
 func applyMySQLPresets(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) {
 	const cdName = "mysql-5.7-1.0.2"
 	const cmName = "mysql-mysql-mysql-replication-config"
+	// 必须在 KubeBlocks 完成角色探测/账号初始化之后再改 my.cnf：
+	// skip_name_resolve=ON 会让 KubeBlocks 的账号初始化（经 127.0.0.1 TCP 连入）
+	// 报 Host '127.0.0.1' is not allowed，所有账号建不出来、role probe 永远失败。
+	waitKubeBlocksMySQLReady(ctx, cs, ns, log)
 	if err := ensureMySQLUlimit(ctx, cs, cdName, log); err != nil {
 		logf(log, "  [警告] 注入 mysql ulimit 失败: %v", err)
 	}

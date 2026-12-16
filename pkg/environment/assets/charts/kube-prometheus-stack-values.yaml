@@ -1,0 +1,150 @@
+# kube-prometheus-stack v87.19.0 - 离线部署 values
+# 命名空间: monitoring
+# Prometheus 保留 3 天，PVC 20Gi Longhorn
+# Grafana 单独部署，详见 grafana-values.yaml 和 deploy-grafana.sh
+
+global:
+  imageRegistry: registry.cnit.local:5000
+
+# Grafana（默认密码 admin123，首次登录后修改）
+# Grafana 详细配置已迁移至 grafana-values.yaml，通过 deploy-grafana.sh 单独部署
+grafana:
+  enabled: false
+
+# Prometheus Operator
+prometheusOperator:
+  image:
+    registry: registry.cnit.local:5000
+    repository: prometheus-operator/prometheus-operator
+    tag: v0.92.1
+    pullPolicy: IfNotPresent
+  prometheusConfigReloader:
+    image:
+      registry: registry.cnit.local:5000
+      repository: prometheus-operator/prometheus-config-reloader
+      tag: v0.92.1
+      pullPolicy: IfNotPresent
+  # prometheusDefaultBaseImage 会被 global.imageRegistry 前缀覆盖（写全 registry 会拼成双重），
+  # 故这里只写 repository；thanosDefaultBaseImage 不被覆盖，需写全 registry（GitHub issue #4734）。
+  prometheusDefaultBaseImage: prometheus/prometheus
+  thanosDefaultBaseImage: registry.cnit.local:5000/thanos/thanos
+  admissionWebhooks:
+    enabled: false
+    patch:
+      enabled: false
+      image:
+        registry: registry.cnit.local:5000
+        repository: prometheus-operator/prometheus-operator
+        tag: v0.92.1
+        pullPolicy: IfNotPresent
+  # 禁用 operator 内置 webhook TLS 监听（离线环境无证书）
+  tls:
+    internal:
+      enabled: false
+  env:
+    TZ: Asia/Shanghai
+
+# Prometheus Server
+prometheus:
+  enabled: true
+  thanos:
+    enabled: false
+  prometheusSpec:
+    image:
+      registry: registry.cnit.local:5000
+      repository: prometheus/prometheus
+      tag: v3.13.1-distroless
+      pullPolicy: IfNotPresent
+    retention: 3d
+    retentionSize: ""
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: longhorn
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 20Gi
+    resources:
+      requests:
+        cpu: 200m
+        memory: 512Mi
+      limits:
+        cpu: 1000m
+        memory: 2Gi
+    replicas: 1
+    podAntiAffinity: "soft"
+    env:
+    - name: TZ
+      value: Asia/Shanghai
+
+# Alertmanager（保留以支持未来告警配置）
+alertmanager:
+  enabled: true
+  alertmanagerSpec:
+    image:
+      registry: registry.cnit.local:5000
+      repository: prometheus/alertmanager
+      tag: v0.33.1
+      pullPolicy: IfNotPresent
+    replicas: 1
+    env:
+    - name: TZ
+      value: Asia/Shanghai
+    storage:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: longhorn
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 1Gi
+
+# kube-state-metrics
+kube-state-metrics:
+  image:
+    registry: registry.cnit.local:5000
+    repository: kube-state-metrics/kube-state-metrics
+    tag: v2.19.1
+    pullPolicy: IfNotPresent
+  extraEnv:
+  - name: TZ
+    value: Asia/Shanghai
+
+# node-exporter (DaemonSet on all nodes)
+prometheus-node-exporter:
+  image:
+    registry: registry.cnit.local:5000
+    repository: prometheus/node-exporter
+    tag: v1.12.1
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+  # textfile collector：接收节点侧 chrony 采集脚本产出的指标（脚本与 systemd 单元由
+  # deploy_ntp 步骤落到节点，见 assets/templates/chrony-textfile/）。
+  #
+  # ⚠️ extraArgs 是「整体替换」不是「追加」：父 chart 默认在这个字段里带了两条
+  #    filesystem exclude，这里必须原样重复，否则 /dev、/proc、overlay、kubelet
+  #    目录的文件系统指标会全部被采出来（基数爆炸）。
+  extraArgs:
+    - '--collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run/containerd/.+|var/lib/docker/.+|var/lib/kubelet/.+)($|/)'
+    - '--collector.filesystem.fs-types-exclude=^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs|erofs)$'
+    - --collector.textfile.directory=/var/lib/node_exporter/textfile_collector
+  extraHostVolumeMounts:
+    - name: textfile-collector
+      hostPath: /var/lib/node_exporter/textfile_collector
+      type: DirectoryOrCreate
+      mountPath: /var/lib/node_exporter/textfile_collector
+      readOnly: false
+
+# 启用默认告警规则
+defaultRules:
+  create: true
+  runbookUrl: ""

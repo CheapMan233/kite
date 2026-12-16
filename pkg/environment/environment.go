@@ -25,10 +25,19 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer/yaml"
 	"k8s.io/client-go/dynamic"
+	sigsyaml "sigs.k8s.io/yaml"
 )
 
 //go:embed tbos-ddl.sql
 var tbosDDLFS embed.FS
+
+// kubePrometheusStackValues 是 k8s-deploy 的 kube-prometheus-stack-values.yaml：
+// 里面配置了镜像仓（global.imageRegistry、operator/grafana/node-exporter 等镜像地址）、
+// 存储类、保留时间等。不下发这份 values 的话，chart 默认镜像全是 quay.io/registry.k8s.io，
+// 离线/内网环境拉不到（实测 ImagePullBackOff）。
+//
+//go:embed assets/charts/kube-prometheus-stack-values.yaml
+var kubePrometheusStackValues string
 
 // tbosDDL 是 TBOS 库表初始化 SQL（模板固定部分）。
 var tbosDDL = func() string {
@@ -1128,8 +1137,54 @@ func gvrFor(obj *unstructured.Unstructured) schema.GroupVersionResource {
 		return gv.WithResource("configmaps")
 	case "PersistentVolumeClaim":
 		return gv.WithResource("persistentvolumeclaims")
+	// Prometheus / PrometheusRule 等 -us 结尾的 kind 不是简单加 s：
+	// Prometheus → prometheuses（不是 prometheuss），否则 apply 报
+	// "the server could not find the requested resource"（实测踩过）。
+	case "Prometheus":
+		return gv.WithResource("prometheuses")
+	case "PrometheusRule":
+		return gv.WithResource("prometheusrules")
 	default:
 		return gv.WithResource(strings.ToLower(obj.GetKind()) + "s")
+	}
+}
+
+// waitForCRDDiscovery 等 CRD 真正出现在 API discovery 里再 apply 同 chart 的 CR：
+// 只 sleep 固定 3 秒不够，kube-prometheus-stack 会报 "the server could not find the
+// requested resource"（实测 alertmanager/prometheus CR 都是这样）。最多等 2 分钟，
+// 拿不到也不报错（后续 apply 还有自己的重试）。
+func waitForCRDDiscovery(ctx context.Context, cs *cluster.ClientSet, yamls string) {
+	var groups []string
+	for _, doc := range strings.Split(yamls, "\n---\n") {
+		obj := &unstructured.Unstructured{}
+		dec := yaml.NewDecodingSerializer(unstructured.UnstructuredJSONScheme)
+		if _, _, err := dec.Decode([]byte(doc), nil, obj); err != nil {
+			continue
+		}
+		if gv := obj.GroupVersionKind().GroupVersion().String(); gv != "" {
+			groups = append(groups, gv)
+		}
+	}
+	if len(groups) == 0 {
+		return
+	}
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		all := true
+		for _, gv := range groups {
+			if _, err := cs.K8sClient.ClientSet.Discovery().ServerResourcesForGroupVersion(gv); err != nil {
+				all = false
+				break
+			}
+		}
+		if all || time.Now().After(deadline) || ctx.Err() != nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
 	}
 }
 
@@ -1152,13 +1207,27 @@ func installChart(ctx context.Context, cs *cluster.ClientSet, ns, release, proje
 		if err := applyManifests(ctx, cs, ns, crds); err != nil {
 			return fmt.Errorf("apply %s CRD 失败: %w", release, err)
 		}
-		time.Sleep(3 * time.Second)
+		waitForCRDDiscovery(ctx, cs, crds)
 	}
-	if err := applyManifests(ctx, cs, ns, rest); err != nil {
+	// CRD 注册到 API server 生效有延迟（kube-prometheus-stack 的 alertmanager/prometheus
+	// CR 就曾因此在 CRD 刚 apply 完时报 "the server could not find the requested resource"）。
+	// 这类错误带重试，最多等 2 分钟；其它错误（如 nodePort 越界）不重试，走下面的兜底。
+	var applyErr error
+	for i := 0; i < 30; i++ {
+		applyErr = applyManifests(ctx, cs, ns, rest)
+		if applyErr == nil {
+			break
+		}
+		if !strings.Contains(applyErr.Error(), "could not find the requested resource") {
+			break
+		}
+		time.Sleep(4 * time.Second)
+	}
+	if applyErr != nil {
 		// 集群的 node-port-range 可能不含 chart 写死的 nodePort（现网 80-40000 可以，
 		// 默认 30000-32767 的集群不行）。这种情况退回「删掉 nodePort 让 K8s 自己分配」。
-		if !strings.Contains(err.Error(), "not in the valid range") {
-			return fmt.Errorf("apply %s 失败: %w", release, err)
+		if !strings.Contains(applyErr.Error(), "not in the valid range") {
+			return fmt.Errorf("apply %s 失败: %w", release, applyErr)
 		}
 		rest = stripNodePortsForce(rest)
 		if err2 := applyManifests(ctx, cs, ns, rest); err2 != nil {
@@ -1234,6 +1303,21 @@ func splitHookDocs(manifest string) (normal, hooks string) {
 	return strings.Join(n, "\n---\n"), strings.Join(h, "\n---\n")
 }
 
+// renderChartCRDs 取出 chart 及其子 chart 的 crds/ 目录下的 CRD 清单。
+func renderChartCRDs(c *chart.Chart) string {
+	if c == nil {
+		return ""
+	}
+	var docs []string
+	for _, crd := range c.CRDObjects() {
+		if crd.File == nil || len(crd.File.Data) == 0 {
+			continue
+		}
+		docs = append(docs, strings.TrimSpace(string(crd.File.Data)))
+	}
+	return strings.Join(docs, "\n---\n")
+}
+
 // renderChart 只渲染不落库：下发与「下发前资源预估」共用同一套 values，
 // 保证预估的就是真正会被创建的东西。
 // renderChart 只渲染不落库：下发与「下发前资源预估」共用同一套 values。
@@ -1260,7 +1344,7 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 	if err != nil {
 		return "", nil, fmt.Errorf("拉取 %s 失败: %w", ref, err)
 	}
-	rewriteChartRefs(loaded, ns)
+	rewriteChartRefsDeep(loaded, ns)
 
 	cfg, err := helmutil.NewActionConfig(cs.K8sClient.Configuration, helmutil.StorageNamespace(ns))
 	if err != nil {
@@ -1576,6 +1660,17 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 		// 离线包导出时 values 里的中心仓地址会被改写成节点本地仓（registry.cnit.local:5000）。
 		values["extraEnvs"] = appendChartEnv(loaded.Values["extraEnvs"], "REGISTRY_URL", "http://"+CentralRegistry)
 	}
+	if project == "middleware" && chartName == "kube-prometheus-stack" {
+		// 复用 k8s-deploy 的 values（镜像仓/存储/保留期都在里面），否则 chart 默认镜像
+		// 全是 quay.io/registry.k8s.io，内网拉不到。
+		var pv map[string]interface{}
+		if err := sigsyaml.Unmarshal([]byte(kubePrometheusStackValues), &pv); err == nil {
+			// values 里写的是离线节点本地仓 registry.cnit.local:5000，下发到当前集群
+			// 要改走中心仓（与 chart 模板的 rewriteManifest 同一套规则）
+			pv = rewriteMap(pv, ns).(map[string]interface{})
+			values = mergeMaps(pv, values)
+		}
+	}
 	// 统一用 helm template 渲染、剔除 nodePort 行后再 apply：
 	// chart 里写死的 nodePort（80/6080/27481…）与 ClusterIP 类型冲突或超出合法区间，不能直接提交给 API Server
 	rel, err := helmutil.InstallRelease(ctx, cfg, loaded, values, helmutil.InstallReleaseOptions{
@@ -1588,6 +1683,12 @@ func renderChartFull(ctx context.Context, cs *cluster.ClientSet, ns, release, pr
 		return "", nil, fmt.Errorf("渲染 %s 失败: %v", release, err)
 	}
 	manifest := rel.Manifest
+	// helm template（DryRunClient）不输出 chart 的 crds/ 目录（helm install 才装），
+	// kube-prometheus-stack 的 CRD 在子 chart charts/crds/crds 下，渲染结果里 0 个 CRD；
+	// 这里把 chart（含子 chart）的 CRD 补到 manifest 前面，splitCRDDocs 会先 apply 它们。
+	if crds := renderChartCRDs(loaded); crds != "" {
+		manifest = crds + "\n---\n" + manifest
+	}
 	if chartName == "administration" {
 		// administration 的模板只用 image.repository 拼镜像（忽略 registry），渲染出来是
 		// `image: "administration:<tag>"`，节点会当 docker.io/library/administration 去拉；
@@ -1845,6 +1946,24 @@ func serviceEnv(isolated bool) map[string]string {
 	}
 }
 
+// mergeMaps 深度合并两个 values map：override 优先，map 递归合并，其余直接覆盖。
+func mergeMaps(base, override map[string]interface{}) map[string]interface{} {
+	out := make(map[string]interface{}, len(base))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range override {
+		bm, ok1 := out[k].(map[string]interface{})
+		vm, ok2 := v.(map[string]interface{})
+		if ok1 && ok2 {
+			out[k] = mergeMaps(bm, vm)
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
 // mergeChartEnv 把中间件地址合并进 chart 的 env：
 // pess 系 chart 的 env 是 [{name,value}] 列表，tbos 系是 map，两种都按原结构改写。
 func mergeChartEnv(values map[string]interface{}, defaultEnv interface{}, want map[string]string) {
@@ -1911,6 +2030,19 @@ func rewriteChartRefs(c *chart.Chart, ns string) {
 	c.Values = rewriteMap(c.Values, ns).(map[string]interface{})
 }
 
+// rewriteChartRefsDeep 同 rewriteChartRefs，但递归处理子 chart：
+// kube-prometheus-stack 的 grafana 是子 chart，默认镜像写死 quay.io/kiwigrid/k8s-sidecar
+// 和 docker.io/grafana/grafana，不递归就漏改（实测 ImagePullBackOff）。
+func rewriteChartRefsDeep(c *chart.Chart, ns string) {
+	if c == nil {
+		return
+	}
+	rewriteChartRefs(c, ns)
+	for _, dep := range c.Dependencies() {
+		rewriteChartRefsDeep(dep, ns)
+	}
+}
+
 // datedTagRe 匹配带日期的 image tag（如 20260515T163535），中心仓只有 latest/版本 tag。
 var datedTagRe = regexp.MustCompile(`20\d{6}T\d{6}`)
 
@@ -1920,6 +2052,12 @@ func rewriteManifest(s, ns string) string {
 	s = strings.ReplaceAll(s, "registry.cnit.local", CentralRegistry)
 	// kite 平台 chart 的镜像写死在 ghcr.io（离线环境拉不到），改走中心仓
 	s = strings.ReplaceAll(s, "ghcr.io/kite-org/", CentralRegistry+"/kite-org/")
+	// kube-prometheus-stack 的子 chart（grafana 的 k8s-sidecar、node-exporter 等）
+	// 默认镜像写死 quay.io / docker.io / registry.k8s.io，内网拉不到，统一改走中心仓。
+	// 中心仓里项目名与上游组织名一致（kiwigrid/k8s-sidecar、grafana/grafana 等）。
+	s = strings.ReplaceAll(s, "quay.io/", CentralRegistry+"/")
+	s = strings.ReplaceAll(s, "registry.k8s.io/", CentralRegistry+"/")
+	s = strings.ReplaceAll(s, "docker.io/", CentralRegistry+"/")
 	s = strings.ReplaceAll(s, "pess-bob", ns)
 	s = strings.ReplaceAll(s, "alice-", env+"-")
 	s = strings.ReplaceAll(s, "kf0102-", env+"-")

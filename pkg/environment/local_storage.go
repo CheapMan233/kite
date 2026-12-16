@@ -107,7 +107,13 @@ func ensureLocalPVs(ctx context.Context, cs *cluster.ClientSet, ns, comp, size s
 // 名字前缀必须区分开，否则两套 PV 会重名。
 func ensureLocalPVsWithSC(ctx context.Context, cs *cluster.ClientSet, ns, nameComp, scComp, size string, perNode int, log io.Writer) error {
 	if schema, ok := localPVSchemas[nameComp]; ok && !isIsolatedEnv(ctx) {
-		return ensureLocalPVsBySchema(ctx, cs, ns, schema, size, log)
+		// chart 的 PVC 写的是组件专属存储类（local-tdengine 等），PV 用同一个类，
+		// 保证 claimRef 失效（重建集群）后 PVC 仍能按 storageClass 正常匹配到 PV。
+		sc, err := ensureLocalStorageClassFor(ctx, cs, scComp)
+		if err != nil {
+			return fmt.Errorf("创建存储类 %s 失败: %w", LocalStorageClassName(scComp), err)
+		}
+		return ensureLocalPVsBySchema(ctx, cs, ns, schema, size, sc, log)
 	}
 	return ensureLocalPVsLegacy(ctx, cs, ns, nameComp, scComp, size, perNode, log)
 }
@@ -185,7 +191,9 @@ func ensureRedisPVs(ctx context.Context, cs *cluster.ClientSet, ns, size string,
 }
 
 // ensureLocalPVsBySchema 按现网布局建 PV：PV 名/路径/PVC 都带序号，nodeAffinity 锁到第 i 台节点。
-func ensureLocalPVsBySchema(ctx context.Context, cs *cluster.ClientSet, ns string, schema localPVSchema, size string, log io.Writer) error {
+// sc 是 PV 的存储类：共享中间件 chart 的 PVC 写的是组件专属类（local-mysql 等），
+// PV 必须用同一个类，否则 claimRef 一失效（如重建集群后）PVC 就 Pending。
+func ensureLocalPVsBySchema(ctx context.Context, cs *cluster.ClientSet, ns string, schema localPVSchema, size, sc string, log io.Writer) error {
 	nodes, err := cs.K8sClient.ClientSet.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return err
@@ -199,10 +207,12 @@ func ensureLocalPVsBySchema(ctx context.Context, cs *cluster.ClientSet, ns strin
 	if err != nil {
 		return fmt.Errorf("容量 %q 非法: %w", size, err)
 	}
-	if err := ensureLocalStorageClass(ctx, cs); err != nil {
-		return fmt.Errorf("创建存储类失败: %w", err)
+	if sc == "" {
+		if err := ensureLocalStorageClass(ctx, cs); err != nil {
+			return fmt.Errorf("创建存储类失败: %w", err)
+		}
+		sc = LocalStorageClass
 	}
-	sc := LocalStorageClass
 	cli := cs.K8sClient.ClientSet.CoreV1().PersistentVolumes()
 	created := 0
 	for i := 0; i < schema.replicas && i < len(names); i++ {

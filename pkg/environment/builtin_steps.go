@@ -575,6 +575,16 @@ func runBuiltinStep(ctx context.Context, cs *cluster.ClientSet, ns, key string, 
 				return fmt.Errorf("创建 redis 本地 PV 失败: %w", err)
 			}
 		}
+		if key == "middleware-tdengine" {
+			// TDengine 的 data/log 两套 PVC 都用 local-tdengine 存储类；
+			// PV 按现网布局 /data/tdengine/tdengine-<i>/{data,log} 预建，否则 PVC 永远 Pending。
+			if err := ensureLocalPVsWithSC(ctx, cs, ns, "tdengine-data", "tdengine", "10Gi", 1, log); err != nil {
+				return fmt.Errorf("创建 tdengine-data 本地 PV 失败: %w", err)
+			}
+			if err := ensureLocalPVsWithSC(ctx, cs, ns, "tdengine-log", "tdengine", "5Gi", 1, log); err != nil {
+				return fmt.Errorf("创建 tdengine-log 本地 PV 失败: %w", err)
+			}
+		}
 		mfs = replaceImageTag(mfs, comp.ImageRepos, params["version"])
 		// 清单里写死 storageClassName: longhorn-1，集群没有 Longhorn 时去掉，
 		// 让它落到集群默认 StorageClass（没有默认 SC 时 k8s 会明确报错，比 Pending 好排查）
