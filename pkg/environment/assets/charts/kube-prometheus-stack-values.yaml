@@ -38,7 +38,10 @@ prometheusOperator:
         tag: v0.92.1
         pullPolicy: IfNotPresent
   # 禁用 operator 内置 webhook TLS 监听（离线环境无证书）
+  # tls.enabled 默认 true，会把 tls-secret 卷挂进来，而 admission-webhook 的 secret
+  # 由 cert-manager 或 hook 生成，离线环境里不存在 → Pod 卡在 ContainerCreating。
   tls:
+    enabled: false
     internal:
       enabled: false
   env:
