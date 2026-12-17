@@ -1028,6 +1028,15 @@ func seedFullTemplate() {
 						steps[i].Namespace = "monitoring"
 						migrated = true
 					}
+					// 全量初始部署的数据库默认用 TiDB（与 deploy 新集群默认一致），
+					// 存量模板里还是 db=mysql（KubeBlocks）的迁到 tidb
+					if steps[i].Builtin == "middleware-mysql" && strings.ToLower(strings.TrimSpace(steps[i].Params["db"])) == "mysql" {
+						if steps[i].Params == nil {
+							steps[i].Params = map[string]string{}
+						}
+						steps[i].Params["db"] = "tidb"
+						migrated = true
+					}
 				}
 				if migrated {
 					if b, err := json.Marshal(steps); err == nil {
@@ -1044,7 +1053,7 @@ func seedFullTemplate() {
 		return
 	}
 	steps := []model.TemplateStep{{Type: "builtin", Builtin: "base", Name: "基础底座（K8s + Longhorn）"}}
-	steps = append(steps, middlewareTemplateSteps("mysql")...)
+	steps = append(steps, middlewareTemplateSteps("tidb")...)
 	// 数据库初始化：中间件就绪后建业务库 + TBOS 库表，再装业务
 	steps = append(steps, builtinStep("init-databases"), builtinStep("tbos-ddl"))
 	// 平台组件：存储 + 监控（含 Grafana）+ 控制台
