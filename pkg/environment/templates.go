@@ -555,6 +555,9 @@ func installTiDB(ctx context.Context, cs *cluster.ClientSet, ns string, log io.W
 	if err := patchTiDBCluster(ctx, cs, ns, log); err != nil {
 		logf(log, "  [警告] 修正 TidbCluster 镜像/存储类失败: %v", err)
 	}
+	// tidb-server 要等 PD/TiKV 就绪后才会创建；干净集群上后续建库步骤跑得比它早，
+	// 这里等到 TidbCluster Ready 再返回，避免建库/初始化 SQL 连不上或误判成 MySQL。
+	waitTiDBClusterReady(ctx, cs, ns, log)
 	// 业务配置（TBOS/PESS）里数据库地址写死成 mysql-mysql:3306，
 	// TiDB 的 Service 叫 mysql，这里补一个同名别名 Service，避免业务连不上。
 	if err := ensureMySQLAliasService(ctx, cs, ns); err != nil {
@@ -680,6 +683,38 @@ func patchTiDBCluster(ctx context.Context, cs *cluster.ClientSet, ns string, log
 		}
 	}
 	return lastErr
+}
+
+// waitTiDBClusterReady 等 TidbCluster status Ready=True（最长 20 分钟）。
+// tidb-server Pod（tidb-tidb-0）要等 PD/TiKV 就绪才创建，后续建库/初始化 SQL 步骤依赖它。
+func waitTiDBClusterReady(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) {
+	dyn, err := dynamic.NewForConfig(cs.K8sClient.Configuration)
+	if err != nil {
+		return
+	}
+	gvr := schema.GroupVersionResource{Group: "pingcap.com", Version: "v1alpha1", Resource: "tidbclusters"}
+	for i := 0; i < 240; i++ {
+		obj, err := dyn.Resource(gvr).Namespace(ns).Get(ctx, "tidb", metav1.GetOptions{})
+		if err == nil {
+			if conds, found, _ := unstructured.NestedSlice(obj.Object, "status", "conditions"); found {
+				for _, c := range conds {
+					if m, ok := c.(map[string]interface{}); ok && m["type"] == "Ready" && m["status"] == "True" {
+						logf(log, "  TiDB 集群已就绪")
+						return
+					}
+				}
+			}
+		}
+		if i%12 == 0 {
+			logf(log, "  等待 TiDB 集群就绪…")
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+	}
+	logf(log, "  [警告] 等待 TiDB 集群就绪超时（20 分钟），继续后续步骤")
 }
 
 func patchTiDBClusterOnce(ctx context.Context, cs *cluster.ClientSet, dyn dynamic.Interface, gvr schema.GroupVersionResource, ns string, log io.Writer) error {
@@ -1248,28 +1283,38 @@ func DropBusinessDatabases(ctx context.Context, cs *cluster.ClientSet, log io.Wr
 // TiDB 是 tidb-tidb-0 + Secret tidb-init(root，Operator 的 initializer.createPassword 生成)。
 func datastoreTarget(ctx context.Context, cs *cluster.ClientSet, ns string) (dbNS, pod, container, password string) {
 	cli := cs.K8sClient.ClientSet
-	candidates := []struct{ pod, ctr, secret, key string }{
-		{"mysql-mysql-0", "mysql", "mysql-mysql-account-root", "password"},
-		{"tidb-tidb-0", "tidb", "tidb-init", "root"},
-	}
 	// 共享中间件在 middleware 命名空间；隔离环境（pess-xxx）的步骤要跨命名空间找库
 	namespaces := []string{ns}
 	if ns != "middleware" {
 		namespaces = append(namespaces, "middleware")
 	}
-	for _, n := range namespaces {
-		for _, c := range candidates {
-			if _, err := cli.CoreV1().Pods(n).Get(ctx, c.pod, metav1.GetOptions{}); err != nil {
-				continue
-			}
-			pwd := "cnit"
-			if s, err := cli.CoreV1().Secrets(n).Get(ctx, c.secret, metav1.GetOptions{}); err == nil {
-				if v := strings.TrimSpace(string(s.Data[c.key])); v != "" {
-					pwd = v
+	// 数据库类型按 TidbCluster CR 判断，不看 Pod：tidb-server Pod 要等 PD/TiKV 就绪才创建，
+	// 干净集群上建库步骤跑得比 Pod 早，按 Pod 判会误判成 MySQL（实测）。
+	if dyn, err := dynamic.NewForConfig(cs.K8sClient.Configuration); err == nil {
+		gvr := schema.GroupVersionResource{Group: "pingcap.com", Version: "v1alpha1", Resource: "tidbclusters"}
+		for _, n := range namespaces {
+			if _, err := dyn.Resource(gvr).Namespace(n).Get(ctx, "tidb", metav1.GetOptions{}); err == nil {
+				pwd := "cnit"
+				if s, err := cli.CoreV1().Secrets(n).Get(ctx, "tidb-init", metav1.GetOptions{}); err == nil {
+					if v := strings.TrimSpace(string(s.Data["root"])); v != "" {
+						pwd = v
+					}
 				}
+				return n, "tidb-tidb-0", "tidb", pwd
 			}
-			return n, c.pod, c.ctr, pwd
 		}
+	}
+	for _, n := range namespaces {
+		if _, err := cli.CoreV1().Pods(n).Get(ctx, "mysql-mysql-0", metav1.GetOptions{}); err != nil {
+			continue
+		}
+		pwd := "cnit"
+		if s, err := cli.CoreV1().Secrets(n).Get(ctx, "mysql-mysql-account-root", metav1.GetOptions{}); err == nil {
+			if v := strings.TrimSpace(string(s.Data["password"])); v != "" {
+				pwd = v
+			}
+		}
+		return n, "mysql-mysql-0", "mysql", pwd
 	}
 	return "middleware", "mysql-mysql-0", "mysql", "cnit"
 }
@@ -1294,7 +1339,7 @@ func runSQLViaHelperPod(ctx context.Context, cs *cluster.ClientSet, ns, host str
 	name := fmt.Sprintf("clusterone-sql-%d", time.Now().UnixNano()%1000000000)
 	b64 := base64.StdEncoding.EncodeToString([]byte(sql))
 	script := fmt.Sprintf(
-		`echo %s | base64 -d > /tmp/q.sql && for i in $(seq 1 30); do %smysql -h%s -P%d -uroot < /tmp/q.sql && exit 0; sleep 3; done; exit 1`,
+		`echo %s | base64 -d > /tmp/q.sql && for i in $(seq 1 60); do %smysql -h%s -P%d -uroot < /tmp/q.sql && exit 0; sleep 3; done; exit 1`,
 		b64, sqlPasswordEnv(pwd), host, port)
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
