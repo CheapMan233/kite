@@ -320,6 +320,8 @@ func waitKubeBlocksMySQL(ctx context.Context, cs *cluster.ClientSet, ns string, 
 	for i := 0; i < 96; i++ {
 		// KubeBlocks 会在实例创建后再次重渲染 InstanceSet（把镜像改回 docker.io/apecloud），
 		// 所以等待期间持续校正，一旦发现回退就改回中心仓并重建 Pod。
+		// addon 的 ComponentVersion 是异步创建的，也持续补改（否则 operator 按 CV 还原镜像）。
+		_, _, _ = mirrorKubeBlocksAddonImagesOnce(ctx, cs, log)
 		mirrorKubeBlocksInstanceSets(ctx, cs, ns, log)
 		ready := 0
 		for _, name := range []string{"mysql-mysql-0", "mysql-mysql-1", "mysql-mysql-2"} {
@@ -355,15 +357,49 @@ func waitKubeBlocksMySQL(ctx context.Context, cs *cluster.ClientSet, ns string, 
 // mirrorKubeBlocksAddonImages 把 KubeBlocks addon 自带镜像（docker.io/apecloud/*）改到中心仓。
 // addon 的 ComponentVersion 里写死了 docker.io/apecloud/xxx，离线集群拉不动
 // （实测 mysql 卡在 Init:ImagePullBackOff，报 registry-1.docker.io 解析失败）。
+//
+// ComponentVersion 由 KubeBlocks 的 addon controller 装完 addon chart 后异步创建：
+// 刚装完 operator 时 list 为空，只改一次会漏掉；随后 operator 会按 CV 把 InstanceSet
+// 的镜像还原回 docker.io/apecloud，Pod 永远初始化不完（干净集群首次下发实测踩过）。
+// 所以这里等到 CV 出现并确认全部改完，最多等 90 秒。
 func mirrorKubeBlocksAddonImages(ctx context.Context, cs *cluster.ClientSet, log io.Writer) error {
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		total, remaining, err := mirrorKubeBlocksAddonImagesOnce(ctx, cs, log)
+		if err != nil {
+			return err
+		}
+		if total > 0 && remaining == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			if total == 0 {
+				logf(log, "  [警告] KubeBlocks addon 的 ComponentVersion 未出现，跳过镜像改写")
+			} else {
+				logf(log, "  [警告] 等待 KubeBlocks addon 镜像改写超时（仍有 %d 处未改到中心仓）", remaining)
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+// mirrorKubeBlocksAddonImagesOnce 扫描一次 ComponentVersion，把 docker.io/apecloud/*
+// 改到中心仓。返回 (total, changed)：total 是实际列到的 CV 数量（0 表示 addon 还没落地），
+// changed 是仍未改到中心仓的引用数（0 表示都改完了）。
+func mirrorKubeBlocksAddonImagesOnce(ctx context.Context, cs *cluster.ClientSet, log io.Writer) (int, int, error) {
 	dyn, err := dynamic.NewForConfig(cs.K8sClient.Configuration)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	gvr := schema.GroupVersionResource{Group: "apps.kubeblocks.io", Version: "v1", Resource: "componentversions"}
 	list, err := dyn.Resource(gvr).List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	rewrite := func(img string) (string, bool) {
 		if strings.HasPrefix(img, "docker.io/apecloud/") {
@@ -371,12 +407,14 @@ func mirrorKubeBlocksAddonImages(ctx context.Context, cs *cluster.ClientSet, log
 		}
 		return img, false
 	}
+	remaining := 0
 	for _, obj := range list.Items {
 		releases, found, _ := unstructured.NestedSlice(obj.Object, "spec", "releases")
 		if !found {
 			continue
 		}
 		changed := false
+		matched := 0
 		for i, r := range releases {
 			rel, ok := r.(map[string]interface{})
 			if !ok {
@@ -394,6 +432,7 @@ func mirrorKubeBlocksAddonImages(ctx context.Context, cs *cluster.ClientSet, log
 				if nv, ok := rewrite(s); ok {
 					images[k] = nv
 					changed = true
+					matched++
 				}
 			}
 			releases[i] = rel
@@ -404,11 +443,12 @@ func mirrorKubeBlocksAddonImages(ctx context.Context, cs *cluster.ClientSet, log
 		_ = unstructured.SetNestedSlice(obj.Object, releases, "spec", "releases")
 		if _, err := dyn.Resource(gvr).Update(ctx, &obj, metav1.UpdateOptions{}); err != nil {
 			logf(log, "  [警告] 改写 ComponentVersion %s 镜像失败: %v", obj.GetName(), err)
+			remaining += matched
 		} else {
 			logf(log, "  addon 镜像改中心仓: %s", obj.GetName())
 		}
 	}
-	return nil
+	return len(list.Items), remaining, nil
 }
 
 // 底座下发（provision）只跑 kk，Longhorn 不在 kk addons 里；这里注册补装钩子，

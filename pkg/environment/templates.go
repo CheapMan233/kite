@@ -316,6 +316,7 @@ func applyMiddleware(ctx context.Context, cs *cluster.ClientSet, ns, db string, 
 func mirrorKubeBlocksInstanceSetsFor(ctx context.Context, cs *cluster.ClientSet, ns string, dur time.Duration, log io.Writer) {
 	deadline := time.Now().Add(dur)
 	for {
+		_, _, _ = mirrorKubeBlocksAddonImagesOnce(ctx, cs, log)
 		mirrorKubeBlocksInstanceSets(ctx, cs, ns, log)
 		if time.Now().After(deadline) {
 			return
@@ -377,11 +378,35 @@ func mirrorKubeBlocksInstanceSets(ctx context.Context, cs *cluster.ClientSet, ns
 			logf(log, "  [警告] 更新 InstanceSet %s 失败: %v", obj.GetName(), err)
 			continue
 		}
-		// 模板已改，但已建的 Pod 仍用旧镜像，删掉让它按新模板重建
+		// 模板已改，但已建的 Pod 仍用旧镜像（docker.io/apecloud）时删掉让它按新模板重建；
+		// 已经用上中心仓镜像的 Pod 不要动，否则会把正在初始化的副本反复打断。
 		for i := 0; i < 3; i++ {
-			_ = core.Pods(ns).Delete(ctx, fmt.Sprintf("%s-%d", obj.GetName(), i), metav1.DeleteOptions{})
+			podName := fmt.Sprintf("%s-%d", obj.GetName(), i)
+			p, err := core.Pods(ns).Get(ctx, podName, metav1.GetOptions{})
+			if err != nil || !podLegacyApecloudImages(p) {
+				continue
+			}
+			_ = core.Pods(ns).Delete(ctx, podName, metav1.DeleteOptions{})
 		}
 	}
+}
+
+// podLegacyApecloudImages 判断 Pod 是否还在用 KubeBlocks addon 的默认镜像（docker.io/apecloud/*）。
+func podLegacyApecloudImages(p *corev1.Pod) bool {
+	legacy := func(img string) bool {
+		return strings.HasPrefix(img, "docker.io/apecloud/") || strings.HasPrefix(img, "apecloud/")
+	}
+	for _, c := range p.Spec.Containers {
+		if legacy(c.Image) {
+			return true
+		}
+	}
+	for _, c := range p.Spec.InitContainers {
+		if legacy(c.Image) {
+			return true
+		}
+	}
+	return false
 }
 
 func ensureKafkaWritable(ctx context.Context, cs *cluster.ClientSet, ns string, log io.Writer) error { // controller / broker 两套 StatefulSet 都要补（分离拓扑下 broker 也有自己的数据盘）
