@@ -411,6 +411,14 @@ func runDeployProvision(task *provisionTask, cfgPath, packageDir string, nodes [
 
 	// 纯内网环境补丁：flannel --iface + coredns forward 循环 + 每节点的 nft/ipvs0 修正
 	if len(nodes) > 0 {
+		// multipathd 黑名单：Longhorn 卷是 iSCSI 单路径 SCSI 设备，multipathd 未黑名单时会把它
+		// 接管成 /dev/mapper/mpathX，kubelet 的 mke2fs 判 "device is apparently in use" 导致
+		// Longhorn 卷永久挂不上（与 k8s-deploy 的 tune_multipath 步骤对齐）。必须在补装 Longhorn 之前。
+		if err := tuneNodeMultipath(logFile, nodes); err != nil {
+			fmt.Fprintf(logFile, "[clusterone] multipath 黑名单下发失败: %v\n", err)
+			markProvisionStatus(task, "failed")
+			return
+		}
 		patchClusterNetworking(logFile, nodes[0])
 		// nft 的 FORWARD policy 与 kube-ipvs0 是每个节点各自的状态，必须逐节点修（并行）
 		_ = runNodesConcurrently(logFile, nodes[1:], func(n provisionNode, w *os.File) error {

@@ -34,6 +34,14 @@ var longhornManifest string
 //go:embed assets/kubeblocks_crds.yaml
 var kubeblocksCRDs string
 
+// snapshotCRDs 是快照 CRD（来自 k8s-deploy 的 kubeblocks+mysql+redis+kafka/snapshot.storage.k8s.io_*.yaml）。
+// KubeBlocks 的 dataprotection 控制器会 watch VolumeSnapshot/VolumeSnapshotContent；不铺这些 CRD 时
+// kubeblocks-dataprotection 会一直 CrashLoopBackOff（"timed out waiting for cache to be synced for
+// Kind *v1.VolumeSnapshot"）。
+//
+//go:embed assets/snapshot_crds.yaml
+var snapshotCRDs string
+
 // tidbOperatorCRDs 是 TiDB Operator 的 CRD 包（来自 k8s-deploy 的 tidb-operator-crds/crds.yaml）。
 // tidb-operator chart 不自带 CRD，必须先 apply，否则 tidb chart 的 TidbCluster 会失败。
 //
@@ -237,6 +245,13 @@ func mirrorApecloudImages(ctx context.Context, cs *cluster.ClientSet, ns string,
 // ensureKubeBlocks 确保 KubeBlocks operator 已安装（仅 MySQL 方案需要；TiDB 方案不装）。
 func ensureKubeBlocks(ctx context.Context, cs *cluster.ClientSet, log io.Writer) error {
 	const gv = "apps.kubeblocks.io/v1"
+	// 快照 CRD 幂等补铺：kubeblocks-dataprotection 控制器 watch VolumeSnapshot，
+	// 缺这些 CRD 会一直 CrashLoopBackOff（老集群补课 + 新装都走这里）。
+	if _, err := cs.K8sClient.ClientSet.Discovery().ServerResourcesForGroupVersion("snapshot.storage.k8s.io/v1"); err != nil {
+		if err := applyManifests(ctx, cs, "", snapshotCRDs); err != nil {
+			return fmt.Errorf("apply VolumeSnapshot CRD 失败: %w", err)
+		}
+	}
 	if _, err := cs.K8sClient.ClientSet.Discovery().ServerResourcesForGroupVersion(gv); err == nil {
 		// operator 已装，但 addon（componentDef）可能没落地：addon 定义在 chart 的 hook 里
 		if addonReady(ctx, cs) {
